@@ -48,3 +48,128 @@ pub extern "C" fn probe_thumb() -> i32 {
     // movs r0, #19; adds r0, #23; svc #7
     run(&[19, 32, 23, 48, 7, 223], true)
 }
+
+const MAX_GUEST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GUEST_REGIONS: usize = 32;
+const MAX_GUEST_BUDGET: u64 = 65_536;
+
+struct Region {
+    start: u32,
+    bytes: Vec<u8>,
+    writable: bool,
+}
+
+impl Region {
+    fn range(&self, address: u32, count: u32) -> Option<Range<usize>> {
+        let start = address.checked_sub(self.start)? as usize;
+        let end = start.checked_add(count as usize)?;
+        (end <= self.bytes.len()).then_some(start..end)
+    }
+}
+
+#[derive(Default)]
+struct GuestProbe {
+    regions: Vec<Region>,
+    mapped_bytes: usize,
+    registers: [u32; 16],
+    supervisor_call: u32,
+}
+
+impl GuestMem for GuestProbe {
+    fn null_segment_size(&self) -> u32 {
+        CODE
+    }
+
+    fn get_bytes_fallible(&self, address: ConstVoidPtr, count: u32) -> Option<&[u8]> {
+        self.regions.iter().find_map(|region| {
+            let range = region.range(address.to_bits(), count)?;
+            region.bytes.get(range)
+        })
+    }
+
+    fn get_bytes_fallible_mut(&mut self, address: ConstVoidPtr, count: u32) -> Option<&mut [u8]> {
+        self.regions.iter_mut().filter(|region| region.writable).find_map(|region| {
+            let range = region.range(address.to_bits(), count)?;
+            region.bytes.get_mut(range)
+        })
+    }
+
+    fn bytes_at_mut(&mut self, address: MutPtr<u8>, count: u32) -> &mut [u8] {
+        self.get_bytes_fallible_mut(address.cast_void().cast_const(), count)
+            .expect("guest write must be in a mapped writable region")
+    }
+}
+
+thread_local! {
+    static GUEST: std::cell::RefCell<GuestProbe> = Default::default();
+}
+
+#[no_mangle]
+pub extern "C" fn reset_guest() {
+    GUEST.with_borrow_mut(|guest| *guest = GuestProbe::default());
+}
+
+#[no_mangle]
+pub extern "C" fn reserve_guest_region(start: u32, length: u32, writable: bool) -> *mut u8 {
+    GUEST.with_borrow_mut(|guest| {
+        let end = u64::from(start) + u64::from(length);
+        let length = length as usize;
+        if start < CODE || length == 0 || end > 1 << 32
+            || guest.regions.len() == MAX_GUEST_REGIONS
+            || length > MAX_GUEST_BYTES - guest.mapped_bytes
+            || guest.regions.iter().any(|region| {
+                let region_start = u64::from(region.start);
+                let region_end = region_start + region.bytes.len() as u64;
+                u64::from(start) < region_end && region_start < end
+            })
+        {
+            return std::ptr::null_mut();
+        }
+
+        let mut bytes = vec![0; length];
+        let pointer = bytes.as_mut_ptr();
+        guest.regions.push(Region { start, bytes, writable });
+        guest.mapped_bytes += length;
+        pointer
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn set_guest_register(index: usize, value: u32) {
+    GUEST.with_borrow_mut(|guest| guest.registers[index] = value);
+}
+
+#[no_mangle]
+pub extern "C" fn get_guest_register(index: usize) -> u32 {
+    GUEST.with_borrow(|guest| guest.registers[index])
+}
+
+#[no_mangle]
+pub extern "C" fn get_supervisor_call() -> u32 {
+    GUEST.with_borrow(|guest| guest.supervisor_call)
+}
+
+#[no_mangle]
+pub extern "C" fn probe_guest(cpsr: u32, budget: u32) -> u32 {
+    use touchhle_arm_interpreter::CpuError;
+
+    GUEST.with_borrow_mut(|guest| {
+        let mut cpu = Cpu::new(1);
+        cpu.regs_mut().copy_from_slice(&guest.registers);
+        cpu.set_cpsr(cpsr);
+        let mut budget = u64::from(budget).min(MAX_GUEST_BUDGET);
+        let result = cpu.run_or_step(guest, Some(&mut budget));
+        guest.registers.copy_from_slice(cpu.regs());
+
+        match result {
+            CpuState::Normal => 0,
+            CpuState::Svc(number) => {
+                guest.supervisor_call = number;
+                1
+            }
+            CpuState::Error(CpuError::MemoryError) => 2,
+            CpuState::Error(CpuError::UndefinedInstruction) => 3,
+            CpuState::Error(CpuError::Breakpoint) => 4,
+        }
+    })
+}

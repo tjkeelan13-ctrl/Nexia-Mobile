@@ -6,3 +6,76 @@ const { instance } = await WebAssembly.instantiate(await readFile(wasm));
 assert.equal(instance.exports.probe_arm(), 42);
 assert.equal(instance.exports.probe_thumb(), 42);
 console.log('ARM and Thumb arithmetic and supervisor-call handling passed in WebAssembly.');
+
+const { readIosExecutable } = await import('../../web/package.js');
+const { makeZip } = await import('../../tests/fixtures.mjs');
+const { parseExecutable, probeImage } = await import('./mach-o.mjs');
+
+function fixture({ arm = true } = {}) {
+  const bytes = Buffer.alloc(196);
+  const word = (offset, value) => bytes.writeUInt32LE(value, offset);
+  word(0, 0xfeedface);
+  word(4, 12);
+  word(8, 9);
+  word(12, 2);
+  word(16, 2);
+  word(20, 140);
+
+  const segment = 28;
+  word(segment, 1);
+  word(segment + 4, 56);
+  bytes.write('__TEXT', segment + 8);
+  word(segment + 24, 0x1000);
+  word(segment + 28, 4096);
+  word(segment + 36, bytes.length);
+  word(segment + 40, 5);
+  word(segment + 44, 5);
+
+  const thread = 84;
+  word(thread, 5);
+  word(thread + 4, 84);
+  word(thread + 8, 1);
+  word(thread + 12, 17);
+  word(thread + 16, 19);
+  word(thread + 76, 0x10b0 + Number(!arm));
+
+  // add r0, #23 and svc #7, encoded in the selected instruction set.
+  const instructions = arm ? [23, 0, 128, 226, 7, 0, 0, 239] : [23, 48, 7, 223];
+  bytes.set(instructions, 176);
+  return bytes;
+}
+
+const root = 'Payload/Cartoon-Wars.app/';
+const makeIpa = (executable) => makeZip([
+  [root + 'Info.plist', Buffer.from('synthetic fixture')],
+  [root + 'Cartoon-Wars', executable],
+]);
+
+for (const arm of [true, false]) {
+  const zip = makeIpa(fixture({ arm }));
+  const image = parseExecutable(await readIosExecutable(new Blob([zip])));
+  assert.deepEqual(probeImage(instance.exports, image, 32), {
+    pc: arm ? 0x10b8 : 0x10b4, r0: 42, stop: 'supervisor-call', supervisorCall: 7,
+  });
+  assert.throws(() => probeImage(instance.exports, image, 0), /instruction budget/);
+}
+const malformed = fixture();
+malformed.writeUInt32LE(1, 32);
+assert.throws(() => parseExecutable(malformed), /load command size/);
+const badArchive = makeIpa(fixture());
+const member = Buffer.from(root + 'Cartoon-Wars');
+const record = badArchive.lastIndexOf(member) - 46;
+badArchive.writeUInt32LE((badArchive.readUInt32LE(record + 16) ^ 1) >>> 0, record + 16);
+await assert.rejects(() => readIosExecutable(new Blob([badArchive])), { code: 'invalid-archive' });
+
+console.log('Mach-O mapping, ARM and Thumb entry, memory budget and archive validation passed.');
+
+if (process.argv[2]) {
+  assert.equal(process.argv.length, 4);
+  assert.equal(process.argv[2], '--ipa');
+  const localFile = new Blob([await readFile(process.argv[3])]);
+  const image = parseExecutable(await readIosExecutable(localFile));
+  const singleStep = probeImage(instance.exports, image, 1);
+  const boot = probeImage(instance.exports, image, 65536);
+  console.log(JSON.stringify({ entry: image.registers[15], segments: image.segments.length, singleStep, boot }));
+}
