@@ -8,7 +8,22 @@ Cartoon Wars 1's gameplay, difficulty, progression, rendering, audio, menus, and
 | iOS 1.1.4 | The complete archive passes ZIP integrity and begins with the exact bytes in the truncated upload. Its executable contains armv7 and armv7s slices. The package declares iOS 4.3. | First original iOS engine candidate. |
 | iOS 1.0.3 and 1.0.6 | The archives pass ZIP integrity and use the same bundle identifier. They declare iOS 2.2.1 and iOS 3.0, respectively. | Baseline comparison if a compatibility issue depends on the iOS framework version. |
 
-The original iOS executable links UIKit, Foundation, OpenGL ES, Core Audio, Audio Toolbox, AVFoundation, Core Graphics, Core Foundation, StoreKit, and supporting libraries. The [touchHLE compatibility database](https://appdb.touchhle.org/apps/1388) records an intro sound-service crash for Cartoon Wars 1.0.0 on an older desktop build. That report does not establish the status of 1.1.4. Upstream touchHLE targets desktop and Android, so a successful desktop reproduction would establish a baseline for engine behavior. A Safari backend still needs a browser-compatible CPU and platform implementation.
+The original iOS executable links UIKit, Foundation, OpenGL ES, Core Audio, Audio Toolbox, AVFoundation, Core Graphics, Core Foundation, StoreKit, and supporting libraries. Upstream touchHLE targets desktop and Android. The desktop tests establish behavior of the original executable in an emulator. Safari still needs a browser-compatible CPU and platform implementation.
+
+## Desktop engine baseline
+
+Unmodified touchHLE v0.3.0 on Linux starts the recovered 1.1.4 executable and initializes its graphics context, then crashes when the executable reads its unresolved `__stack_chk_guard` symbol. The [touchHLE compatibility patch](touchhle-v0.3.0.patch) supplies a randomized 32-bit guest guard and stops execution on a failed stack check. It also enables Microsoft ADPCM WAV decoding already provided by Symphonia. The original game package stays intact.
+
+The patched emulator rendered the original intro and 1.1.4 main menu. A synthetic Microsoft ADPCM WAV test verifies the decoded PCM samples, and the emulator no longer reported the affected original WAV as undecodable during startup. The startup check used a null audio output driver, so audible playback and mixing still require a device test. Linux used Mesa software OpenGL through SDL's offscreen window driver.
+
+Apply the patch to touchHLE v0.3.0 (commit `8eb3418b3343bc1e3d1a330b55cb1d708a015721`) in a separate checkout. The patch is an external emulator change and is covered by its source files' MPL 2.0 license.
+
+```sh
+git apply /path/to/Nexia-Mobile/docs/touchhle-v0.3.0.patch
+cargo test --release --locked --lib decodes_microsoft_adpcm_wav
+cargo build --release --locked
+./target/release/touchHLE /private/path/to/Cartoon-Wars.ipa
+```
 
 ## Browser host contract
 

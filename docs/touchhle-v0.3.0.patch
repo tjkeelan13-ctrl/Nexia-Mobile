@@ -1,0 +1,118 @@
+diff --git a/src/audio/symphonia_formats.rs b/src/audio/symphonia_formats.rs
+index ec53943..d057cc2 100644
+--- a/src/audio/symphonia_formats.rs
++++ b/src/audio/symphonia_formats.rs
+@@ -12,8 +12,8 @@
+ use std::io::Cursor;
+ use symphonia::core::audio::AudioSpec;
+ use symphonia::core::codecs::audio::well_known::{
+-    CODEC_ID_AAC, CODEC_ID_ADPCM_IMA_QT, CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ALAC, CODEC_ID_MP3,
+-    CODEC_ID_PCM_S16LE,
++    CODEC_ID_AAC, CODEC_ID_ADPCM_IMA_QT, CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS,
++    CODEC_ID_ALAC, CODEC_ID_MP3, CODEC_ID_PCM_S16LE,
+ };
+ use symphonia::core::io::MediaSourceStream;
+
+@@ -50,6 +50,7 @@ pub fn decode_symphonia_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecoded
+                     audio_codec_params.codec == CODEC_ID_AAC
+                         || audio_codec_params.codec == CODEC_ID_ADPCM_IMA_WAV
+                         || audio_codec_params.codec == CODEC_ID_ADPCM_IMA_QT
++                        || audio_codec_params.codec == CODEC_ID_ADPCM_MS
+                         || audio_codec_params.codec == CODEC_ID_ALAC
+                         || audio_codec_params.codec == CODEC_ID_MP3
+                         || audio_codec_params.codec == CODEC_ID_PCM_S16LE
+@@ -119,3 +120,44 @@ pub fn decode_symphonia_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecoded
+         channels: audio_spec.channels().count().try_into().unwrap(),
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::decode_symphonia_to_pcm;
++    use std::io::Cursor;
++
++    #[test]
++    fn decodes_microsoft_adpcm_wav() {
++        let mut wav = Vec::from(b"RIFF");
++        wav.extend(90_u32.to_le_bytes());
++        wav.extend(b"WAVEfmt ");
++        wav.extend(50_u32.to_le_bytes());
++        wav.extend(2_u16.to_le_bytes()); // Microsoft ADPCM
++        wav.extend(1_u16.to_le_bytes()); // mono
++        wav.extend(8_000_u32.to_le_bytes());
++        wav.extend(16_000_u32.to_le_bytes());
++        wav.extend(8_u16.to_le_bytes()); // one block
++        wav.extend(4_u16.to_le_bytes()); // encoded bits per sample
++        wav.extend(32_u16.to_le_bytes());
++        wav.extend(4_u16.to_le_bytes()); // samples per block
++        wav.extend(7_u16.to_le_bytes());
++        for coefficients in [
++            [256i16, 0], [512, -256], [0, 0], [192, 64], [240, 0], [460, -208], [392, -232],
++        ] {
++            for coefficient in coefficients {
++                wav.extend(coefficient.to_le_bytes());
++            }
++        }
++        wav.extend(b"fact");
++        wav.extend(4_u32.to_le_bytes());
++        wav.extend(4_u32.to_le_bytes());
++        wav.extend(b"data");
++        wav.extend(8_u32.to_le_bytes());
++        wav.extend([0, 16, 0, 232, 3, 132, 3, 0]);
++
++        let decoded = decode_symphonia_to_pcm(Cursor::new(wav)).unwrap();
++        assert_eq!(decoded.channels, 1);
++        assert_eq!(decoded.sample_rate, 8_000);
++        assert_eq!(decoded.bytes, [132, 3, 232, 3, 232, 3, 232, 3]);
++    }
++}
+diff --git a/src/libc.rs b/src/libc.rs
+index c3d3885..129adaf 100644
+--- a/src/libc.rs
++++ b/src/libc.rs
+@@ -50,7 +50,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+     path: "/usr/lib/libSystem.B.dylib",
+     aliases: &["/usr/lib/libSystem.dylib"],
+     class_exports: &[],
+-    constant_exports: &[ctype::CONSTANTS, stdio::CONSTANTS, mach::init::CONSTANTS],
++    constant_exports: &[ctype::CONSTANTS, stdio::CONSTANTS, mach::init::CONSTANTS, stdlib::CONSTANTS],
+     function_exports: &[
+         arpa::inet::FUNCTIONS,
+         clocale::FUNCTIONS,
+diff --git a/src/libc/stdlib.rs b/src/libc/stdlib.rs
+index 060d1b6..435cca4 100644
+--- a/src/libc/stdlib.rs
++++ b/src/libc/stdlib.rs
+@@ -6,7 +6,7 @@
+ //! `stdlib.h`
+
+ use crate::abi::{CallFromHost, GuestFunction};
+-use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
++use crate::dyld::{export_c_func, export_c_func_aliased, ConstantExports, FunctionExports, HostConstant};
+ use crate::fs::{resolve_path, GuestPath};
+ use crate::libc::clocale::{setlocale, LC_CTYPE};
+ use crate::libc::errno::{set_errno, EINVAL};
+@@ -655,7 +655,23 @@ fn fcvt(
+     fcvt_buf
+ }
+
++fn stack_chk_guard(env: &mut Environment) -> ConstVoidPtr {
++    let random = uuid::Uuid::new_v4();
++    let bytes = random.as_bytes();
++    let guard = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
++    env.mem.alloc_and_write(guard).cast().cast_const()
++}
++
++fn __stack_chk_fail(_env: &mut Environment) {
++    panic!("Guest stack protector detected a corrupted stack");
++}
++
++pub const CONSTANTS: ConstantExports = &[
++    ("___stack_chk_guard", HostConstant::Custom(stack_chk_guard)),
++];
++
+ pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(__stack_chk_fail()),
+     export_c_func!(malloc(_)),
+     export_c_func!(malloc_size(_)),
+     export_c_func!(calloc(_, _)),
