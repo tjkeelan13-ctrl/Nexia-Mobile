@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { chromium, devices } from 'playwright';
-import { apkFixture, ipaFixture } from './fixtures.mjs';
+import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
 
 const mime = {
   'html': 'text/html', 'js': 'text/javascript', 'css': 'text/css', 'webmanifest': 'application/manifest+json',
@@ -40,6 +40,31 @@ async function withLauncher(t, execute) {
   await execute({ context, page });
   assert.deepEqual(errors, []);
 }
+
+test('opens an unrestricted file picker and validates files after selection', async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    const picker = page.locator('#import-file');
+    assert.equal(await picker.getAttribute('accept'), null);
+    assert.equal(await picker.getAttribute('webkitdirectory'), null);
+
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByText('Choose APK or IPA', { exact: true }).click(),
+    ]);
+    await chooser.setFiles({
+      name: 'unrelated.zip',
+      mimeType: 'application/octet-stream',
+      buffer: makeZip([['notes.txt', Buffer.from('unrelated file')]]),
+    });
+    await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars 1 package layouts/).waitFor();
+    await page.getByText('Choose a game file to check compatibility.').waitFor();
+
+    await picker.setInputFiles({ name: 'game.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture() });
+    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+    await picker.setInputFiles({ name: 'game.apk', mimeType: 'application/octet-stream', buffer: apkFixture() });
+    await page.getByText('APK 1.1.7 · ARM32 · Stored on this device', { exact: true }).waitFor();
+  });
+});
 
 test('keeps the imported package available offline and exports private diagnostics', async (t) => {
   await withLauncher(t, async ({ context, page }) => {
