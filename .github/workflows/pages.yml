@@ -23,9 +23,30 @@ jobs:
         if: github.event_name != 'pull_request'
         with:
           path: dist
+  arm-browser-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: probes/browser-cpu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/checkout@v4
+        with:
+          repository: moleworld-dev/touchhle-arm-interpreter
+          ref: c3df30cc84f64c618f0fef234b1792c8d2bafa8a
+          path: probes/browser-cpu/vendor/touchhle-arm-interpreter
+          persist-credentials: false
+      - run: git -C vendor/touchhle-arm-interpreter apply ../../interpreter.patch
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo build --release --locked --target wasm32-unknown-unknown
+      - run: node verify.mjs
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: test-and-build
+    needs: [test-and-build, arm-browser-probe]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
