@@ -1,0 +1,10 @@
+{
+  "id": "./",
+  "name": "Nexia Mobile",
+  "short_name": "Nexia",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#14171b",
+  "theme_color": "#14171b"
+}

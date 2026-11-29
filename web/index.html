@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14171b">
+  <meta name="app-build" content="development">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Nexia Mobile</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">Nexia Mobile</p>
+      <h1>Cartoon Wars 1</h1>
+      <p class="intro">Import an original game file from the Files app. The file stays on this device.</p>
+    </header>
+    <section aria-labelledby="package-heading">
+      <h2 id="package-heading">Game file</h2>
+      <p id="package-status" role="status">Checking local storage…</p>
+      <div class="actions">
+        <label class="button accent" for="import-file" id="import-label">Choose APK or IPA</label>
+        <input id="import-file" class="file-input" type="file" accept=".apk,.ipa,application/zip" disabled>
+        <button type="button" id="remove-package" hidden>Remove file</button>
+      </div>
+      <p class="error" id="import-error" role="alert"></p>
+    </section>
+    <section aria-labelledby="runtime-heading">
+      <h2 id="runtime-heading">Original engine</h2>
+      <p id="engine-status" role="status">The game runtime is unavailable in this build.</p>
+      <button type="button" id="play" hidden>Play</button>
+      <canvas id="game" hidden></canvas>
+    </section>
+    <section aria-labelledby="support-heading">
+      <h2 id="support-heading">Troubleshooting</h2>
+      <p id="offline-status" role="status">Checking offline access…</p>
+      <button type="button" id="export-diagnostics">Export diagnostics</button>
+      <p class="support" id="report-status" role="status"></p>
+    </section>
+    <footer id="build-label"></footer>
+  </main>
+</body>
+</html>

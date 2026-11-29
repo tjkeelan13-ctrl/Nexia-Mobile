@@ -1,0 +1,227 @@
+const LOCAL = 0x04034b50;
+const CENTRAL = 0x02014b50;
+const END = 0x06054b50;
+const MAX_ARCHIVE = 64 * 1024 * 1024;
+const MAX_DIRECTORY = 2 * 1024 * 1024;
+const ENGINE = 'lib/armeabi/libgameDSO.so';
+const APK_ID = 'com.gamevil.cartoonwars.one.global';
+const IPA_APP = 'Payload/Cartoon-Wars.app/';
+const decoder = new TextDecoder('utf-8', { fatal: true });
+
+class PackageError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
+const requireZip = (condition, code = 'invalid-archive') => {
+  if (!condition) throw new PackageError(code);
+};
+
+const read = async (file, start, size) => new DataView(
+  await file.slice(start, start + size).arrayBuffer(),
+);
+
+function nameIn(view, offset, size) {
+  return decoder.decode(new Uint8Array(view.buffer, view.byteOffset + offset, size));
+}
+
+async function inspectLocalHeaders(file) {
+  let offset = 0;
+  let app = false;
+  for (let records = 0; records < 4096 && offset + 30 <= file.size; records++) {
+    const head = await read(file, offset, 30);
+    if (head.getUint32(0, true) !== LOCAL) break;
+    if (head.getUint16(6, true) & 8) break;
+    const nameLength = head.getUint16(26, true);
+    const start = offset + 30 + nameLength + head.getUint16(28, true);
+    if (start > file.size) break;
+    const name = nameIn(await read(file, offset + 30, nameLength), 0, nameLength);
+    app ||= name === IPA_APP + 'Info.plist';
+    offset = start + head.getUint32(18, true);
+    if (app && name === IPA_APP + 'Cartoon-Wars' && offset > file.size) {
+      return 'truncated-ios-executable';
+    }
+  }
+  return 'missing-zip-directory';
+}
+
+async function directory(file) {
+  const tail = await read(file, Math.max(0, file.size - 65557), 65557);
+  for (let i = tail.byteLength - 22; i >= 0; i--) {
+    if (tail.getUint32(i, true) !== END || i + 22 + tail.getUint16(i + 20, true) !== tail.byteLength) continue;
+    const count = tail.getUint16(i + 10, true);
+    const size = tail.getUint32(i + 12, true);
+    const offset = tail.getUint32(i + 16, true);
+    requireZip(tail.getUint32(i + 4, true) === 0 && tail.getUint16(i + 8, true) === count);
+    requireZip(count < 4096 && size <= MAX_DIRECTORY && offset + size === file.size - tail.byteLength + i);
+    const data = await read(file, offset, size);
+    const entries = new Map();
+    let cursor = 0;
+    for (let entry = 0; entry < count; entry++) {
+      requireZip(cursor + 46 <= size && data.getUint32(cursor, true) === CENTRAL);
+      const nameSize = data.getUint16(cursor + 28, true);
+      const next = cursor + 46 + nameSize + data.getUint16(cursor + 30, true) + data.getUint16(cursor + 32, true);
+      requireZip(next <= size);
+      const name = nameIn(data, cursor + 46, nameSize);
+      requireZip(!entries.has(name));
+      entries.set(name, {
+        offset: data.getUint32(cursor + 42, true),
+        size: data.getUint32(cursor + 20, true),
+        unpacked: data.getUint32(cursor + 24, true),
+        method: data.getUint16(cursor + 10, true),
+        flags: data.getUint16(cursor + 8, true),
+      });
+      cursor = next;
+    }
+    requireZip(cursor === size);
+    return { entries, offset };
+  }
+  throw new PackageError(await inspectLocalHeaders(file));
+}
+
+async function entryPrefix(file, zip, name, size) {
+  const entry = zip.entries.get(name);
+  requireZip(entry && entry.unpacked >= size && entry.offset + 30 <= zip.offset);
+  const header = await read(file, entry.offset, 30);
+  requireZip(header.getUint32(0, true) === LOCAL && entry.flags === header.getUint16(6, true) &&
+    !(entry.flags & 1) && entry.method === header.getUint16(8, true));
+  const nameSize = header.getUint16(26, true);
+  const start = entry.offset + 30 + nameSize + header.getUint16(28, true);
+  requireZip(start + entry.size <= zip.offset);
+  requireZip(nameIn(await read(file, entry.offset + 30, nameSize), 0, nameSize) === name);
+  if (entry.method === 0) {
+    requireZip(entry.size === entry.unpacked);
+    return read(file, start, size);
+  }
+  requireZip(entry.method === 8);
+  const reader = file.slice(start, start + entry.size).stream()
+    .pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  try {
+    while (offset < size) {
+      const { done, value } = await reader.read();
+      requireZip(!done);
+      const part = value.subarray(0, size - offset);
+      bytes.set(part, offset);
+      offset += part.length;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return new DataView(bytes.buffer);
+}
+
+function androidManifest(view) {
+  const uint16 = (offset) => view.getUint16(offset, true);
+  const uint32 = (offset) => view.getUint32(offset, true);
+  const strings = [];
+  requireZip(view.byteLength >= 8 && uint16(0) === 3);
+  const end = uint32(4);
+  requireZip(end === view.byteLength);
+  for (let offset = uint16(2); offset + 8 <= end;) {
+    const type = uint16(offset);
+    const headerSize = uint16(offset + 2);
+    const size = uint32(offset + 4);
+    requireZip(headerSize >= 8 && size >= headerSize && offset + size <= end);
+    if (type === 1) {
+      requireZip(headerSize >= 28);
+      const count = uint32(offset + 8);
+      const stringData = uint32(offset + 20);
+      const utf8 = Boolean(uint32(offset + 16) & 256);
+      requireZip(stringData >= headerSize + 4 * count && stringData <= size);
+      for (let i = 0; i < count; i++) {
+        let at = offset + stringData + uint32(offset + headerSize + i * 4);
+        const limit = offset + size;
+        const length = () => {
+          requireZip(at + (utf8 ? 1 : 2) <= limit);
+          const first = utf8 ? view.getUint8(at++) : uint16(at);
+          if (!utf8) at += 2;
+          const mask = utf8 ? 128 : 32768;
+          if (!(first & mask)) return first;
+          requireZip(at + (utf8 ? 1 : 2) <= limit);
+          if (utf8) return ((first & 127) << 8) | view.getUint8(at++);
+          const value = ((first & 32767) * 65536) + uint16(at);
+          at += 2;
+          return value;
+        };
+        const utf16Length = length();
+        const bytes = utf8 ? length() : utf16Length * 2;
+        requireZip(at + bytes <= limit);
+        const encoding = utf8 ? 'utf-8' : 'utf-16le';
+        strings.push(new TextDecoder(encoding).decode(new Uint8Array(view.buffer, at, bytes)));
+      }
+    }
+    if (type === 0x102) {
+      const tag = offset + headerSize;
+      requireZip(tag + 20 <= offset + size && strings[uint32(tag + 4)] === 'manifest');
+      const stride = uint16(tag + 10);
+      const count = uint16(tag + 12);
+      const attributes = tag + uint16(tag + 8);
+      requireZip(stride >= 20 && attributes >= tag + 20 && attributes + stride * count <= offset + size);
+      const values = {};
+      for (let i = 0; i < count; i++) {
+        const attribute = attributes + stride * i;
+        const name = strings[uint32(attribute + 4)];
+        if (name === 'package' || name === 'versionName') {
+          const index = uint32(attribute + 8);
+          values[name] = strings[index === 0xffffffff ? uint32(attribute + 16) : index];
+        }
+      }
+      return values;
+    }
+    offset += size;
+  }
+  throw new PackageError('invalid-archive');
+}
+
+async function iosArchitecture(file, zip, name) {
+  const header = await entryPrefix(file, zip, name, 8);
+  if (header.getUint32(0, true) === 0xfeedface && header.getUint32(4, true) === 12) return 'ARM32';
+  requireZip(header.getUint32(0) === 0xcafebabe, 'unsupported-engine');
+  const count = header.getUint32(4);
+  requireZip(count > 0 && count <= 16, 'unsupported-engine');
+  const tableEnd = 8 + count * 20;
+  const table = await entryPrefix(file, zip, name, tableEnd);
+  const executableSize = zip.entries.get(name).unpacked;
+  for (let i = 0; i < count; i++) {
+    const record = 8 + i * 20;
+    const offset = table.getUint32(record + 8);
+    const size = table.getUint32(record + 12);
+    requireZip(offset >= tableEnd && size >= 28 && offset + size <= executableSize);
+    if (table.getUint32(record) === 12) return 'ARM32';
+  }
+  throw new PackageError('unsupported-engine');
+}
+
+export async function inspectPackage(file) {
+  try {
+    requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
+    const zip = await directory(file);
+    if (zip.entries.has('AndroidManifest.xml') && zip.entries.has('classes.dex') && zip.entries.has(ENGINE)) {
+      const size = zip.entries.get('AndroidManifest.xml').unpacked;
+      requireZip(size <= 256 * 1024);
+      const manifest = androidManifest(await entryPrefix(file, zip, 'AndroidManifest.xml', size));
+      requireZip(manifest.package === APK_ID, 'unsupported-package');
+      const elf = await entryPrefix(file, zip, ENGINE, 20);
+      requireZip(elf.getUint32(0) === 0x7f454c46 && elf.getUint16(4) === 0x0101 &&
+        elf.getUint16(16, true) === 3 && elf.getUint16(18, true) === 40, 'unsupported-engine');
+      return { kind: 'apk', architecture: 'ARM32', version: /^\d+(\.\d+){1,3}$/.test(manifest.versionName) ? manifest.versionName : null };
+    }
+    if (zip.entries.has(IPA_APP + 'Info.plist') && zip.entries.has(IPA_APP + 'Cartoon-Wars')) {
+      const architecture = await iosArchitecture(file, zip, IPA_APP + 'Cartoon-Wars');
+      return { kind: 'ipa', architecture, version: null };
+    }
+    throw new PackageError('unsupported-package');
+  } catch (error) {
+    if (error instanceof PackageError) throw error;
+    throw new PackageError('invalid-archive');
+  }
+}
+
+export async function fingerprint(file) {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
