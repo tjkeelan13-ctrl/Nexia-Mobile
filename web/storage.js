@@ -28,22 +28,40 @@ export async function openStorage() {
   db.onversionchange = () => db.close();
   const get = (name, key) => run(db, [name], 'readonly', (tx) => tx.objectStore(name).get(key));
   const put = (name, key, value) => run(db, [name], 'readwrite', (tx) => tx.objectStore(name).put(value, key));
+  let useByteStorage = false;
+
+  function putActivePackage(record) {
+    const id = record.metadata.id;
+    return run(db, ['packages', 'settings'], 'readwrite', (tx) => {
+      const packages = tx.objectStore('packages');
+      const settings = tx.objectStore('settings');
+      const previous = settings.get('active-package');
+      previous.onsuccess = () => {
+        const write = packages.put(record, id);
+        write.onsuccess = () => {
+          if (previous.result && previous.result !== id) packages.delete(previous.result);
+          settings.put(id, 'active-package');
+        };
+      };
+    });
+  }
 
   return {
     async importPackage(metadata, file) {
-      await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
-        const packages = tx.objectStore('packages');
-        const settings = tx.objectStore('settings');
-        const previous = settings.get('active-package');
-        previous.onsuccess = () => {
-          if (previous.result && previous.result !== metadata.id) packages.delete(previous.result);
-          packages.put({ metadata, file }, metadata.id);
-          settings.put(metadata.id, 'active-package');
-        };
-      });
+      if (!useByteStorage) {
+        try {
+          await putActivePackage({ metadata, file });
+          return;
+        } catch (error) {
+          if (!['UnknownError', 'DataCloneError'].includes(error.name)) throw error;
+          useByteStorage = true;
+        }
+      }
+      const bytes = await file.arrayBuffer();
+      await putActivePackage({ metadata, bytes });
     },
     async activePackage() {
-      return run(db, ['packages', 'settings'], 'readonly', (tx) => {
+      const record = await run(db, ['packages', 'settings'], 'readonly', (tx) => {
         const active = tx.objectStore('settings').get('active-package');
         const result = {};
         active.onsuccess = () => {
@@ -53,6 +71,9 @@ export async function openStorage() {
         };
         return result;
       });
+      if (!record) return undefined;
+      useByteStorage ||= !record.file;
+      return { metadata: record.metadata, file: record.file ?? new Blob([record.bytes]) };
     },
     async clearActivePackage() {
       await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
