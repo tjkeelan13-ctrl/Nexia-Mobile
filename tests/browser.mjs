@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { chromium, devices } from 'playwright';
+import { chromium, devices, webkit } from 'playwright';
 import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
 
 const mime = {
@@ -28,9 +28,11 @@ async function withLauncher(t, execute) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
-  const browser = await chromium.launch({ executablePath: process.env.NEXIA_CHROMIUM_PATH || undefined });
+  const browserType = process.env.NEXIA_BROWSER === 'webkit' ? webkit : chromium;
+  const executablePath = browserType === chromium ? process.env.NEXIA_CHROMIUM_PATH : undefined;
+  const browser = await browserType.launch({ executablePath });
   t.after(() => browser.close());
-  const context = await browser.newContext({ ...devices['iPhone 15'], defaultBrowserType: 'chromium' });
+  const context = await browser.newContext({ ...devices['iPhone 15'], defaultBrowserType: browserType.name() });
   context.setDefaultTimeout(5000);
   const page = await context.newPage();
   const errors = [];
@@ -66,6 +68,17 @@ test('opens an unrestricted file picker and validates files after selection', as
   });
 });
 
+test('requests fullscreen landscape for the Home Screen app', async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    const href = await page.locator('link[rel=manifest]').getAttribute('href');
+    const response = await page.request.get(new URL(href, page.url()).href);
+    assert.ok(response.ok());
+    const manifest = await response.json();
+    assert.equal(manifest.display, 'fullscreen');
+    assert.equal(manifest.orientation, 'landscape');
+  });
+});
+
 test('keeps the imported package available offline and exports private diagnostics', async (t) => {
   await withLauncher(t, async ({ context, page }) => {
     const picker = page.locator('#import-file');
@@ -94,6 +107,12 @@ test('keeps the imported package available offline and exports private diagnosti
     await context.setOffline(true);
     await page.reload();
     await page.getByText(/APK 1\.1\.7 · ARM32 · Stored on this device/).waitFor();
+    const reloaded = await page.evaluate(async () => {
+      const { openStorage } = await import('./storage.js');
+      const stored = await (await openStorage()).activePackage();
+      return Array.from(new Uint8Array(await stored.file.arrayBuffer()));
+    });
+    assert.deepEqual(reloaded, Array.from(apkFixture()));
     await page.getByRole('button', { name: 'Remove file' }).click();
     await page.getByText('Choose a game file to check compatibility.').waitFor();
     await page.reload();
