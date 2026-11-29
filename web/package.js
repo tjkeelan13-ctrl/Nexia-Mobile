@@ -70,6 +70,7 @@ async function directory(file) {
         offset: data.getUint32(cursor + 42, true),
         size: data.getUint32(cursor + 20, true),
         unpacked: data.getUint32(cursor + 24, true),
+        crc: data.getUint32(cursor + 16, true),
         method: data.getUint16(cursor + 10, true),
         flags: data.getUint16(cursor + 8, true),
       });
@@ -224,4 +225,21 @@ export async function inspectPackage(file) {
 export async function fingerprint(file) {
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function readIosExecutable(file) {
+  requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
+  const zip = await directory(file);
+  const name = IPA_APP + 'Cartoon-Wars';
+  const entry = zip.entries.get(name);
+  requireZip(zip.entries.has(IPA_APP + 'Info.plist') && entry, 'unsupported-package');
+  requireZip(entry.unpacked >= 28 && entry.unpacked <= 8 * 1024 * 1024, 'unsupported-engine');
+  const contents = new Uint8Array((await entryPrefix(file, zip, name, entry.unpacked)).buffer);
+  let crc = 0xffffffff;
+  for (const byte of contents) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  requireZip((~crc >>> 0) === entry.crc);
+  return contents;
 }
