@@ -14,7 +14,9 @@ The original iOS executable links UIKit, Foundation, OpenGL ES, Core Audio, Audi
 
 Unmodified touchHLE v0.3.0 on Linux starts the recovered 1.1.4 executable and initializes its graphics context, then crashes when the executable reads its unresolved `__stack_chk_guard` symbol. The [touchHLE compatibility patch](touchhle-v0.3.0.patch) supplies a randomized 32-bit guest guard and stops execution on a failed stack check. It also enables Microsoft ADPCM WAV decoding already provided by Symphonia. The original game package stays intact.
 
-The patched emulator rendered the original intro and 1.1.4 main menu. A synthetic Microsoft ADPCM WAV test verifies the decoded PCM samples, and the emulator no longer reported the affected original WAV as undecodable during startup. The startup check used a null audio output driver, so audible playback and mixing still require a device test. Linux used Mesa software OpenGL through SDL's offscreen window driver.
+The patched emulator rendered the original intro and 1.1.4 main menu. Automated desktop input selected **Continue**, reached the **Stage 1** menu, and opened the original battle tutorial. A synthetic Microsoft ADPCM WAV test verifies the decoded PCM samples, and the emulator no longer reported the affected original WAV as undecodable during startup. The startup check used a null audio output driver, so audible playback and mixing still require a device test. Linux used Mesa software OpenGL through SDL's offscreen window driver.
+
+Selecting **New Game** with a fresh emulator sandbox reached the original overwrite confirmation. The current `UIAlertView` implementation logs the prompt and its `show` method leaves the game waiting for a button selection. A compatible alert implementation needs to show the original buttons and dispatch the selected button index to the original delegate.
 
 Apply the patch to touchHLE v0.3.0 (commit `8eb3418b3343bc1e3d1a330b55cb1d708a015721`) in a separate checkout. The patch is an external emulator change and is covered by its source files' MPL 2.0 license.
 
@@ -24,6 +26,8 @@ cargo test --release --locked --lib decodes_microsoft_adpcm_wav
 cargo build --release --locked
 ./target/release/touchHLE /private/path/to/Cartoon-Wars.ipa
 ```
+
+The [browser CPU probe](../probes/browser-cpu/README.md) executes generated ARM and Thumb instructions in WebAssembly and exercises the CPU's supervisor-call handoff. Package loading and the runtime's iOS platform integration remain separate from this CPU-level test.
 
 ## Browser host contract
 
