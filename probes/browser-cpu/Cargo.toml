@@ -1,0 +1,11 @@
+[package]
+name = "nexia-arm-probe"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+path = "probe.rs"
+
+[dependencies]
+touchhle-arm-interpreter = { path = "vendor/touchhle-arm-interpreter" }

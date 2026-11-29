@@ -1,0 +1,16 @@
+# Browser ARM CPU proof of concept
+
+This probe executes generated ARM and Thumb arithmetic in WebAssembly and checks that execution stops at the expected supervisor call. It uses a bounded in-memory buffer. A Safari game runtime still needs mapped guest memory, the original executable loader, and connections to platform services, graphics, and audio.
+
+The upstream CPU core uses native memory mappings and takes a concrete native memory type. The attached MPL 2.0 patch excludes native mappings from the WebAssembly build and lets the CPU accept its existing guest memory interface. Game-specific interpreter options remain disabled.
+
+From this directory, using Rust and Node.js 24 or newer:
+
+```sh
+rustup target add wasm32-unknown-unknown
+git clone https://github.com/moleworld-dev/touchhle-arm-interpreter.git vendor/touchhle-arm-interpreter
+git -C vendor/touchhle-arm-interpreter checkout c3df30cc84f64c618f0fef234b1792c8d2bafa8a
+git -C vendor/touchhle-arm-interpreter apply ../../interpreter.patch
+cargo build --release --locked --target wasm32-unknown-unknown
+node verify.mjs
+```
