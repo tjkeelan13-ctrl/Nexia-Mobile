@@ -4,11 +4,11 @@ Cartoon Wars 1's gameplay, difficulty, progression, rendering, audio, menus, and
 
 | Reference | Verified from the package | Role |
 | --- | --- | --- |
-| Android 1.1.7 | ZIP integrity passes, package ID is `com.gamevil.cartoonwars.one.global`, and the only native engine is a 32-bit ARM ELF in `lib/armeabi/libgameDSO.so`. The engine links against Android, logging, C and C++ libraries, and OpenGL ES 1 and 2. | Android behavior reference and fallback engine candidate. A browser backend needs ARM execution, Android/JNI services, and graphics and audio bridges. |
+| Android 1.1.7 | ZIP integrity passes, package ID is `com.gamevil.cartoonwars.one.global`, and the only native engine is a 32-bit ARM ELF in `lib/armeabi/libgameDSO.so`. The engine links against Android, logging, C and C++ libraries, and OpenGL ES 1 and 2. | Local source of original game files and an alternate engine for iPhone. |
 | iOS 1.1.4 | The complete archive passes ZIP integrity and begins with the exact bytes in the truncated upload. Its executable contains armv7 and armv7s slices. The package declares iOS 4.3. | First original iOS engine candidate. |
 | iOS 1.0.3 and 1.0.6 | The archives pass ZIP integrity and use the same bundle identifier. They declare iOS 2.2.1 and iOS 3.0, respectively. | Baseline comparison if a compatibility issue depends on the iOS framework version. |
 
-The original iOS executable links UIKit, Foundation, OpenGL ES, Core Audio, Audio Toolbox, AVFoundation, Core Graphics, Core Foundation, StoreKit, and supporting libraries. Upstream touchHLE targets desktop and Android. The desktop tests establish behavior of the original executable in an emulator. Safari still needs a browser-compatible CPU and platform implementation.
+The original iOS executable links UIKit, Foundation, OpenGL ES, Core Audio, Audio Toolbox, AVFoundation, Core Graphics, Core Foundation, StoreKit, and supporting libraries. The implementation target is Safari/WebKit on iOS 27.0.1 on Apple ARM64 iPhone hardware. The existing desktop emulator serves automated development tests.
 
 ## Desktop engine baseline
 
@@ -27,7 +27,7 @@ cargo build --release --locked
 ./target/release/touchHLE /private/path/to/Cartoon-Wars.ipa
 ```
 
-The [browser CPU probe](../probes/browser-cpu/README.md) executes generated ARM and Thumb instructions in WebAssembly and exercises the CPU's supervisor-call handoff. Package loading and the runtime's iOS platform integration remain separate from this CPU-level test.
+The [browser CPU probe](../probes/browser-cpu/README.md) maps ARM32 Mach-O segments from a locally provided IPA and executes the declared entry point in WebAssembly. In an automated WebKit run, the original 1.1.4 executable reached an unmapped address during startup. Dynamic linking and iOS platform calls remain implementation tasks.
 
 ## Browser host contract
 
@@ -35,8 +35,8 @@ A runtime adapter provides an asynchronous `start({ canvas, packageFile, saves }
 
 ## Feature-complete release gate
 
-- Boot the original binary through the complete introductory sequence and original menus on the target iPhone.
+- Boot the original binary through the complete introductory sequence and original menus in the fullscreen landscape Home Screen app on a physical ARM64 iPhone running iOS 27.0.1. Verify both landscape directions, safe areas, and rotation during play.
 - Compare the full set of original menus, difficulty choices, progression, graphics, music and effects against the same original version in its reference environment.
 - Verify representative early, middle and late stages, including victory, loss, retries and original progression persistence after closing the app.
-- Verify touch mapping, simultaneous touches, interruption and relaunch, game audio, and offline relaunch and play in airplane mode.
+- Verify responsive touch mapping, simultaneous touches, interruption and relaunch, original game audio, and offline relaunch and play in airplane mode. Measure memory on the target device during loading, long sessions, and repeated reloads.
 - Export one diagnostic report per session that identifies the build and relevant failures without exposing private data.
