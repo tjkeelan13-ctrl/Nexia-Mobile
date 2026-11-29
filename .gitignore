@@ -1,0 +1,10 @@
+dist/
+node_modules/
+*.apk
+*.ipa
+*.app/
+*.so
+*.dylib
+*.zip
+references-private/
+test-results/

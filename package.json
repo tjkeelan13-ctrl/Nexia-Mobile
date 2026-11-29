@@ -1,0 +1,17 @@
+{
+  "name": "nexia-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "npm run build && node --test tests/browser.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  }
+}
