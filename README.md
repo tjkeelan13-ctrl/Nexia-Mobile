@@ -1,6 +1,6 @@
 # Nexia Mobile
 
-Nexia Mobile is a local compatibility project for running original mobile games on a modern iPhone. Cartoon Wars 1 is the first target.
+Nexia Mobile runs original mobile games locally on Apple ARM64 iPhones. The sole release target is Safari/WebKit on iOS 27.0.1 as a fullscreen landscape Home Screen web app. Cartoon Wars 1 is the first target. The [project requirements](AGENTS.md) define the first playable release.
 
 ## Current build
 
@@ -15,12 +15,12 @@ Use Node.js 24 or newer.
 ```sh
 npm ci
 npm test
-npx playwright install chromium
-npm run test:browser
+npx playwright install webkit
+NEXIA_BROWSER=webkit npm run test:browser
 npm run build
 ```
 
-Serve `dist/` over HTTPS or localhost to test the service worker. The browser tests serve it from a project subpath to exercise the same layout as GitHub Pages.
+Serve `dist/` over HTTPS or localhost to test the service worker. The browser tests use Playwright WebKit and serve the launcher from a project subpath to match GitHub Pages. Verify the Home Screen experience on a physical iPhone before release.
 
 GitHub Actions runs the tests and publishes the allowlisted launcher output to Pages after a successful build. The repository must have **Settings → Pages → Source → GitHub Actions** enabled. A workflow run can also be started manually.
 
