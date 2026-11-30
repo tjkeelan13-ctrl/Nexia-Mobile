@@ -5,8 +5,9 @@ const web = new URL('../web/', import.meta.url);
 const dist = new URL('../dist/', import.meta.url);
 const probe = new URL('../probes/browser-cpu/', import.meta.url);
 const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'index.html', 'ios-runtime.js', 'manifest.webmanifest', 'package.js',
+  'icon-180.png', 'icon-192.png', 'icon-512.png',
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
-const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
+const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'cartoon-wars-save.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
   'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs', 'ios-files.mjs', 'ios-native.mjs', 'ios-png.mjs',
   'ios-run-loop.mjs', 'ios-storekit.mjs', 'ios-text.mjs',
   'ios-touches.mjs', 'ios-tree.mjs', 'mach-o.mjs', 'nib.mjs', 'objc.mjs',
@@ -17,7 +18,8 @@ if (sourceFiles.some((entry) => !entry.isFile() || !assets.includes(entry.name))
   throw new Error('Unexpected web files. Review the publication allowlist.');
 }
 const source = new Map();
-for (const name of assets) source.set(name, await readFile(new URL(name, web), 'utf8'));
+for (const name of assets) source.set(name, await readFile(new URL(name, web), name.endsWith('.png') ? undefined : 'utf8'));
+source.set('engine/save-data.mjs', await readFile(new URL('save-data.mjs', probe), 'utf8'));
 if (process.env.NEXIA_ENGINE_WASM_FILE) {
   const runtime = await readFile(process.env.NEXIA_ENGINE_WASM_FILE);
   if (!WebAssembly.validate(runtime)) throw new Error('Invalid WebAssembly CPU module');
@@ -35,6 +37,6 @@ source.set('sw.js', source.get('sw.js').replace('__BUILD__', build)
 
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist);
-if (source.has('engine/runtime.wasm')) await mkdir(new URL('engine/', dist));
+await mkdir(new URL('engine/', dist));
 await Promise.all([...source].map(([name, text]) => writeFile(new URL(name, dist), text)));
 console.log(`Built Nexia Mobile ${build}`);

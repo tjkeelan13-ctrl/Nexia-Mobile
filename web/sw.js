@@ -6,7 +6,6 @@ self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
     await cache.addAll([...urls].map((url) => new Request(url, { cache: 'reload' })));
-    await self.skipWaiting();
   })());
 });
 

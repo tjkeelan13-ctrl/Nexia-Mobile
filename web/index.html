@@ -4,20 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#14171b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="app-build" content="development">
   <meta name="engine-probe" content="disabled">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Nexia Mobile</title>
   <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png">
   <link rel="stylesheet" href="./style.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body>
-  <main>
+  <main hidden>
     <header>
       <p class="brand">Nexia Mobile</p>
       <h1>Cartoon Wars 1</h1>
       <p class="intro">Import an original game file from the Files app. The file stays on this device.</p>
+      <p id="install-help" class="intro">For direct startup, add Nexia to your iPhone Home Screen and import your game there once.</p>
     </header>
     <section aria-labelledby="package-heading">
       <h2 id="package-heading">Game file</h2>
@@ -40,7 +44,11 @@
     <section aria-labelledby="support-heading">
       <h2 id="support-heading">Troubleshooting</h2>
       <p id="offline-status" role="status">Checking offline access…</p>
-      <button type="button" id="export-diagnostics">Export diagnostics</button>
+      <p class="support">During gameplay, tap the blank margin at the left or above the game to open device options.</p>
+      <div class="actions">
+        <button type="button" id="open-device">Manage saves</button>
+        <button type="button" id="export-diagnostics">Export diagnostics</button>
+      </div>
       <p class="support" id="report-status" role="status"></p>
     </section>
     <footer id="build-label"></footer>
@@ -51,6 +59,9 @@
         <canvas id="game" width="320" height="480" aria-label="Original game display"></canvas>
         <p id="game-loading" role="status" hidden>Starting the original game…</p>
       </div>
+      <button type="button" id="play-options" aria-label="Device options" hidden><span>Device options</span></button>
+      <p id="rotate-help">Rotate iPhone for landscape play.</p>
+      <p id="save-warning" role="alert" hidden>Progress could not be saved to this device.</p>
     </div>
     <dialog id="game-alert" aria-labelledby="game-alert-title" aria-describedby="game-alert-message">
       <h2 id="game-alert-title"></h2>
@@ -58,5 +69,24 @@
       <div id="game-alert-actions" class="actions"></div>
     </dialog>
   </div>
+  <dialog id="device-dialog" aria-labelledby="device-title">
+    <h2 id="device-title">Device options</h2>
+    <p id="save-status" role="status"></p>
+    <div class="actions" id="device-save-actions" hidden>
+      <a id="backup-export" class="button" download="cartoon-wars.nexiasave" hidden>Export save backup</a>
+      <label class="button" for="backup-file">
+        Choose save backup
+        <input id="backup-file" class="file-input" type="file">
+      </label>
+      <button type="button" id="restore-backup" hidden>Restore selected backup</button>
+      <button type="button" id="restore-previous" hidden>Restore previous save</button>
+    </div>
+    <p id="backup-status" role="status"></p>
+    <div class="actions">
+      <button type="button" id="device-diagnostics">Export diagnostics</button>
+      <button type="button" id="open-setup" hidden>Game setup</button>
+      <button type="button" id="close-device">Done</button>
+    </div>
+  </dialog>
 </body>
 </html>

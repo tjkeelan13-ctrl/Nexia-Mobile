@@ -1,3 +1,11 @@
 # Save persistence requirements
 
 Automatically preserve original game progression, earned currency, upgrades, unlocked units, stage progress and settings using the original guest save format. Persist at original save checkpoints and flush pending writes on visibility changes and pagehide where possible; do not rely exclusively on unload. Preserve saves across refresh, home-screen relaunch, offline use and app updates. Use transactional IndexedDB writes, stable package identity, last-known-good recovery and explicit save export/import. Never overwrite a valid save with an empty or failed session. Test actual guest save restoration across browser contexts and updates. Preserve normal gameplay; no cheats or arbitrary mid-stage save states unless originally supported. iOS storage eviction remains possible; offer backups. Document verified behavior and remaining gaps.
+
+## Implementation
+
+Each completed native write stores the guest Documents container in IndexedDB under the SHA-256 fingerprint of the IPA. The current and previous distinct snapshots commit together, with checksums. Older raw save records are still readable. The runtime recovers a previous valid copy if the latest snapshot is damaged. If both snapshots are damaged, the user can restore a backup without starting a fresh session over the damaged record. Empty, incomplete and failed guest writes leave the previous data in place.
+
+Stage victory and Config confirmation use the original native checkpoints. For the verified iOS 1.1.4 executable, an accepted upgrade in the original Upgrade menu invokes the game's serializer when the native Auto Save setting is enabled. The compatibility layer observes the game's own gold and level changes and leaves purchase rules and difficulty intact. Original Save Game and Continue still use native UI and file formats. Background transitions forward the original iOS delegate callbacks and let queued transactions finish when WebKit allows execution.
+
+Device options exports and imports a checksummed `.nexiasave` record for the exact same package. It also supports restoring the previous valid local save. The Home Screen app and Safari can have separate stores. Backups move save data across them and remain useful if the device evicts local storage.

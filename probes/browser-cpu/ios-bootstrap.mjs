@@ -1,4 +1,5 @@
 import { runLinkedIos } from './dyld.mjs';
+import { bindUpgradeCheckpoint, matchesUpgradeCheckpoint } from './cartoon-wars-save.mjs';
 import { bindEagl } from './eagl.mjs';
 import { MissingGuestService } from './guest.mjs';
 import { bindIosAlerts } from './ios-alerts.mjs';
@@ -13,14 +14,16 @@ import { createObjc } from './objc.mjs';
 import { createUIKit, readUIKitStartup } from './uikit-boot.mjs';
 
 export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
-  const image = parseExecutable(await bundle.read('Cartoon-Wars', 28));
+  const executable = await bundle.read('Cartoon-Wars', 28);
+  const image = parseExecutable(executable);
+  const autoUpgrade = Boolean(saves && await matchesUpgradeCheckpoint(executable));
   const startup = await readUIKitStartup(bundle);
   const resources = iosResources(bundle, await saves?.load(), saves);
   return runLinkedIos(wasm, image, (guest, executable) =>
-    bindIosBootstrap(guest, executable, startup, resources, host), host.signal);
+    bindIosBootstrap(guest, executable, startup, resources, host, autoUpgrade), host.signal);
 }
 
-export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
+export function bindIosBootstrap(guest, image, startup, resources, host = {}, autoUpgrade = false) {
   const objc = createObjc(guest, image);
   bindIosText(guest, objc);
   const coreGraphics = bindCoreGraphics(guest, objc, resources);
@@ -31,6 +34,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
   const drainStoreKit = bindIosStoreKit(objc);
+  const upgradeCheckpoint = autoUpgrade ? bindUpgradeCheckpoint(guest) : undefined;
   const canary = objc.allocate(4);
   guest.writeWord(canary, crypto.getRandomValues(new Uint32Array(1))[0]);
   const constants = new Map();
@@ -73,6 +77,13 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
         let result = await ui.launch();
         if (result.stop === 'return' && result.phase === 'delegate') {
           result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
+            const upgrade = await upgradeCheckpoint?.();
+            if (upgrade) return upgrade;
+            const visibility = host.visibility?.();
+            if (visibility !== undefined) {
+              const lifecycle = await ui.visibility(visibility);
+              if (lifecycle) return lifecycle;
+            }
             const store = await drainStoreKit();
             if (store) return store;
             const choice = await alerts.drain();

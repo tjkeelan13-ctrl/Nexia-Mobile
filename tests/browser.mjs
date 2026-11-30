@@ -38,6 +38,17 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
     const manifest = await response.json();
     assert.equal(manifest.display, 'fullscreen');
     assert.equal(manifest.orientation, 'landscape');
+    assert.equal(manifest.id, './');
+    assert.equal(manifest.scope, './');
+    assert.equal(await page.locator('meta[name=apple-mobile-web-app-capable]').getAttribute('content'), 'yes');
+    const appleIcon = await page.locator('link[rel=apple-touch-icon]').getAttribute('href');
+    for (const [path, pixels] of [[appleIcon, 180], ...manifest.icons.map((icon) => [icon.src, parseInt(icon.sizes)])]) {
+      const icon = await page.request.get(new URL(path, page.url()).href);
+      assert.ok(icon.ok());
+      const png = await icon.body();
+      assert.equal(png.readUInt32BE(16), pixels);
+      assert.equal(png.readUInt32BE(20), pixels);
+    }
   });
 });
 
@@ -302,7 +313,8 @@ test('commits per-package saves across browser reloads and keeps them after file
       const storage = await openStorage();
       const { metadata } = await storage.activePackage();
       const slot = storage.saveSlot(metadata.id);
-      await slot.commit(new Uint8Array([2, 4, 8]));
+      const { encodeFiles } = await import('./engine/save-data.mjs');
+      await slot.commit(encodeFiles(new Map([['progress', new Uint8Array([2, 4, 8])]])));
       return metadata.id;
     });
     await page.getByRole('button', { name: 'Remove file' }).click();
@@ -311,11 +323,102 @@ test('commits per-package saves across browser reloads and keeps them after file
     const saves = await page.evaluate(async (id) => {
       const { openStorage } = await import('./storage.js');
       const storage = await openStorage();
+      const { decodeFiles } = await import('./engine/save-data.mjs');
       return [
-        Array.from(await storage.saveSlot(id).load()),
+        Array.from(decodeFiles(await storage.saveSlot(id).load()).get('progress')),
         await storage.saveSlot('e'.repeat(64)).load(),
       ];
     }, packageId);
     assert.deepEqual(saves, [[2, 4, 8], null]);
+  });
+});
+
+test('keeps a previous valid save after failed writes and recovers a damaged latest save', async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    const observed = await page.evaluate(async () => {
+      const { openStorage } = await import('./storage.js');
+      const { decodeFiles, encodeFiles } = await import('./engine/save-data.mjs');
+      const id = 'b'.repeat(64);
+      const save = (value) => encodeFiles(new Map([['progress', new Uint8Array([value])]]));
+      const read = (bytes) => decodeFiles(bytes).get('progress')[0];
+      const raw = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('nexia-mobile');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      async function edit(fetchRecord) {
+        await new Promise((resolve, reject) => {
+          const tx = raw.transaction('saves', 'readwrite');
+          const store = tx.objectStore('saves');
+          const request = store.get(id);
+          request.onsuccess = () => store.put(fetchRecord(request.result), id);
+          tx.oncomplete = resolve;
+          tx.onabort = reject;
+        });
+      }
+      await edit(() => save(1)); // version 1 stored the native container directly
+      const storage = await openStorage();
+      const slot = storage.saveSlot(id);
+      const legacy = read(await slot.load());
+      await slot.commit(save(2));
+      await slot.commit(save(2));
+      const rejected = await slot.commit(new Uint8Array()).then(() => false, () => true);
+      const before = await slot.inspect();
+      await edit((record) => {
+        record.current.bytes[record.current.bytes.length - 1] ^= 255;
+        return record;
+      });
+      const recovered = await slot.inspect();
+      const restored = read(await slot.load());
+      await slot.commit(save(3));
+      await slot.restorePrevious();
+      const rolledBack = read(await slot.load());
+      return [legacy, rejected, read(before.current.bytes), read(before.previous.bytes), recovered.recovered, restored, rolledBack];
+    });
+    assert.deepEqual(observed, [1, true, 2, 1, true, 1, 1]);
+  });
+});
+
+test('exports and restores a save in an isolated Home Screen storage context', async (t) => {
+  await withLauncher(t, async ({ page, url, openContext }) => {
+    const importPackage = (target) => target.locator('#import-file').setInputFiles({
+      name: 'fixture.apk', mimeType: 'application/octet-stream', buffer: apkFixture(),
+    });
+    await importPackage(page);
+    await page.getByText(/Stored on this device/).waitFor();
+    await page.evaluate(async () => {
+      const { openStorage } = await import('./storage.js');
+      const { encodeFiles } = await import('./engine/save-data.mjs');
+      const storage = await openStorage();
+      const id = (await storage.activePackage()).metadata.id;
+      await storage.saveSlot(id).commit(encodeFiles(new Map([['progress', new Uint8Array([27])]])));
+    });
+    await page.getByRole('button', { name: 'Manage saves' }).click();
+    const download = page.waitForEvent('download');
+    await page.getByRole('link', { name: 'Export save backup' }).click();
+    const exported = await download;
+    assert.equal(exported.suggestedFilename(), 'cartoon-wars.nexiasave');
+
+    const isolated = await openContext();
+    await isolated.addInitScript(() => Object.defineProperty(navigator, 'standalone', { value: true }));
+    const other = await isolated.newPage();
+    await other.goto(url);
+    await other.getByText('Choose a game file to check compatibility.').waitFor();
+    await importPackage(other);
+    await other.getByText(/Stored on this device/).waitFor();
+    await other.getByRole('button', { name: 'Manage saves' }).click();
+    await other.getByText('No progress has been saved yet.').waitFor();
+    await other.locator('#backup-file').setInputFiles({ name: 'bad.nexiasave', mimeType: 'application/octet-stream', buffer: Buffer.from('bad') });
+    await other.getByText(/not a valid Nexia Mobile save backup/).waitFor();
+    await other.locator('#backup-file').setInputFiles(await exported.path());
+    await other.getByRole('button', { name: 'Restore selected backup' }).click();
+    await other.getByText('Save restored.', { exact: true }).waitFor();
+    assert.equal(await other.evaluate(async () => {
+      const { openStorage } = await import('./storage.js');
+      const { decodeFiles } = await import('./engine/save-data.mjs');
+      const storage = await openStorage();
+      const id = (await storage.activePackage()).metadata.id;
+      return decodeFiles(await storage.saveSlot(id).load()).get('progress')[0];
+    }), 27);
   });
 });

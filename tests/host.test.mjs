@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
+import { bindUpgradeCheckpoint } from '../probes/browser-cpu/cartoon-wars-save.mjs';
 import { decodeWave } from '../probes/browser-cpu/ios-audio.mjs';
 import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
 import { createDiagnostics } from '../web/diagnostics.js';
@@ -53,6 +54,36 @@ test('selects bounded Retina raster density independently of guest touch coordin
   assert.equal(drawableScale({ width: 360, height: 240 }, 2), 2);
   assert.equal(drawableScale({ width: 960, height: 640 }, 3), 3);
   assert.equal(drawableScale({ width: 0, height: 0 }, 3), 1);
+});
+
+test('uses the original checkpoint only after an accepted Upgrade purchase with Auto Save enabled', async () => {
+  const container = 0x10000;
+  const state = 0x72000000;
+  const scene = state + 0x1a070;
+  const enabled = state + 0x33fc4;
+  const gold = state + 0x33ff4;
+  const level = state + 0x33ffc;
+  const memory = new Map([[0x27544, container], [container + 0x44, state], [scene, 2], [enabled, 1], [level, 1], [gold, 800]]);
+  const calls = [];
+  const sample = bindUpgradeCheckpoint({
+    readWord: (address) => memory.get(address) ?? 0,
+    async callAsync(entry, args) { calls.push([entry, ...args]); return { stop: 'return' }; },
+  });
+  await sample();
+  memory.set(scene, 9);
+  await sample();
+  memory.set(gold, 600);
+  await sample();
+  assert.deepEqual(calls, []);
+  memory.set(level, 2);
+  memory.set(gold, 400);
+  await sample();
+  assert.deepEqual(calls, [[0xae2d, state]]);
+  memory.set(enabled, 0);
+  memory.set(level, 3);
+  memory.set(gold, 200);
+  await sample();
+  assert.equal(calls.length, 1);
 });
 
 test('lays out text at its original point size with wrapping, clipping, and ellipsis', () => {

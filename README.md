@@ -4,9 +4,15 @@ Nexia Mobile runs original mobile games locally on Apple ARM64 iPhones. The sole
 
 ## Current build
 
-The launcher recognizes the Android 1.1.7 APK and legacy iOS packages, stores the active package locally, opens offline after its initial load, and exports a consolidated JSON diagnostic report. Original game execution remains in development. The save and touch interfaces are available to a compatibility backend.
+Nexia runs the original Cartoon Wars 1 iOS 1.1.4 engine through its WebAssembly runtime. Android 1.1.7 APKs and other legacy iOS packages can be imported for compatibility checks.
 
-Original game files are imported on the device. The repository, test fixtures, and deployment package contain project code and generated fixtures only. Diagnostic reports contain build and package version information and a bounded event list. They omit filenames, package data, hashes, saves, and host error messages.
+1. Open the site in Safari and choose **Add to Home Screen** with **Open as Web App** enabled.
+2. Open Nexia from its icon and import the original IPA once in that app. Later launches reuse the local IPA and open the original title. Use the original **Continue** button to resume saved progression.
+3. Tap the blank margin to the left of the game in landscape or above it in portrait to open **Device options**. That menu has save backups, recovery, diagnostics and game setup.
+
+To move progress from Safari into the Home Screen app or to another device, export a `.nexiasave` backup. Import the same IPA there first, then select the backup in **Device options** and choose **Restore selected backup**. The backup contains save data only. iPhone storage can be removed by the operating system or by clearing website data.
+
+Original game files are imported on the device. Project publications contain the compatibility runtime, Nexia launcher assets and synthetic test fixtures. Diagnostic reports contain build and package version information and a bounded event list. They omit filenames, package data, hashes, saves, and host error messages.
 
 ## Development
 

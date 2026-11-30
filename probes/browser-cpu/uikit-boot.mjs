@@ -277,5 +277,16 @@ export function createUIKit(guest, objc, startup, presentLink) {
   return {
     launch,
     touch: (event) => touches.deliver(objc.objects.get(application).keyWindow, event),
+    async visibility(hidden) {
+      const delegate = objc.objects.get(application).delegate;
+      const cls = objc.objects.get(delegate)?.cls;
+      const callbacks = hidden ? ['applicationWillResignActive:', 'applicationDidEnterBackground:']
+        : ['applicationWillEnterForeground:', 'applicationDidBecomeActive:'];
+      for (const selector of callbacks) {
+        if (!objc.find(cls, selector)) continue;
+        const result = await objc.invoke(delegate, selector, application);
+        if (result.stop !== 'return') return result;
+      }
+    },
   };
 }

@@ -6,20 +6,23 @@ import { chromium, devices, webkit } from 'playwright';
 
 const mime = {
   'html': 'text/html', 'js': 'text/javascript', 'mjs': 'text/javascript', 'css': 'text/css',
-  'webmanifest': 'application/manifest+json', 'wasm': 'application/wasm',
+  'webmanifest': 'application/manifest+json', 'wasm': 'application/wasm', 'png': 'image/png',
 };
 
-export async function withLauncher(t, execute, { landscape = false, observe } = {}) {
+export async function withLauncher(t, execute, { landscape = false, standalone = false, observe } = {}) {
+  let newBuild = false;
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
     const name = pathname.slice('/Nexia-Mobile/'.length) || 'index.html';
-    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest)$/.test(name)) {
+    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest|png)$/.test(name)) {
       response.writeHead(404).end();
       return;
     }
     try {
-      const bytes = await readFile(new URL('../dist/' + name, import.meta.url));
-      response.writeHead(200, { 'Content-Type': mime[name.split('.').at(-1)] }).end(bytes);
+      let bytes = await readFile(new URL('../dist/' + name, import.meta.url));
+      if (newBuild && name === 'sw.js') bytes = bytes.toString().replace("const CACHE = 'nexia-mobile-", "const CACHE = 'nexia-mobile-update-");
+      if (newBuild && name === 'index.html') bytes = bytes.toString().replace(/(name="app-build" content=")/, '$1update-');
+      response.writeHead(200, { 'Content-Type': mime[name.split('.').at(-1)], 'Cache-Control': 'no-cache' }).end(bytes);
     } catch {
       response.writeHead(404).end();
     }
@@ -32,14 +35,20 @@ export async function withLauncher(t, execute, { landscape = false, observe } = 
   const browser = await browserType.launch({ executablePath });
   t.after(() => browser.close());
   const profile = landscape ? 'iPhone 15 landscape' : 'iPhone 15';
-  const context = await browser.newContext({ ...devices[profile], defaultBrowserType: browserType.name() });
-  if (observe) await context.addInitScript(observe);
-  context.setDefaultTimeout(5000);
+  async function openContext() {
+    const context = await browser.newContext({ ...devices[profile], defaultBrowserType: browserType.name() });
+    if (standalone) await context.addInitScript(() => Object.defineProperty(navigator, 'standalone', { value: true }));
+    if (observe) await context.addInitScript(observe);
+    context.setDefaultTimeout(5000);
+    return context;
+  }
+  const context = await openContext();
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(`http://127.0.0.1:${server.address().port}/Nexia-Mobile/`);
+  const url = `http://127.0.0.1:${server.address().port}/Nexia-Mobile/`;
+  await page.goto(url);
   await page.getByText('Choose a game file to check compatibility.').waitFor();
-  await execute({ context, page });
+  await execute({ context, page, url, openContext, publishUpdate: () => { newBuild = true; } });
   assert.deepEqual(errors, []);
 }

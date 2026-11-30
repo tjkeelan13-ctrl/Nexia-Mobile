@@ -5,7 +5,7 @@ export function runtimeFor(kind, playable = false) {
   return kind === 'ipa' && playable ? iosRuntime : null;
 }
 
-export async function startRuntime(adapter, { canvas, file, save, diagnostics, presentAlert, presentLink, onStop, signal }) {
+export async function startRuntime(adapter, { canvas, file, save, diagnostics, presentAlert, presentLink, onStop, onSaveFailed, signal }) {
   let session;
   let unbind;
   try {
@@ -20,11 +20,13 @@ export async function startRuntime(adapter, { canvas, file, save, diagnostics, p
       audioFailed: () => diagnostics.add('audio-failed'),
       saves: {
         load: () => save.load(),
+        flush: () => save.flush(),
         async commit(bytes) {
           try {
             await save.commit(bytes);
           } catch (error) {
             diagnostics.add('save-failed');
+            onSaveFailed?.();
             throw error;
           }
         },
@@ -32,9 +34,13 @@ export async function startRuntime(adapter, { canvas, file, save, diagnostics, p
     });
     unbind = bindTouches(canvas, (event) => session.touch(event), session.rotation, session.dimensions);
     diagnostics.add('engine-started');
-    return async () => {
-      unbind();
-      await session.close();
+    return {
+      pause: (paused) => session.pause?.(paused),
+      flush: () => save.flush(),
+      async close() {
+        unbind();
+        await session.close();
+      },
     };
   } catch (error) {
     if (!signal?.aborted) diagnostics.add('engine-failed');

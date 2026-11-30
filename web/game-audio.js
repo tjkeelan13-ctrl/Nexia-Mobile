@@ -49,16 +49,18 @@ export function createGameAudio(context, reportFailure, destination = context.de
     source.connect(gain);
     gain.connect(destination);
     source.onended = () => end(voice);
-    source.start();
-    if (loops > 0) source.stop(context.currentTime + buffer.duration * (loops + 1));
+    const offset = Math.min(buffer.duration, voice.offset);
+    voice.started = context.currentTime;
+    source.start(0, offset);
+    if (loops > 0) source.stop(context.currentTime + buffer.duration * (loops + 1) - offset);
   }
 
   return {
-    play(sound, { receiver, loops = 0, volume = 1 } = {}) {
+    play(sound, { receiver, loops = 0, volume = 1, offset = 0 } = {}) {
       if (closed) return;
       if (receiver) end(music.get(receiver));
       if (voices.size >= maxVoices) end([...voices].find((voice) => !voice.receiver) ?? voices.values().next().value);
-      const voice = { receiver, volume };
+      const voice = { receiver, volume, offset };
       voices.add(voice);
       if (receiver) music.set(receiver, voice);
       start(sound, voice, loops).catch(() => {
@@ -68,6 +70,13 @@ export function createGameAudio(context, reportFailure, destination = context.de
     },
     stop(receiver) { end(music.get(receiver)); },
     isPlaying(receiver) { return music.has(receiver); },
+    currentTime(receiver) {
+      const voice = music.get(receiver);
+      if (!voice?.source) return voice?.offset;
+      const time = voice.offset + context.currentTime - voice.started;
+      const duration = voice.source.buffer.duration;
+      return voice.source.loop ? time % duration : Math.min(time, duration);
+    },
     setVolume(receiver, volume) {
       const voice = music.get(receiver);
       if (voice) {

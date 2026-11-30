@@ -1,62 +1,7 @@
-import { MissingGuestService } from './guest.mjs';
+import { decodeFiles, encodeFiles, FILE_LIMIT, member, SAVE_LIMIT } from './save-data.mjs';
 
 const BUNDLE = '/Application/Cartoon-Wars.app';
 const DOCUMENTS = '/Documents';
-const SAVE_LIMIT = 4 * 1024 * 1024;
-const FILE_LIMIT = 128;
-const encode = new TextEncoder();
-const decode = new TextDecoder('utf-8', { fatal: true });
-
-function member(path) {
-  if (typeof path !== 'string' || path.length > 512 || !path ||
-      !path.split('/').every((part) => part && part !== '.' && part !== '..' && !/[\\\0]/.test(part))) return undefined;
-  return path;
-}
-
-function decodeFiles(bytes) {
-  const files = new Map();
-  if (bytes === null || bytes === undefined) return files;
-  if (!(bytes instanceof Uint8Array) || bytes.length < 4 || bytes.length > SAVE_LIMIT) {
-    throw new Error('Invalid guest save data');
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const count = view.getUint32(0, true);
-  let cursor = 4;
-  if (count > FILE_LIMIT) throw new Error('Invalid guest save data');
-  for (let index = 0; index < count; index++) {
-    if (cursor + 6 > bytes.length) throw new Error('Invalid guest save data');
-    const nameLength = view.getUint16(cursor, true);
-    const size = view.getUint32(cursor + 2, true);
-    cursor += 6;
-    if (cursor + nameLength + size > bytes.length) throw new Error('Invalid guest save data');
-    const name = member(decode.decode(bytes.subarray(cursor, cursor + nameLength)));
-    cursor += nameLength;
-    if (!name || files.has(name)) throw new Error('Invalid guest save data');
-    files.set(name, bytes.slice(cursor, cursor + size));
-    cursor += size;
-  }
-  if (cursor !== bytes.length) throw new Error('Invalid guest save data');
-  return files;
-}
-
-function encodeFiles(files) {
-  const entries = [...files].map(([name, value]) => [encode.encode(name), value]);
-  const total = entries.reduce((size, [name, value]) => size + 6 + name.length + value.length, 4);
-  if (entries.length > FILE_LIMIT || total > SAVE_LIMIT) throw new MissingGuestService('iOS save capacity');
-  const bytes = new Uint8Array(total);
-  const view = new DataView(bytes.buffer);
-  view.setUint32(0, entries.length, true);
-  let cursor = 4;
-  for (const [name, value] of entries) {
-    view.setUint16(cursor, name.length, true);
-    view.setUint32(cursor + 2, value.length, true);
-    bytes.set(name, cursor + 6);
-    bytes.set(value, cursor + 6 + name.length);
-    cursor += 6 + name.length + value.length;
-  }
-  return bytes;
-}
-
 export function iosResources(bundle, saveData = null, saves) {
   return {
     bundleMember(path) {
@@ -142,7 +87,10 @@ export function bindIosFiles(guest, objc, resources) {
       const length = size * count;
       const offset = stream.append ? stream.bytes.length : stream.offset;
       const end = offset + length;
-      if (!Number.isSafeInteger(end) || end > SAVE_LIMIT) return 0;
+      if (!Number.isSafeInteger(end) || end > SAVE_LIMIT) {
+        stream.failed = true;
+        return 0;
+      }
       const value = guest.bytes(source, length);
       if (end > stream.bytes.length) {
         const bytes = new Uint8Array(end);
@@ -161,12 +109,18 @@ export function bindIosFiles(guest, objc, resources) {
       const stream = streams.get(handle);
       if (!stream) return 0xffffffff;
       streams.delete(handle);
+      if (stream.failed) return 0xffffffff;
       if (stream.dirty) {
+        if (!stream.bytes.length) return 0;
         const updated = new Map(documents);
         updated.set(stream.name, stream.bytes);
         // Check the same bound during diagnostics, which use a temporary filesystem.
-        if (!resources?.commit) encodeFiles(updated);
-        else await resources.commit(updated);
+        try {
+          if (!resources?.commit) encodeFiles(updated);
+          else await resources.commit(updated);
+        } catch {
+          return 0xffffffff;
+        }
         documents.set(stream.name, stream.bytes);
       }
       return 0;

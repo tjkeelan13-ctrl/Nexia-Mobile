@@ -1,6 +1,5 @@
 const DATABASE = 'nexia-mobile';
 const STORES = ['packages', 'saves', 'settings'];
-const MAX_SAVE_BYTES = 16 * 1024 * 1024;
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -16,7 +15,8 @@ function openDatabase() {
 
 function run(db, stores, mode, operation) {
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(stores, mode);
+    const transaction = mode === 'readwrite' && stores.includes('saves')
+      ? db.transaction(stores, mode, { durability: 'strict' }) : db.transaction(stores, mode);
     const request = operation(transaction);
     transaction.oncomplete = () => resolve(request?.result);
     transaction.onabort = () => reject(transaction.error ?? new Error('Storage transaction aborted'));
@@ -44,6 +44,87 @@ export async function openStorage() {
         };
       };
     });
+  }
+
+  function saveSlot(packageId) {
+    if (!/^[a-f0-9]{64}$/.test(packageId)) throw new TypeError('Invalid package identifier');
+    let pending = Promise.resolve();
+
+    async function inspect(record) {
+      const { checkedSnapshot } = await import('./engine/save-data.mjs');
+      const [current, previous] = await Promise.all([
+        checkedSnapshot(record instanceof Uint8Array ? record : record?.current),
+        checkedSnapshot(record?.previous),
+      ]);
+      return { current: current ?? previous, previous: current ? previous : null,
+        recovered: Boolean(!current && previous), damaged: Boolean(record && !current && !previous) };
+    }
+
+    async function update(change) {
+      const { equalBytes } = await import('./engine/save-data.mjs');
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const before = await get('saves', packageId);
+        const state = await inspect(before);
+        const data = change(state);
+        if (!data) return;
+        const updated = await run(db, ['saves'], 'readwrite', (tx) => {
+          const saves = tx.objectStore('saves');
+          const confirmed = saves.get(packageId);
+          const result = { result: false };
+          confirmed.onsuccess = () => {
+            const latest = confirmed.result;
+            const same = before === undefined ? latest === undefined
+              : before instanceof Uint8Array ? equalBytes(before, latest)
+              : latest !== undefined && !(latest instanceof Uint8Array) && before?.revision === latest?.revision;
+            if (!same) return;
+            saves.put({ ...data, revision: crypto.randomUUID() }, packageId);
+            result.result = true;
+            tx.commit?.();
+          };
+          return result;
+        });
+        if (updated) return;
+      }
+      throw new Error('Save changed in another window');
+    }
+
+    function queue(work) {
+      const saved = pending.then(work);
+      pending = saved.catch(() => {});
+      return saved;
+    }
+
+    return {
+      async inspect() { return inspect(await get('saves', packageId)); },
+      async load() {
+        const state = await inspect(await get('saves', packageId));
+        if (state.damaged) throw new Error('Game save could not be recovered');
+        return state.current?.bytes ?? null;
+      },
+      commit: (bytes) => queue(async () => {
+        const { equalBytes, snapshot } = await import('./engine/save-data.mjs');
+        const current = await snapshot(bytes);
+        await update((state) => {
+          if (state.damaged) throw new Error('Game save could not be recovered');
+          const same = state.current && equalBytes(state.current.hash, current.hash);
+          if (same && !state.recovered) return;
+          return { current, previous: same ? null : state.current };
+        });
+      }),
+      flush: () => pending,
+      restorePrevious: () => queue(() => update(({ current, previous }) => {
+        if (!previous) throw new Error('No earlier save is available');
+        return { current: previous, previous: current };
+      })),
+      restoreBackup: (file) => queue(async () => {
+        const { equalBytes, readBackup } = await import('./engine/save-data.mjs');
+        const current = await readBackup(file, packageId);
+        await update((state) => {
+          if (state.current && equalBytes(state.current.hash, current.hash) && !state.recovered) return;
+          return { current, previous: state.current };
+        });
+      }),
+    };
   }
 
   return {
@@ -85,18 +166,7 @@ export async function openStorage() {
         };
       });
     },
-    saveSlot(packageId) {
-      if (!/^[a-f0-9]{64}$/.test(packageId)) throw new TypeError('Invalid package identifier');
-      return {
-        load: async () => (await get('saves', packageId)) ?? null,
-        commit: async (bytes) => {
-          if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_SAVE_BYTES) {
-            throw new TypeError('Invalid save data');
-          }
-          await put('saves', packageId, bytes);
-        },
-      };
-    },
+    saveSlot,
     loadDiagnostics: async () => (await get('settings', 'diagnostics')) ?? [],
     storeDiagnostics: (events) => put('settings', 'diagnostics', events),
   };

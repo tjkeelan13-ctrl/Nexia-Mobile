@@ -29,6 +29,9 @@ export const iosRuntime = {
     const window = document.defaultView;
     const pending = [];
     let pageSuspended = false;
+    let hostPaused = false;
+    let background = false;
+    let pendingVisibility;
     let logicalSize;
     let gameAudio;
     try {
@@ -37,9 +40,18 @@ export const iosRuntime = {
     } catch {
       audioFailed();
     }
-    function onVisibility() {
-      if (document.hidden || pageSuspended) gameAudio?.suspend();
+    function updateAudio() {
+      if (background || hostPaused) gameAudio?.suspend();
       else gameAudio?.resume();
+    }
+    function onVisibility() {
+      const hidden = document.hidden || pageSuspended;
+      if (background !== hidden) {
+        background = hidden;
+        pendingVisibility = hidden;
+      }
+      if (hidden) void saves.flush();
+      updateAudio();
     }
     const events = { signal: stop.signal };
     document.addEventListener('visibilitychange', onVisibility, events);
@@ -52,6 +64,8 @@ export const iosRuntime = {
       onVisibility();
     }, events);
     canvas.addEventListener('pointerdown', () => gameAudio?.resume(), { signal: stop.signal });
+    canvas.addEventListener('pointerup', () => gameAudio?.resume(), { signal: stop.signal });
+    if (document.hidden) onVisibility();
 
     let ready = false;
     let resolveFrame;
@@ -80,7 +94,12 @@ export const iosRuntime = {
         ]);
         if (stop.signal.aborted) return;
         const report = await runIosBundle(wasm.instance.exports, bundle, {
-          saves, audio: gameAudio, signal: stop.signal, paused: () => document.hidden || pageSuspended,
+          saves, audio: gameAudio, signal: stop.signal, paused: () => background || hostPaused,
+          visibility() {
+            const next = pendingVisibility;
+            pendingVisibility = undefined;
+            return next;
+          },
           presentAlert, presentLink,
           input: () => pending.splice(0, 32),
           graphics: {
@@ -126,6 +145,10 @@ export const iosRuntime = {
     return {
       rotation: 'left',
       dimensions: () => logicalSize,
+      pause(paused) {
+        hostPaused = paused;
+        updateAudio();
+      },
       touch(event) {
         if (stop.signal.aborted) return;
         const last = pending.at(-1);
@@ -135,6 +158,7 @@ export const iosRuntime = {
       async close() {
         stop.abort();
         await execution;
+        await saves.flush();
       },
     };
   },

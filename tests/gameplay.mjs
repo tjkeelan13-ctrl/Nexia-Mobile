@@ -20,6 +20,7 @@ function observeGame() {
     const gl = getContext.call(this, type, ...args);
     if (type !== 'webgl' || !gl || this.id !== 'game' || observed.has(gl)) return gl;
     observed.add(gl);
+    observation.corner = '';
     let framebuffer;
     const bind = gl.bindFramebuffer.bind(gl);
     gl.bindFramebuffer = (target, value) => {
@@ -83,12 +84,16 @@ async function show(page, scene) {
 function matchesScene(actual, expected) {
   return expected.split(',').every((value, i) => Math.abs(Number(actual.split(',')[i]) - Number(value)) <= 3);
 }
+async function waitForFrames(page, count = 5) {
+  const before = await page.evaluate(() => window.gameObservation.frames);
+  await page.waitForFunction((target) => window.gameObservation.frames >= target, before + count);
+}
 async function play(page) {
   await page.getByRole('button', { name: 'Play', exact: true }).click();
   await show(page, GAME.menu);
 }
 async function tap(page, x, y, hold = 100) {
-  const box = await page.locator('#game').boundingBox();
+  const box = await page.locator('#game').boundingBox({ timeout: 15000 });
   assert.ok(box);
   const px = box.x + box.width * x / 480;
   const py = box.y + box.height * y / 320;
@@ -98,14 +103,14 @@ async function tap(page, x, y, hold = 100) {
   await page.mouse.up();
 }
 async function touch(page, x, y) {
-  const box = await page.locator('#game').boundingBox();
+  const box = await page.locator('#game').boundingBox({ timeout: 15000 });
   assert.ok(box);
   await page.touchscreen.tap(box.x + box.width * x / 480, box.y + box.height * y / 320);
 }
 async function importGame(page) {
   await page.locator('#import-file').setInputFiles(gameFile);
-  await page.getByText('The Nexia launcher is available offline.').waitFor();
-  await page.getByRole('button', { name: 'Play', exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#offline-status').textContent.includes('available offline.'));
+  await page.waitForFunction(() => document.querySelector('#package-status').textContent.includes('Stored on this device'));
 }
 async function savedBytes(page) {
   return page.evaluate(async () => {
@@ -114,6 +119,18 @@ async function savedBytes(page) {
     const { metadata } = await storage.activePackage();
     const data = await storage.saveSlot(metadata.id).load();
     return data ? Array.from(data) : [];
+  });
+}
+async function savedProgress(page) {
+  return page.evaluate(async () => {
+    const [{ openStorage }, { decodeFiles }] = await Promise.all([
+      import('./storage.js'), import('./engine/save-data.mjs'),
+    ]);
+    const storage = await openStorage();
+    const { metadata } = await storage.activePackage();
+    const bytes = decodeFiles(await storage.saveSlot(metadata.id).load()).get('lev.bz');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return { stage: view.getUint32(0, true), gold: view.getUint32(4, true), warrior: view.getUint32(8, true) };
   });
 }
 async function frameRegion(page, region = [220, 100, 80, 280]) {
@@ -129,12 +146,14 @@ async function frameRegion(page, region = [220, 100, 80, 280]) {
   }, region);
 }
 
-test('starts a normal new game, uses the native save prompt, and reloads offline', options, async (t) => {
-  await withLauncher(t, async ({ context, page }) => {
+test('opens the original title from the Home Screen and keeps a native save through an offline update', options, async (t) => {
+  await withLauncher(t, async ({ context, page, url, openContext, publishUpdate }) => {
     await importGame(page);
+    await show(page, GAME.menu);
+    assert.equal(await page.locator('main').isVisible(), false);
     await context.setOffline(true);
     await page.reload();
-    await play(page);
+    await show(page, GAME.menu);
     assert.equal(await page.getByRole('button', { name: 'Exit game' }).count(), 0);
     assert.deepEqual(await page.locator('#game').evaluate((canvas) => [canvas.width, canvas.height]), [960, 1440]);
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
@@ -143,6 +162,17 @@ test('starts a normal new game, uses the native save prompt, and reloads offline
     assert.equal(await page.evaluate(() => window.gameObservation.frames), paused);
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
     await page.waitForFunction((frames) => window.gameObservation.frames > frames, paused);
+    await show(page, GAME.menu);
+    await waitForFrames(page);
+    const settingsBefore = await savedBytes(page);
+    await tap(page, 270, 222, 150);
+    await waitForFrames(page);
+    await tap(page, 360, 232, 150); // Original Blood toggle.
+    await waitForFrames(page);
+    await tap(page, 240, 285, 150); // Original Config OK checkpoint.
+    await waitForFrames(page);
+    await show(page, GAME.menu);
+    assert.notDeepEqual(await savedBytes(page), settingsBefore, 'Original Config did not save its changed setting');
     await touch(page, 270, 163);
     const alert = page.getByRole('dialog');
     await alert.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -156,25 +186,71 @@ test('starts a normal new game, uses the native save prompt, and reloads offline
     await alert.getByRole('button', { name: 'OK', exact: true }).click();
     const written = await savedBytes(page);
     assert.ok(written.length > 0);
+    await page.locator('#play-options').click();
+    const device = page.getByRole('dialog', { name: 'Device options' });
+    const downloaded = page.waitForEvent('download');
+    await device.getByRole('link', { name: 'Export save backup' }).click();
+    const backup = await downloaded;
+    const backupPath = await backup.path();
+    await device.getByRole('button', { name: 'Done' }).click();
 
-    await page.reload();
-    assert.deepEqual(await savedBytes(page), written);
-    await play(page);
-    await touch(page, 400, 164);
-    await show(page, GAME.stage);
-    assert.equal(await frameRegion(page), headline);
     const audio = await page.evaluate(() => window.gameObservation.peak);
     assert.ok(audio > 0.02, 'Original audio reaches the Web Audio mixer');
-  }, { landscape: true, observe: observeGame });
+    await context.setOffline(false);
+    publishUpdate();
+    await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
+    await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.ready).waiting));
+    const metadata = await page.locator('meta[name=app-build]').getAttribute('content');
+    assert.equal(metadata.startsWith('update-'), false);
+    await page.close();
+
+    const reopened = await context.newPage();
+    await reopened.goto(new URL('/outside-app', url).href);
+    await reopened.waitForFunction(async (scope) => {
+      const registration = await navigator.serviceWorker.getRegistration(scope);
+      return registration?.active?.state === 'activated' && !registration.waiting;
+    }, url);
+    await context.setOffline(true);
+    await reopened.goto(url);
+    assert.equal(await reopened.locator('meta[name=app-build]').getAttribute('content'), 'update-' + metadata);
+    await show(reopened, GAME.menu);
+    assert.equal(await reopened.locator('main').isVisible(), false);
+    assert.deepEqual(await savedBytes(reopened), written);
+    await touch(reopened, 400, 164);
+    await show(reopened, GAME.stage);
+    assert.equal(await frameRegion(reopened), headline);
+    await reopened.close();
+
+    const separate = await openContext();
+    const migrated = await separate.newPage();
+    await migrated.goto(url);
+    await migrated.getByText('Choose a game file to check compatibility.').waitFor();
+    await importGame(migrated);
+    await show(migrated, GAME.menu);
+    await migrated.locator('#play-options').click();
+    const tools = migrated.getByRole('dialog', { name: 'Device options' });
+    await tools.locator('#backup-file').setInputFiles(backupPath);
+    await tools.getByRole('button', { name: 'Restore selected backup' }).click();
+    await tools.getByText('Save restored.', { exact: true }).waitFor();
+    await separate.setOffline(true);
+    await tools.getByRole('button', { name: 'Done' }).click();
+    await migrated.locator('#play-options').waitFor({ timeout: 15000 });
+    await show(migrated, GAME.menu);
+    assert.deepEqual(await savedBytes(migrated), written);
+    await tap(migrated, 400, 164, 150);
+    await show(migrated, GAME.stage);
+    assert.equal(await frameRegion(migrated), headline);
+  }, { landscape: true, standalone: true, observe: observeGame });
 });
 
-test('wins the original first battle and continues the earned stage offline', options, async (t) => {
+test('automatically saves the original battle victory and Warrior upgrade', options, async (t) => {
   await withLauncher(t, async ({ context, page }) => {
     await importGame(page);
     await play(page);
     await tap(page, 400, 164);
     await show(page, GAME.stage);
     const stageOne = await frameRegion(page);
+    const initialSave = await savedProgress(page);
     await tap(page, 150, 152);
     await show(page, GAME.tutorial);
     for (let i = 0; i < 9; i++) {
@@ -195,6 +271,9 @@ test('wins the original first battle and continues the earned stage offline', op
     await show(page, GAME.stage);
     const earnedStage = await frameRegion(page);
     assert.notEqual(earnedStage, stageOne);
+    const victorySave = await savedProgress(page);
+    assert.ok(victorySave.stage > initialSave.stage && victorySave.gold > initialSave.gold,
+      'Original victory and earned gold did not save automatically');
 
     await tap(page, 330, 151);
     await page.waitForFunction((stage) => window.gameObservation.corner !== stage, GAME.stage);
@@ -207,16 +286,19 @@ test('wins the original first battle and continues the earned stage offline', op
     do levelTwo = await frameRegion(page, warrior);
     while (levelTwo === levelOne && Date.now() < upgradeDeadline);
     assert.notEqual(levelTwo, levelOne, 'The original Warrior upgrade did not change its level');
+    await page.waitForTimeout(300);
+    const upgradedSave = await savedProgress(page);
+    assert.equal(upgradedSave.warrior, victorySave.warrior + 1, 'Original upgrade did not save automatically');
+    assert.ok(upgradedSave.gold < victorySave.gold, 'The original gold cost did not persist');
     await tap(page, 415, 294);
     await show(page, GAME.stage);
-
-    await tap(page, 330, 215);
-    const alert = page.getByRole('dialog');
-    await alert.getByText('Successfully Saved', { exact: true }).waitFor();
-    await alert.getByRole('button', { name: 'OK', exact: true }).click();
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    await page.waitForTimeout(550);
+    assert.deepEqual(await savedProgress(page), upgradedSave);
     await context.setOffline(true);
     await page.reload();
     await play(page);
+    assert.deepEqual(await savedProgress(page), upgradedSave);
     await tap(page, 400, 164);
     await show(page, GAME.stage);
     assert.equal(await frameRegion(page), earnedStage);

@@ -11,10 +11,16 @@ const play = element('play');
 const checkEngine = element('check-engine');
 const playScreen = element('play-screen');
 const gameAlert = element('game-alert');
+const deviceDialog = element('device-dialog');
 const launcher = document.querySelector('main');
 let canvas = element('game');
 const build = document.querySelector('meta[name=app-build]').content;
 const engineProbe = document.querySelector('meta[name=engine-probe]')?.content === 'enabled';
+const installed = navigator.standalone === true || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
+if (installed) {
+  playScreen.dataset.installed = '';
+  element('install-help').textContent = 'Import your IPA once. Nexia will reopen it automatically.';
+}
 
 const messages = {
   'archive-size': 'Choose an APK or IPA under 64 MB.',
@@ -27,8 +33,9 @@ const messages = {
 
 let storage;
 let active;
-let closeRuntime;
+let session;
 let gameController;
+let releaseGame;
 let playable = false;
 let offlineReady = false;
 let busy = true;
@@ -64,11 +71,11 @@ async function updatePlayable() {
 function render() {
   picker.disabled = busy || !storage;
   element('import-label').setAttribute('aria-disabled', String(picker.disabled));
-  remove.hidden = !active || Boolean(closeRuntime);
+  remove.hidden = !active || Boolean(session);
   remove.disabled = busy;
   const metadata = active?.metadata;
   const adapter = runtimeFor(metadata?.kind, playable);
-  play.hidden = !adapter || Boolean(closeRuntime);
+  play.hidden = !adapter || Boolean(session);
   play.disabled = busy;
   checkEngine.hidden = !engineProbe || !active || Boolean(adapter);
   checkEngine.disabled = busy;
@@ -79,11 +86,26 @@ function render() {
     element('engine-status').textContent = engineCheckStatus ??
       (engineProbe ? 'Play requires the original Cartoon Wars 1 iOS 1.1.4 IPA.' :
         'Package recognized. The original game runtime is unavailable in this build.');
-  } else if (adapter && !closeRuntime) {
+  } else if (adapter && !session) {
     element('engine-status').textContent = 'Ready to start the original engine.';
   } else if (!adapter) {
     element('engine-status').textContent = 'The game runtime is unavailable in this build.';
   }
+}
+
+function retainInstallation() {
+  if (installed) void navigator.storage?.persist?.().catch(() => {});
+}
+
+function holdGame(packageId) {
+  if (!navigator.locks) return Promise.resolve(() => {});
+  return new Promise((resolve, reject) => {
+    const finished = navigator.locks.request('nexia-game-' + packageId, { ifAvailable: true }, (lock) => {
+      if (!lock) return resolve(null);
+      return new Promise((release) => resolve(() => { release(); return finished; }));
+    });
+    finished.catch(reject);
+  });
 }
 
 picker.addEventListener('change', async () => {
@@ -97,11 +119,14 @@ picker.addEventListener('change', async () => {
   try {
     const metadata = await inspectPackage(file);
     metadata.id = await fingerprint(file);
-    await storage.importPackage(metadata, file);
-    active = { metadata, file };
+    if (active?.metadata.id !== metadata.id) {
+      await storage.importPackage(metadata, file);
+      active = { metadata, file };
+      diagnostics.add('package-imported');
+    }
     await updatePlayable();
     engineCheckStatus = undefined;
-    diagnostics.add('package-imported');
+    retainInstallation();
     if (!runtimeFor(metadata.kind, playable)) diagnostics.add('engine-unavailable');
   } catch (error) {
     diagnostics.add(messages[error.code] ? error.code : 'package-store-failed');
@@ -110,6 +135,7 @@ picker.addEventListener('change', async () => {
     busy = false;
     render();
   }
+  if (installed && playable && !feedback.textContent) void startGame();
 });
 
 remove.addEventListener('click', async () => {
@@ -196,65 +222,84 @@ function presentLink(href) {
 }
 
 async function leaveGame() {
-  const controller = gameController;
-  controller?.abort();
-  const close = closeRuntime;
-  closeRuntime = undefined;
+  gameController?.abort();
+  const running = session;
+  session = undefined;
   if (gameAlert.open) gameAlert.close();
-  if (close) {
-    await close();
-    if (gameController === controller) gameController = undefined;
+  try {
+    await running?.close();
+  } finally {
+    await releaseGame?.();
+    releaseGame = undefined;
+    gameController = undefined;
   }
   playScreen.hidden = true;
+  element('play-options').hidden = true;
   element('game-loading').hidden = true;
-  launcher.inert = false;
+  launcher.hidden = false;
   render();
 }
 
-play.addEventListener('click', async () => {
+async function startGame() {
   const adapter = runtimeFor(active?.metadata.kind, playable);
   if (!adapter || busy || gameController) return;
+  if (installed) {
+    try { void screen.orientation?.lock?.('landscape').catch(() => {}); } catch {}
+  }
   const controller = new AbortController();
   gameController = controller;
+  busy = true;
+  render();
+  launcher.hidden = true;
+  playScreen.hidden = false;
+  element('game-loading').hidden = false;
+  element('save-warning').hidden = true;
   const fresh = canvas.cloneNode(false);
   canvas.replaceWith(fresh);
   canvas = fresh;
-  busy = true;
-  render();
-  playScreen.hidden = false;
-  element('game-loading').hidden = false;
-  launcher.inert = true;
-  let failed = false;
+  let failure;
+  const stopped = 'The original engine stopped. Export diagnostics to report the failure.';
   const status = element('engine-status');
   try {
-    closeRuntime = await startRuntime(adapter, {
+    releaseGame = await holdGame(active.metadata.id);
+    if (!releaseGame) {
+      failure = 'This game is open in another window.';
+      await leaveGame();
+      return;
+    }
+    session = await startRuntime(adapter, {
       canvas, file: active.file, save: storage.saveSlot(active.metadata.id), diagnostics,
       signal: controller.signal,
       presentAlert,
       presentLink,
+      onSaveFailed() { element('save-warning').hidden = false; },
       onStop(engine) {
-        failed = true;
+        failure = stopped;
         diagnostics.add('engine-failed', engine);
-        if (closeRuntime) void leaveGame().then(() => {
-          status.textContent = 'The original engine stopped. Export diagnostics to report the failure.';
+        if (session) void leaveGame().then(() => {
+          status.textContent = stopped;
         });
       },
     });
-    if (controller.signal.aborted) await leaveGame();
+    if (failure || controller.signal.aborted) {
+      await leaveGame();
+      return;
+    }
+    element('play-options').hidden = false;
     status.textContent = 'Original engine running.';
   } catch {
-    failed ||= !controller.signal.aborted;
+    if (!controller.signal.aborted) failure ??= stopped;
     await leaveGame();
   } finally {
     element('game-loading').hidden = true;
     busy = false;
-    if (!closeRuntime) gameController = undefined;
     render();
-    if (failed && !closeRuntime) status.textContent = 'The original engine stopped. Export diagnostics to report the failure.';
+    if (failure && !session) status.textContent = failure;
   }
-});
+}
+play.addEventListener('click', startGame);
 
-element('export-diagnostics').addEventListener('click', () => {
+function exportDiagnostics(status) {
   const data = diagnostics.export({
     build, kind: active?.metadata.kind, version: active?.metadata.version, offlineReady,
   });
@@ -266,13 +311,152 @@ element('export-diagnostics').addEventListener('click', () => {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
-  element('report-status').textContent = 'Diagnostics exported.';
+  status.textContent = 'Diagnostics exported.';
+}
+element('export-diagnostics').addEventListener('click', () => exportDiagnostics(element('report-status')));
+
+const backupLink = element('backup-export');
+const backupPicker = element('backup-file');
+const restoreBackup = element('restore-backup');
+const restorePrevious = element('restore-previous');
+const backupStatus = element('backup-status');
+let selectedBackup;
+let resumeAfterTools = false;
+
+function clearBackupLink() {
+  if (backupLink.hasAttribute('href')) URL.revokeObjectURL(backupLink.href);
+  backupLink.removeAttribute('href');
+  backupLink.hidden = true;
+}
+
+async function showSaves() {
+  const id = active?.metadata.id;
+  clearBackupLink();
+  restorePrevious.hidden = true;
+  element('device-save-actions').hidden = !id;
+  const status = element('save-status');
+  status.textContent = id ? 'Checking saves…' : 'Import your game file to manage its saves.';
+  if (!id) return;
+  try {
+    await session?.flush();
+    const state = await storage.saveSlot(id).inspect();
+    if (!deviceDialog.open || active?.metadata.id !== id) return;
+    if (state.current) {
+      const { encodeBackup } = await import('./engine/save-data.mjs');
+      if (!deviceDialog.open) return;
+      backupLink.href = URL.createObjectURL(new Blob([encodeBackup(id, state.current)], { type: 'application/octet-stream' }));
+      backupLink.hidden = false;
+      restorePrevious.hidden = !state.previous;
+    }
+    if (state.damaged) status.textContent = 'The local save is damaged. Restore a save backup to continue.';
+    else if (state.recovered) status.textContent = 'The previous valid save was recovered.';
+    else if (state.current?.savedAt) {
+      const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(state.current.savedAt);
+      status.textContent = `Last saved ${time}`;
+    } else status.textContent = state.current ? 'Progress is saved on this device.' : 'No progress has been saved yet.';
+  } catch {
+    status.textContent = 'The saved progress could not be read.';
+  }
+}
+
+function openDevice() {
+  if (deviceDialog.open || gameAlert.open || busy) return;
+  backupStatus.textContent = '';
+  element('open-setup').hidden = !session;
+  session?.pause(true);
+  deviceDialog.showModal();
+  void showSaves();
+}
+
+for (const id of ['open-device', 'play-options']) element(id).addEventListener('click', openDevice);
+element('device-diagnostics').addEventListener('click', () => exportDiagnostics(backupStatus));
+element('close-device').addEventListener('click', () => deviceDialog.close());
+element('open-setup').addEventListener('click', async () => {
+  resumeAfterTools = false;
+  await leaveGame();
+  deviceDialog.close();
 });
+deviceDialog.addEventListener('close', () => {
+  clearBackupLink();
+  backupPicker.value = '';
+  selectedBackup = undefined;
+  restoreBackup.hidden = true;
+  session?.pause(false);
+  if (resumeAfterTools) {
+    resumeAfterTools = false;
+    void startGame();
+  }
+});
+
+backupPicker.addEventListener('change', async () => {
+  const file = backupPicker.files[0];
+  backupPicker.value = '';
+  selectedBackup = undefined;
+  restoreBackup.hidden = true;
+  if (!file || !active || busy) return;
+  backupPicker.disabled = true;
+  try {
+    const { readBackup } = await import('./engine/save-data.mjs');
+    await readBackup(file, active.metadata.id);
+    if (!deviceDialog.open) return;
+    selectedBackup = file;
+    restoreBackup.hidden = false;
+    backupStatus.textContent = 'Restore this backup to replace the current save. The current save will be kept as the previous save.';
+  } catch (error) {
+    backupStatus.textContent = error.message === 'This save backup belongs to a different game file.'
+      ? error.message : 'This file is not a valid Nexia Mobile save backup.';
+  } finally {
+    backupPicker.disabled = false;
+  }
+});
+
+async function applyRecovery(file) {
+  if (!active || busy) return;
+  busy = true;
+  const id = active.metadata.id;
+  const controls = [restoreBackup, restorePrevious, backupPicker, element('close-device'), element('open-setup')];
+  controls.forEach((control) => { control.disabled = true; });
+  let unlock;
+  try {
+    if (session) {
+      resumeAfterTools = true;
+      await leaveGame();
+      element('open-setup').hidden = true;
+    }
+    unlock = await holdGame(id);
+    if (!unlock) {
+      backupStatus.textContent = 'Close other windows running the game first.';
+      return;
+    }
+    const slot = storage.saveSlot(id);
+    if (file) await slot.restoreBackup(file);
+    else await slot.restorePrevious();
+    resumeAfterTools ||= installed && playable;
+    selectedBackup = undefined;
+    restoreBackup.hidden = true;
+    diagnostics.add('save-restored');
+    backupStatus.textContent = 'Save restored.';
+    await showSaves();
+  } catch {
+    backupStatus.textContent = 'The save could not be restored.';
+    diagnostics.add('save-failed');
+  } finally {
+    await unlock?.();
+    controls.forEach((control) => { control.disabled = false; });
+    busy = false;
+    render();
+  }
+}
+
+deviceDialog.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
+restoreBackup.addEventListener('click', () => { if (selectedBackup) void applyRecovery(selectedBackup); });
+restorePrevious.addEventListener('click', () => void applyRecovery());
 
 const offlineStatus = element('offline-status');
 async function prepareOffline() {
   if (!('serviceWorker' in navigator)) throw new Error('Service workers unavailable');
   const registration = await navigator.serviceWorker.register('./sw.js');
+  if (registration.active) return;
   const worker = registration.installing ?? registration.waiting;
   if (worker && worker.state !== 'activated') {
     await new Promise((resolve, reject) => {
@@ -300,3 +484,9 @@ element('build-label').textContent = `Build ${build}`;
 await updatePlayable();
 busy = false;
 render();
+if (installed && playable) {
+  retainInstallation();
+  void startGame();
+} else {
+  launcher.hidden = false;
+}

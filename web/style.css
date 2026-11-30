@@ -10,6 +10,7 @@
 [hidden] { display: none !important; }
 
 body { margin: 0; }
+html:has(main[hidden]) { background: #000; }
 body:has(#play-screen:not([hidden])) { overflow: hidden; }
 
 main {
@@ -39,6 +40,7 @@ section > :last-child { margin-bottom: 0; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.65rem; }
 
 button, .button {
+  position: relative;
   display: inline-flex;
   align-items: center;
   min-height: 44px;
@@ -85,7 +87,49 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   touch-action: none;
 }
 #game-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none; }
-#game-alert {
+#play-options {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max(0px, calc((100cqw - 150cqh) / 2));
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  touch-action: manipulation;
+}
+#play-options:not(:focus-visible) span { clip-path: inset(50%); position: absolute; }
+#rotate-help { display: none; }
+#save-warning {
+  position: absolute;
+  top: 0.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  max-width: 100%;
+  padding: 0.4rem 0.7rem;
+  background: #20242a;
+  pointer-events: none;
+}
+@media (orientation: portrait) {
+  #play-options {
+    width: 100%;
+    height: max(0px, calc((100cqh - 66.6667cqw) / 2));
+    min-height: 0;
+  }
+  #play-screen[data-installed] #rotate-help {
+    display: block;
+    position: absolute;
+    bottom: 1rem;
+    left: 0;
+    width: 100%;
+    margin: 0;
+    text-align: center;
+    color: #c4c8ce;
+    pointer-events: none;
+  }
+}
+#game-alert, #device-dialog {
   position: fixed;
   inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   margin: auto;
@@ -93,11 +137,14 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 1rem);
   overflow: auto;
   overflow-wrap: anywhere;
-  white-space: pre-wrap;
   border: 1px solid #6b7384;
   border-radius: 0.65rem;
   background: #20242a;
 }
-#game-alert::backdrop { background: rgb(0 0 0 / 60%); }
+#game-alert-message { white-space: pre-wrap; }
+#game-alert::backdrop, #device-dialog::backdrop { background: rgb(0 0 0 / 60%); }
 #game-alert-actions { justify-content: flex-end; }
+#device-dialog { width: 100%; }
+#device-dialog a { color: inherit; }
+#save-status:empty, #backup-status:empty { display: none; }
 footer { font-size: 0.85rem; }

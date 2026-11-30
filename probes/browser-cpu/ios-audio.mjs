@@ -1,4 +1,4 @@
-import { MissingGuestService } from './guest.mjs';
+import { doubleResult, MissingGuestService } from './guest.mjs';
 
 const MAX_SAMPLES = 2 * 1024 * 1024;
 const ADAPTATION = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230];
@@ -126,23 +126,38 @@ export function bindIosAudio(guest, objc, resources, output) {
       objc.release(receiver);
       return 0;
     }
-    Object.assign(objc.objects.get(receiver), { sound, loops: 0, volume: 1, playing: false });
+    Object.assign(objc.objects.get(receiver), { sound, loops: 0, volume: 1, playing: false, currentTime: 0 });
     return receiver;
   });
   objc.on('AVAudioPlayer', '-prepareToPlay', (receiver) => Number(Boolean(objc.objects.get(receiver).sound)));
   objc.on('AVAudioPlayer', '-play', (receiver) => {
     const player = objc.objects.get(receiver);
-    player.playing = Boolean(play(player.sound, { receiver, loops: player.loops, volume: player.volume }));
+    player.playing = Boolean(play(player.sound, { receiver, loops: player.loops, volume: player.volume, offset: player.currentTime }));
     return Number(player.playing);
   });
   function stop(receiver) {
+    const player = objc.objects.get(receiver);
+    player.currentTime = output?.currentTime?.(receiver) ?? player.currentTime;
     output?.stop(receiver);
-    objc.objects.get(receiver).playing = false;
+    player.playing = false;
   }
   objc.on('AVAudioPlayer', '-stop', stop);
   objc.on('AVAudioPlayer', '-pause', stop);
   objc.on('AVAudioPlayer', '-isPlaying', (receiver) =>
     Number(output?.isPlaying?.(receiver) ?? objc.objects.get(receiver).playing));
+  objc.on('AVAudioPlayer', '-setCurrentTime:', (receiver, low, high) => {
+    const data = new DataView(new ArrayBuffer(8));
+    data.setUint32(0, low, true);
+    data.setUint32(4, high, true);
+    const time = data.getFloat64(0, true);
+    if (!Number.isFinite(time)) return;
+    const player = objc.objects.get(receiver);
+    player.currentTime = Math.max(0, time);
+    if (output?.isPlaying?.(receiver)) play(player.sound,
+      { receiver, loops: player.loops, volume: player.volume, offset: player.currentTime });
+  });
+  objc.on('AVAudioPlayer', '-currentTime', (receiver) =>
+    doubleResult(output?.currentTime?.(receiver) ?? objc.objects.get(receiver).currentTime));
   objc.on('AVAudioPlayer', '-setNumberOfLoops:', (receiver, loops) => { objc.objects.get(receiver).loops = loops | 0; });
   objc.on('AVAudioPlayer', '-setVolume:', (receiver, volume) => {
     const value = new DataView(new ArrayBuffer(4));
