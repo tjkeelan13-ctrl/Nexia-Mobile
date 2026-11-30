@@ -25,6 +25,18 @@ h1 { margin: 0.1rem 0; font-size: clamp(2rem, 8vw, 3.4rem); line-height: 1.1; }
 .game-heading { display: flex; align-items: center; gap: 0.75rem; }
 #game-icon { flex: none; border-radius: 0.75rem; }
 header a { color: #d5eb9b; }
+#all-games summary {
+  width: max-content;
+  min-height: 44px;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid #6b7384;
+  border-radius: 0.45rem;
+  background: #343a43;
+  font-weight: 600;
+  cursor: pointer;
+}
+#all-games nav { margin: 0.35rem 0; }
+#all-games nav a { display: flex; align-items: center; width: fit-content; min-height: 44px; padding-inline: 0.8rem; }
 h2 { margin: 0; font-size: 1.1rem; }
 
 section {

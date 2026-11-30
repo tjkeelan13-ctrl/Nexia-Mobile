@@ -14,7 +14,7 @@ export async function withLauncher(t, execute, { landscape = false, standalone =
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
     const name = pathname.slice('/Nexia-Mobile/'.length) || 'index.html';
-    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(blade-[a-f0-9]{12}\/)?(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest|png)$/.test(name)) {
+    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(release-[a-f0-9]{12}\/)?(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest|png)$/.test(name)) {
       response.writeHead(404).end();
       return;
     }
@@ -25,9 +25,10 @@ export async function withLauncher(t, execute, { landscape = false, standalone =
           bytes = bytes.toString().replace("const CACHE = 'nexia-mobile-", "const CACHE = 'nexia-mobile-before-blade-")
             .replace(/const FILES = (\[.*\]);/, (_, files) =>
               `const FILES = ${JSON.stringify(JSON.parse(files).filter((file) =>
-                !file.includes('cartoon-wars-blade') && !file.startsWith('blade-')))};`);
+                !file.includes('cartoon-wars-blade') && !file.startsWith('release-')))};`);
         }
-        if (name === 'index.html') bytes = bytes.toString().replace(/^.*home-cartoon-wars-blade\.html.*\n/m, '');
+        if (name === 'index.html') bytes = bytes.toString()
+          .replace(/^.*home-cartoon-wars-blade\.html.*\n/m, '').replaceAll(/\.\/release-[a-f0-9]{12}\//g, './');
         if (name === 'package.js') bytes = bytes.toString().replace(/^.*app: 'CW_Blade'.*\n/m, '');
       }
       if (newBuild && name === 'sw.js') bytes = bytes.toString().replace("const CACHE = 'nexia-mobile-", "const CACHE = 'nexia-mobile-update-");

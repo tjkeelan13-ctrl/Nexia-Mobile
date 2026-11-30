@@ -20,17 +20,15 @@ let canvas = element('game');
 const build = document.querySelector('meta[name=app-build]').content;
 const engineProbe = document.querySelector('meta[name=engine-probe]')?.content === 'enabled';
 const profile = document.querySelector('meta[name=game-profile]')?.content;
-const fitsProfile = (entry) => !profile || (entry?.kind === 'ipa' && (entry.game ?? 'cartoon-wars-1') === profile);
+const fitsProfile = (entry) => !profile || (entry && (entry.game ?? 'cartoon-wars-1') === profile);
 const installed = navigator.standalone === true || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
-element('install-pages').hidden = Boolean(profile);
-element('all-games').hidden = !profile || installed;
 if (installed) {
   playScreen.dataset.installed = '';
   element('install-help').textContent = 'Import your IPA once. Nexia will reopen it automatically.';
 } else if (profile) {
   element('install-help').textContent = 'In Safari, choose Add to Home Screen and enable Open as Web App.';
   const newInstall = `home-${profile}.html`;
-  if (location.pathname.split('/').at(-1) !== newInstall) {
+  if (!['', 'index.html', newInstall].includes(location.pathname.split('/').at(-1))) {
     const link = element('new-home-install');
     link.href = './' + newInstall;
     link.hidden = false;
@@ -44,7 +42,7 @@ const messages = {
   'truncated-ios-executable': 'This IPA cuts off inside the iOS executable. A complete copy is required.',
   'unsupported-package': 'This file does not match the supported Cartoon Wars package layouts.',
   'unsupported-engine': 'The file contains an unexpected executable format.',
-  'wrong-game-profile': profile ? `Choose a ${gameName(profile)} IPA for this Home Screen app.` : '',
+  'wrong-game-profile': profile ? `Choose a ${gameName(profile)} game file for this page.` : '',
 };
 
 let storage;

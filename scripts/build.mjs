@@ -4,11 +4,16 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 const web = new URL('../web/', import.meta.url);
 const dist = new URL('../dist/', import.meta.url);
 const probe = new URL('../probes/browser-cpu/', import.meta.url);
-const games = [1, 2];
+const games = [
+  ['cartoon-wars-1', 'Cartoon Wars 1'],
+  ['cartoon-wars-2', 'Cartoon Wars 2'],
+  ['cartoon-wars-blade', 'Cartoon Wars Blade'],
+];
+const homeGame = games[0][0];
 const iconSizes = [180, 512];
 const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'game-icon.js', 'index.html', 'ios-runtime.js', 'manifest.webmanifest', 'package.js',
   'icon-180.png', 'icon-192.png', 'icon-512.png',
-  ...games.flatMap((number) => iconSizes.map((size) => `cartoon-wars-${number}-${size}.png`)),
+  ...games.flatMap(([game]) => iconSizes.map((size) => `${game}-${size}.png`)),
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
 const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'cartoon-wars-save.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
   'gsm-wave.mjs', 'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-blocks.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs',
@@ -42,19 +47,14 @@ if (process.env.NEXIA_ENGINE_WASM_FILE) {
     'name="engine-probe" content="enabled"'));
 }
 const site = 'https://tjkeelan13-ctrl.github.io/Nexia-Mobile/';
-const blade = 'cartoon-wars-blade';
-const profiles = [...games.map((number) => ({
-  game: 'cartoon-wars-' + number,
-  title: 'Cartoon Wars ' + number,
-  icons: iconSizes.map((size) => ({
-    src: `./cartoon-wars-${number}-${size}.png`, sizes: `${size}x${size}`, type: 'image/png',
-  })),
-})), { game: blade, title: 'Cartoon Wars Blade' }];
-for (const { game, title, icons: profileIcons } of profiles) {
+const launcher = source.get('index.html');
+const manifest = JSON.parse(source.get('manifest.webmanifest'));
+for (const [game, title] of games) {
   const home = `home-${game}`;
   const install = `install-${game}`;
-  const manifest = JSON.parse(source.get('manifest.webmanifest'));
-  const icons = profileIcons ?? [{ src: './icon-180.png', sizes: '180x180', type: 'image/png' }, ...manifest.icons];
+  const icons = iconSizes.map((size) => ({
+    src: `./${game}-${size}.png`, sizes: `${size}x${size}`, type: 'image/png',
+  }));
   const touchIcon = icons.find(({ sizes }) => sizes === '180x180').src;
   const shareIcon = icons.find(({ sizes }) => sizes === '512x512').src;
   const config = (start) => JSON.stringify({
@@ -63,10 +63,15 @@ for (const { game, title, icons: profileIcons } of profiles) {
   source.set(`${game}.webmanifest`, config(game));
   source.set(`${install}.webmanifest`, config(game));
   source.set(`${home}.webmanifest`, config(home));
-  const html = source.get('index.html')
+  const gameLinks = games.filter(([other]) => game !== other).map(([other, label]) =>
+    `<a href="${other === homeGame ? './' : `./home-${other}.html`}">${label}</a>`);
+  const html = launcher
     .replace('<title>Nexia Mobile</title>', `<meta name="game-profile" content="${game}">\n  <title>${title}</title>`)
+    .replace('<h1 id="game-title">Cartoon Wars</h1>', `<h1 id="game-title">${title}</h1>`)
     .replaceAll('./icon-180.png', touchIcon)
-    .replace('./app.js', game === blade ? './__BLADE_MODULES__/app.js' : './app.js?install-icons=2')
+    .replace('./app.js', './__RELEASE_ASSETS__/app.js')
+    .replace('./style.css', './__RELEASE_ASSETS__/style.css')
+    .replace('<!-- OTHER_GAME_PAGES -->', gameLinks.join('\n          '))
     .replace('id="game-icon" width="56" height="56" alt="" hidden',
       `id="game-icon" width="56" height="56" alt="" src="${touchIcon}" data-default-src="${touchIcon}"`)
     .replace('  <link rel="manifest"', [
@@ -82,19 +87,22 @@ for (const { game, title, icons: profileIcons } of profiles) {
   for (const [page, manifestName] of [[game, install], [install, install], [home, home]]) {
     source.set(`${page}.html`, html.replace('./manifest.webmanifest', `./${manifestName}.webmanifest`));
   }
+  if (game === homeGame) {
+    source.set('index.html', html);
+    source.set('manifest.webmanifest', JSON.stringify({ ...manifest, name: title, short_name: title, icons }));
+  }
 }
 const hash = createHash('sha256');
 for (const [name, contents] of source) hash.update(name).update(contents);
 const build = hash.digest('hex').slice(0, 12);
-// Older workers match the pathname and ignore the query string. Give Blade's complete
-// module graph new paths so it can load even while another tab holds an older worker.
-const bladeModules = `blade-${build}`;
+// Match each page with its own release assets even when an older worker is active.
+const releaseAssets = `release-${build}`;
 for (const [name, contents] of [...source]) {
-  if (name !== 'sw.js' && /\.(?:m?js|wasm)$/.test(name)) source.set(`${bladeModules}/${name}`, contents);
+  if (name !== 'sw.js' && /\.(?:m?js|wasm|css)$/.test(name)) source.set(`${releaseAssets}/${name}`, contents);
 }
 for (const [name, html] of source) {
   if (name.endsWith('.html')) source.set(name,
-    html.replace('content="development"', `content="${build}"`).replace('__BLADE_MODULES__', bladeModules));
+    html.replace('content="development"', `content="${build}"`).replaceAll('__RELEASE_ASSETS__', releaseAssets));
 }
 source.set('sw.js', source.get('sw.js').replace('__BUILD__', build)
   .replace('__OFFLINE_FILES__', JSON.stringify([...source.keys()].filter((name) => name !== 'sw.js'))));
@@ -102,6 +110,6 @@ source.set('sw.js', source.get('sw.js').replace('__BUILD__', build)
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist);
 await mkdir(new URL('engine/', dist));
-await mkdir(new URL(`${bladeModules}/engine/`, dist), { recursive: true });
+await mkdir(new URL(`${releaseAssets}/engine/`, dist), { recursive: true });
 await Promise.all([...source].map(([name, text]) => writeFile(new URL(name, dist), text)));
 console.log(`Built Nexia Mobile ${build}`);

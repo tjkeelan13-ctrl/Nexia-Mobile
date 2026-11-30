@@ -10,4 +10,6 @@ Each new installation starts at `home-cartoon-wars-N.html` and has its own manif
 
 Tapping the blank margin opens Device options without occupying the original scene. Backup and diagnostics operations are available there, along with a deliberate return to game setup. The incoming service worker waits for the current app page to close before switching builds, so a live game session keeps its matching cached runtime.
 
+The site homepage opens Cartoon Wars 1 and retains the root Home Screen identity. Each page shows its other game links only when the player opens All games. Cartoon Wars Blade uses the public [Apple App Store icon artwork](https://is1-ssl.mzstatic.com/image/thumb/Purple/v4/9b/12/e4/9b12e40f-32da-9dcf-41e8-0cceb5ff1de9/mzm.hbspwirs.png/512x512bb.png).
+
 The Home Screen display mode, storage isolation and relaunch are simulated in automated WebKit tests. Fullscreen chrome, rotation, audio activation and Home Screen storage behavior need verification on the physical target device.
