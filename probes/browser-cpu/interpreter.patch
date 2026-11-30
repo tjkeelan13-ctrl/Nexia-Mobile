@@ -57,7 +57,7 @@ index 6474735..3ee055e 100644
          let u = insn & (1 << 23) != 0; // increment
          let w = insn & (1 << 21) != 0; // writeback
 diff --git a/src/interpreter/mod.rs b/src/interpreter/mod.rs
-index 1fae166..bcf2551 100644
+index 1fae166..1ff567a 100644
 --- a/src/interpreter/mod.rs
 +++ b/src/interpreter/mod.rs
 @@ -18,7 +18,7 @@
@@ -69,7 +69,25 @@ index 1fae166..bcf2551 100644
 
  mod arm;
  mod thumb16;
-@@ -402,28 +402,28 @@ impl InterpreterCpu {
+@@ -62,6 +62,8 @@ impl CpuContext {
+ }
+
+ pub struct InterpreterCpu {
++    fault_pc: u32,
++    fault_thumb: bool,
+     regs: [u32; 16],
+     /// VFP/NEON register file (s0-s31 / d0-d31 alias), as raw words.
+     extregs: [u32; 64],
+@@ -110,6 +112,8 @@ pub struct InterpreterCpu {
+ impl InterpreterCpu {
+     pub fn new(null_page_count: u32) -> Box<Self> {
+         Box::new(InterpreterCpu {
++            fault_pc: 0,
++            fault_thumb: false,
+             regs: [0; 16],
+             extregs: [0; 64],
+             cpsr: CPSR_USER_MODE,
+@@ -402,28 +406,28 @@ impl InterpreterCpu {
      }
 
      // ----- data memory access (fault-aware; None/false = MemoryError) -----
@@ -102,7 +120,7 @@ index 1fae166..bcf2551 100644
          if addr < self.null_segment_size {
              return false;
          }
-@@ -435,7 +435,7 @@ impl InterpreterCpu {
+@@ -435,7 +439,7 @@ impl InterpreterCpu {
              None => false,
          }
      }
@@ -111,7 +129,7 @@ index 1fae166..bcf2551 100644
          if addr < self.null_segment_size {
              return false;
          }
-@@ -447,7 +447,7 @@ impl InterpreterCpu {
+@@ -447,7 +451,7 @@ impl InterpreterCpu {
              None => false,
          }
      }
@@ -120,7 +138,7 @@ index 1fae166..bcf2551 100644
          if addr < self.null_segment_size {
              return false;
          }
-@@ -490,7 +490,7 @@ impl InterpreterCpu {
+@@ -490,7 +494,7 @@ impl InterpreterCpu {
      }
 
      /// Fetch a code halfword. `None` = fetch fault (null page / unmapped).
@@ -129,7 +147,7 @@ index 1fae166..bcf2551 100644
          if addr < self.null_segment_size {
              return None;
          }
-@@ -498,7 +498,7 @@ impl InterpreterCpu {
+@@ -498,7 +502,7 @@ impl InterpreterCpu {
          let b = mem.get_bytes_fallible(p, 2)?;
          Some(u16::from_le_bytes([b[0], b[1]]))
      }
@@ -138,16 +156,37 @@ index 1fae166..bcf2551 100644
          if addr < self.null_segment_size {
              return None;
          }
-@@ -507,7 +507,7 @@ impl InterpreterCpu {
+@@ -507,11 +511,26 @@ impl InterpreterCpu {
          Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
      }
 
 -    pub fn run_or_step(&mut self, mem: &mut Mem, ticks: Option<&mut u64>) -> CpuState {
++    pub fn fault_instruction(&self) -> (u32, bool) {
++        (self.fault_pc, self.fault_thumb)
++    }
++
++    fn step_recording_fault(&mut self, mem: &mut dyn GuestMem) -> CpuState {
++        let pc = self.regs[PC];
++        let thumb = self.is_thumb();
++        let state = self.step_one(mem);
++        if matches!(state, CpuState::Error(_)) {
++            self.fault_pc = pc;
++            self.fault_thumb = thumb;
++        }
++        state
++    }
++
 +    pub fn run_or_step(&mut self, mem: &mut dyn GuestMem, ticks: Option<&mut u64>) -> CpuState {
          match ticks {
-             None => self.step_one(mem),
+-            None => self.step_one(mem),
++            None => self.step_recording_fault(mem),
              Some(budget) => loop {
-@@ -533,7 +533,7 @@ impl InterpreterCpu {
+-                let st = self.step_one(mem);
++                let st = self.step_recording_fault(mem);
+                 *budget = budget.saturating_sub(1);
+                 match st {
+                     CpuState::Normal if *budget > 0 => continue,
+@@ -533,7 +552,7 @@ impl InterpreterCpu {
          }
      }
 

@@ -10,8 +10,17 @@ const tailCall = Symbol('guest method');
 const registerResult = Symbol('guest result registers');
 
 export class MissingGuestService extends Error {
-  constructor(service) {
+  constructor(service, details = {}) {
     super(service);
+    this.details = details;
+  }
+}
+
+class GuestMemoryError extends Error {
+  constructor(address, length) {
+    super('Host service accessed unmapped guest memory');
+    this.address = address;
+    this.length = length;
   }
 }
 
@@ -43,7 +52,7 @@ export function createGuest(wasm, segments) {
   function bytes(address, length) {
     const map = maps.find((r) => address >= r.address && address + length <= r.address + r.length);
     if (!map || !Number.isInteger(address) || !Number.isInteger(length) || length < 0) {
-      throw new Error('Host service accessed unmapped guest memory');
+      throw new GuestMemoryError(address, length);
     }
     return new Uint8Array(wasm.memory.buffer, map.offset + address - map.address, length);
   }
@@ -80,7 +89,22 @@ export function createGuest(wasm, segments) {
     throw new Error('Guest string is not terminated');
   }
 
-  function call(entry, args = [], status = 0x10, initialRegisters = []) {
+  function faultInstruction() {
+    const pc = wasm.get_guest_fault_pc() >>> 0;
+    const thumb = Boolean(wasm.get_guest_fault_thumb());
+    const details = { pc, mode: thumb ? 'thumb' : 'arm' };
+    try {
+      const first = thumb ? view(pc, 2).getUint16(0, true) : readWord(pc);
+      const wide = thumb && (first & 0xf800) >= 0xe800;
+      const instruction = wide ? first * 65536 + view(pc + 2, 2).getUint16(0, true) : first;
+      const instructionWidth = thumb && !wide ? 16 : 32;
+      return { ...details, instruction, instructionWidth };
+    } catch {
+      return details;
+    }
+  }
+
+  function* execute(entry, args = [], status = 0x10, initialRegisters = [], cooperative = false) {
     if (args.length > 4) throw new Error('This entry probe accepts up to four register arguments');
     for (let i = 0; i < 16; i++) wasm.set_guest_register(i, initialRegisters[i] ?? 0);
     args.forEach((value, i) => wasm.set_guest_register(i, value));
@@ -89,21 +113,26 @@ export function createGuest(wasm, segments) {
     wasm.set_guest_register(15, (entry & 0xfffffffe) >>> 0);
     let cpsr = status | ((entry & 1) ? THUMB : 0);
     const register = (index) => wasm.get_guest_register(index) >>> 0;
-    for (let slice = 0; slice < 256; slice++) {
+    let instructionSlices = 0;
+    let hostCalls = 0;
+    while (instructionSlices < 1024 && hostCalls < 524288) {
       const stop = STOPS[wasm.probe_guest(cpsr, 16384)];
       const pc = register(15);
       if (stop === 'budget') {
         cpsr = wasm.get_guest_cpsr();
+        if (++instructionSlices % 32 === 0 && cooperative) yield new Promise((resolve) => setTimeout(resolve, 0));
         continue;
       }
-      if (stop !== 'supervisor-call') return { stop, pc, link: register(14) };
+      if (stop !== 'supervisor-call') return { stop, link: register(14), ...faultInstruction() };
+      if (++hostCalls % 4096 === 0 && cooperative) yield new Promise((resolve) => setTimeout(resolve, 0));
       const id = wasm.get_supervisor_call() >>> 0;
       const svc = services[id];
       if (!svc || HOST_BASE + id * THUNK_SIZE + 4 !== pc) return { stop: 'guest-supervisor-call', pc, id };
       if (id === 0) return { stop: 'return', pc, value: register(0) };
       if (!svc.handler) return { stop: 'missing-service', service: svc.name, pc };
       try {
-        const value = svc.handler([register(0), register(1), register(2), register(3)], register(13));
+        let value = svc.handler([register(0), register(1), register(2), register(3)], register(13));
+        if (typeof value?.then === 'function') value = yield value;
         cpsr = wasm.get_guest_cpsr();
         if (value?.[tailCall]) {
           const address = value[tailCall];
@@ -116,11 +145,40 @@ export function createGuest(wasm, segments) {
           wasm.set_guest_register(0, value ?? 0);
         }
       } catch (error) {
+        if (error instanceof GuestMemoryError) {
+          return { stop: 'memory-fault', service: svc.name, pc, link: register(14),
+            faultAddress: error.address, faultLength: error.length };
+        }
         if (!(error instanceof MissingGuestService)) throw error;
-        return { stop: 'missing-service', service: error.message, pc };
+        return { stop: 'missing-service', service: error.message, pc, ...error.details };
       }
     }
-    return { stop: 'execution-budget', pc: register(15) };
+    return { stop: 'execution-budget', pc: register(15), link: register(14), hostCalls, instructionSlices };
+  }
+
+  function call(...args) {
+    const result = execute(...args).next();
+    if (!result.done) {
+      result.value.catch(() => {});
+      throw new MissingGuestService('Asynchronous service in a synchronous guest callback');
+    }
+    return result.value;
+  }
+
+  async function callAsync(entry, args, status, initialRegisters) {
+    const execution = execute(entry, args, status, initialRegisters, true);
+    let result = execution.next();
+    while (!result.done) {
+      let value;
+      try {
+        value = await result.value;
+      } catch (error) {
+        result = execution.throw(error);
+        continue;
+      }
+      result = execution.next(value);
+    }
+    return result.value;
   }
 
   function callFromHost(entry, args, stack) {
@@ -129,12 +187,13 @@ export function createGuest(wasm, segments) {
       const registers = [];
       registers[13] = stack;
       const result = call(entry, args, 0x10, registers);
-      if (result.stop !== 'return') throw new MissingGuestService(result.service ?? 'Guest callback ' + result.stop);
+      if (result.stop !== 'return') throw new MissingGuestService(result.service ?? 'Guest callback ' + result.stop, result);
       return result.value;
     } finally {
       wasm.pop_guest_frame();
     }
   }
 
-  return { map, bytes, string, readWord, writeWord, hostFunction, call, callFromHost, close: () => wasm.reset_guest() };
+  return { map, bytes, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
+    close: () => wasm.reset_guest() };
 }

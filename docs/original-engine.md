@@ -29,15 +29,17 @@ cargo build --release --locked
 
 ## iPhone engine startup
 
-[Hardware test 001](iphone-test-001.md) confirmed APK import and launcher diagnostics. [Hardware test 002](iphone-test-002.md) confirmed IPA import. Both reports recorded `engine-unavailable`.
+[Hardware test 001](iphone-test-001.md) confirmed APK import and launcher diagnostics. [Hardware test 002](iphone-test-002.md) confirmed IPA import. [Hardware test 003](iphone-test-003.md) confirmed the original iOS engine reached graphics context creation in the iPhone worker on build `2d1ef4d74c5c`.
 
 The [WebAssembly startup check](../probes/browser-cpu/README.md) runs the original iOS engine first. The 1.1.4 executable advanced through 1,820 rebases, 395 bindings, and autorelease-pool creation to `UIApplicationMain`. The compatibility layer reads the package's main UIKit archive, resolves its Objective-C classes, and dispatches into the original game view's initializer.
 
-Automated WebKit execution on the page created the original engine's EAGL context through WebGL and continued to `+[UIFont fontWithName:size:]`. The offline worker executed the game's view initializer and stopped before graphics was ready in that test environment. The browser still needs UIKit font and text services, drawing and presentation, the run loop, audio, and touch event delivery before gameplay. The first rendered frame and physical iPhone startup remain unverified for this build.
+Automated WebKit execution of the original iOS 1.1.4 IPA now completes all five Mach-O constructors and the original UIKit launch delegate, then enters the timer-driven game loop. Calling the original allocation method during UIKit archive loading connects the game view to its renderer. An extended automated run presented 421 frames and uploaded 193 textures. Pixel readback verified rendered game artwork. All 26 bundled WAV files decoded locally, including Microsoft ADPCM with a short final block. The startup check records audio requests while muted.
+
+Automated fixtures verify an actual textured draw and framebuffer presentation, ARM and Thumb fault reporting, UIKit touch dispatch with separate contact IDs, and native file writes through the save adapter. The offline WebKit worker in the desktop test environment stops before context creation. The current build still needs physical iPhone verification of the new milestones. The first playable release requires visible original menus, working in-game controls and audio output, and verified combat and progression saves.
 
 The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF image. The first native initializer still faults. The JavaVM and JNI bootstrap, DEX class lookup, and a complete synthetic initializer pass automated checks. The original APK has yet to reach `JNI_OnLoad`.
 
-The build's **Check engine startup** button runs the local package in a WebAssembly worker and adds the result to diagnostic exports. The worker and CPU module are cached for offline execution. The button reports startup progress while the playable runtime is under development.
+The build's **Check engine startup** button runs the local package in a WebAssembly worker and adds the result to diagnostic exports. The report includes the engine phase, missing call, faulting instruction and address when available, and graphics and audio counters. Exports use a fixed set of fields and exclude original package contents, local file paths, raw exception text, and saves. The worker and CPU module are cached for offline execution. Play remains gated on meaningful gameplay.
 
 ## Browser host contract
 

@@ -1,4 +1,5 @@
-import { MissingGuestService } from './guest.mjs';
+import { doubleResult, MissingGuestService } from './guest.mjs';
+import { bindIosTouches } from './ios-touches.mjs';
 import { parseNib } from './nib.mjs';
 import { parseBundlePlist } from './plist.mjs';
 
@@ -29,6 +30,37 @@ export function createUIKit(guest, objc, startup) {
   const handles = new Map();
   const application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
   let initialized = 0;
+  const touches = bindIosTouches(guest, objc);
+  const device = objc.newObject(objc.hostClass('UIDevice'));
+  objc.on('UIDevice', '+currentDevice', () => device);
+  objc.on('UIDevice', '-name', () => objc.stringObject('iPhone'));
+  objc.on('UIDevice', '-model', () => objc.stringObject('iPhone'));
+  objc.on('UIDevice', '-localizedModel', () => objc.stringObject('iPhone'));
+  objc.on('UIDevice', '-userInterfaceIdiom', () => 0);
+  objc.on('UIDevice', '-systemName', () => objc.stringObject('iOS'));
+  let virtualIdentifier;
+  objc.on('UIDevice', '-uniqueIdentifier', () => {
+    virtualIdentifier ??= Array.from(crypto.getRandomValues(new Uint8Array(20)),
+      (value) => value.toString(16).padStart(2, '0')).join('');
+    return objc.stringObject(virtualIdentifier);
+  });
+  objc.on('UIDevice', '-systemVersion', () => {
+    const version = globalThis.navigator?.userAgent.match(/(?:iPhone )?OS (\d+(?:_\d+)+) like Mac OS X/)?.[1];
+    return objc.stringObject(version?.replaceAll('_', '.') ?? '27.0.1');
+  });
+  const accelerometer = objc.newObject(objc.hostClass('UIAccelerometer'), { updateInterval: 0.1 });
+  objc.on('UIAccelerometer', '+sharedAccelerometer', () => accelerometer);
+  objc.on('UIAccelerometer', '-setDelegate:', (receiver, delegate) => {
+    objc.objects.get(receiver).delegate = delegate;
+  });
+  objc.on('UIAccelerometer', '-setUpdateInterval:', (receiver, low, high) => {
+    const words = new DataView(new ArrayBuffer(8));
+    words.setUint32(0, low, true);
+    words.setUint32(4, high, true);
+    const interval = words.getFloat64(0, true);
+    if (Number.isFinite(interval) && interval > 0) objc.objects.get(receiver).updateInterval = interval;
+  });
+  objc.on('UIAccelerometer', '-updateInterval', (receiver) => doubleResult(objc.objects.get(receiver).updateInterval));
 
   function valueText(value) {
     const source = archive[value?.index];
@@ -58,12 +90,10 @@ export function createUIKit(guest, objc, startup) {
       else throw new MissingGuestService('UIKit nib proxy ' + id);
     } else if (name === 'NSString') {
       handle = objc.stringObject(valueText(ref));
+    } else if (name === 'UIClassSwapper') {
+      throw new MissingGuestService('UIKit archived instance allocation');
     } else {
-      const custom = name === 'UIClassSwapper';
-      if (custom) name = valueText(field(record, 'UIClassName'));
-      const cls = objc.classNames.get(name);
-      if (!cls && custom) throw new MissingGuestService('UIKit NIB class ' + name);
-      handle = objc.newObject(cls ?? objc.hostClass(name), { record });
+      handle = objc.newObject(objc.classNames.get(name) ?? objc.hostClass(name), { record });
     }
     handles.set(index, handle);
     return handle;
@@ -108,6 +138,10 @@ export function createUIKit(guest, objc, startup) {
   objc.on('UIView', '-setOpaque:', (receiver, enabled) => {
     objc.objects.get(receiver).opaque = Boolean(enabled);
   });
+  objc.on('UIView', '-layoutSubviews', () => {});
+  objc.on('UIWindow', '-makeKeyAndVisible', (window) => {
+    objc.objects.get(application).keyWindow = window;
+  });
   objc.on('UIView', '+layerClass', () => objc.hostClass('CALayer'));
   objc.on('UIView', '-layer', (receiver, _a, _b, stack) => {
     const view = objc.objects.get(receiver);
@@ -138,7 +172,7 @@ export function createUIKit(guest, objc, startup) {
   });
   objc.on('UIApplication', '-delegate', (receiver) => objc.objects.get(receiver).delegate ?? 0);
 
-  function initialize(ref) {
+  async function initialize(ref) {
     const record = archive[ref.index];
     const handle = object(ref);
     if (!handle) return { stop: 'return' };
@@ -148,19 +182,37 @@ export function createUIKit(guest, objc, startup) {
       valueText(field(record, 'UIOriginalClassName')) !== 'UICustomObject') || record.className === 'UIWindow';
     if (withCoder) {
       const coder = objc.newObject(objc.hostClass('NSCoder'), { record });
-      const result = objc.invoke(handle, 'initWithCoder:', coder);
-      objc.release(coder);
-      return result;
+      try {
+        return await objc.invoke(handle, 'initWithCoder:', coder);
+      } finally {
+        objc.release(coder);
+      }
     }
     return objc.invoke(handle, 'init');
   }
 
-  function launch() {
+  async function launch() {
     const root = archive[0];
     const sequence = arrayItems(field(root, 'UINibObjectsKey'));
-    for (const ref of sequence) object(ref);
     for (const ref of sequence) {
-      const result = initialize(ref);
+      const record = archive[ref.index];
+      if (handles.has(ref.index)) continue;
+      if (record.className !== 'UIClassSwapper') {
+        object(ref);
+        continue;
+      }
+      const className = valueText(field(record, 'UIClassName'));
+      const cls = objc.classNames.get(className);
+      if (!cls) throw new MissingGuestService('UIKit NIB class ' + className);
+      const allocated = await objc.invoke(cls, 'alloc');
+      if (allocated.stop !== 'return') return { ...allocated, initialized, className, phase: 'nib-allocation' };
+      const instance = objc.objects.get(allocated.value);
+      if (!instance) throw new MissingGuestService('UIKit archived instance allocation');
+      instance.record = record;
+      handles.set(ref.index, allocated.value);
+    }
+    for (const ref of sequence) {
+      const result = await initialize(ref);
       if (result.stop !== 'return') {
         return { ...result, phase: 'nib-initialization', initialized,
           className: objc.objects.get(object(ref))?.cls.name };
@@ -175,12 +227,12 @@ export function createUIKit(guest, objc, startup) {
       const source = object(field(record, 'UISource'));
       const destination = object(field(record, 'UIDestination'));
       const label = valueText(field(record, 'UILabel'));
-      const result = objc.invoke(source, 'set' + label[0].toUpperCase() + label.slice(1) + ':', destination);
+      const result = await objc.invoke(source, 'set' + label[0].toUpperCase() + label.slice(1) + ':', destination);
       if (result.stop !== 'return') return { ...result, initialized, phase: 'outlets' };
     }
     for (const ref of sequence) {
       if (archive[ref.index].className === 'UIProxyObject') continue;
-      const result = objc.invoke(object(ref), 'awakeFromNib');
+      const result = await objc.invoke(object(ref), 'awakeFromNib');
       if (result.stop !== 'return') return { ...result, initialized, phase: 'awake-from-nib' };
     }
     const delegate = objc.objects.get(application).delegate;
@@ -191,9 +243,26 @@ export function createUIKit(guest, objc, startup) {
     if (!objc.find(cls, modern) && !objc.find(cls, legacy)) {
       return { stop: 'missing-service', service: 'UIKit application run loop', initialized, phase: 'run-loop' };
     }
-    const result = objc.find(cls, modern) ? objc.invoke(delegate, modern, application, 0)
-      : objc.invoke(delegate, legacy, application);
+    const result = await (objc.find(cls, modern) ? objc.invoke(delegate, modern, application, 0)
+      : objc.invoke(delegate, legacy, application));
+    if (result.stop === 'return') {
+      const keyWindow = objc.objects.get(application).keyWindow;
+      const pending = keyWindow ? [keyWindow] : [];
+      const visited = new Set();
+      while (pending.length) {
+        const view = pending.pop();
+        if (visited.has(view)) continue;
+        visited.add(view);
+        const laidOut = await objc.invoke(view, 'layoutSubviews');
+        if (laidOut.stop !== 'return') return { ...laidOut, initialized, phase: 'layout' };
+        const children = objc.objects.get(view)?.children ?? [];
+        pending.push(...children.filter(Boolean));
+      }
+    }
     return { ...result, initialized, phase: 'delegate' };
   }
-  return launch;
+  return {
+    launch,
+    touch: (event) => touches.deliver(objc.objects.get(application).keyWindow, event),
+  };
 }

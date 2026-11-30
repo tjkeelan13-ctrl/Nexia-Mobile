@@ -165,6 +165,16 @@ pub extern "C" fn get_guest_cpsr() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn get_guest_fault_pc() -> u32 {
+    GUEST.with_borrow(|guest| guest.cpu.as_ref().map_or(0, |cpu| cpu.fault_instruction().0))
+}
+
+#[no_mangle]
+pub extern "C" fn get_guest_fault_thumb() -> bool {
+    GUEST.with_borrow(|guest| guest.cpu.as_ref().is_some_and(|cpu| cpu.fault_instruction().1))
+}
+
+#[no_mangle]
 pub extern "C" fn push_guest_frame() -> bool {
     GUEST.with_borrow_mut(|guest| {
         if guest.frames.len() >= 16 {

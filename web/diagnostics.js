@@ -4,18 +4,44 @@ const EVENTS = new Set([
   'missing-zip-directory', 'truncated-ios-executable', 'unsupported-package', 'unsupported-engine',
   'package-store-failed', 'package-removed', 'offline-ready', 'offline-unavailable',
   'engine-unavailable', 'engine-started', 'engine-failed', 'save-failed',
-  'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-stopped', 'engine-android-jni-ready',
+  'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-frame', 'engine-ios-stopped', 'engine-android-jni-ready',
   'engine-android-stopped', 'engine-probe-error',
 ]);
+const ENGINE_EVENTS = new Set([
+  'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-frame', 'engine-ios-stopped',
+  'engine-android-jni-ready', 'engine-android-stopped', 'engine-probe-error',
+]);
+const PHASES = new Set(['entry', 'native-initializer', 'jni', 'uikit', 'nib-allocation', 'nib-initialization',
+  'outlets', 'awake-from-nib', 'delegate', 'layout', 'run-loop', 'draw']);
+const STOPS = new Set(['return', 'missing-service', 'memory-fault', 'undefined-instruction',
+  'breakpoint', 'guest-supervisor-call', 'execution-budget', 'graphics-failure', 'probe-error']);
+const SERVICE = /^(?:Objective-C (?:structure )?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$:]*|_+[A-Za-z0-9_$]+|(?:UIKit|WebGL|OpenGL|EAGL|Core Graphics|NSString|Guest|iOS|Audio) [A-Za-z0-9 -]+)$/;
+const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
+  'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices'];
+
+function eventRecord(code, at, input) {
+  const entry = { code, at };
+  if (!ENGINE_EVENTS.has(code) || !input || !STOPS.has(input.stop) || !PHASES.has(input.phase)) return entry;
+  const engine = { phase: input.phase, stop: input.stop };
+  if (typeof input.service === 'string' && input.service.length <= 128 && SERVICE.test(input.service)) {
+    engine.service = input.service;
+  }
+  if (input.mode === 'arm' || input.mode === 'thumb') engine.mode = input.mode;
+  if ([16, 32].includes(input.instructionWidth)) engine.instructionWidth = input.instructionWidth;
+  for (const key of WORDS) {
+    if (Number.isInteger(input[key]) && input[key] >= 0 && input[key] <= 0xffffffff) engine[key] = input[key];
+  }
+  return { ...entry, engine };
+}
 
 export function createDiagnostics(history = [], persist = async () => {}) {
   const events = history.filter((entry) => EVENTS.has(entry?.code) && Number.isFinite(entry.at))
-    .slice(-LIMIT).map(({ code, at }) => ({ code, at }));
+    .slice(-LIMIT).map(({ code, at, engine }) => eventRecord(code, at, engine));
   let writes = Promise.resolve();
   return {
-    add(code) {
+    add(code, engine) {
       if (!EVENTS.has(code)) return;
-      events.push({ code, at: Date.now() });
+      events.push(eventRecord(code, Date.now(), engine));
       if (events.length > LIMIT) events.shift();
       const snapshot = events.slice();
       writes = writes.then(() => persist(snapshot)).catch(() => {});

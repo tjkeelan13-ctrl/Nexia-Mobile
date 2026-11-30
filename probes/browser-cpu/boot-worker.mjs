@@ -11,9 +11,13 @@ self.onmessage = async ({ data: { kind, file } }) => {
     if (kind === 'ipa') {
       const bundle = await openIosBundle(file);
       const result = await runIosBundle(instance.exports, bundle);
-      if (result.launch?.graphics) self.postMessage('engine-ios-graphics');
-      else if (result.launch?.phase === 'nib-initialization') self.postMessage('engine-ios-nib');
-      else self.postMessage(result.boot.service === '_UIApplicationMain' ? 'engine-ios-uikit' : 'engine-ios-stopped');
+      let code = 'engine-ios-stopped';
+      if (result.launch?.frames) code = 'engine-ios-frame';
+      else if (result.launch?.graphics) code = 'engine-ios-graphics';
+      else if (result.launch?.phase === 'nib-initialization') code = 'engine-ios-nib';
+      else if (result.boot.service === '_UIApplicationMain') code = 'engine-ios-uikit';
+      const engine = result.launch ?? { phase: 'entry', ...result.boot };
+      self.postMessage({ code, engine });
     } else if (kind === 'apk') {
       const { elf, dex } = await readAndroidEngine(file);
       const image = parseElf(elf);
@@ -21,11 +25,12 @@ self.onmessage = async ({ data: { kind, file } }) => {
       const result = runLinkedAndroid(instance.exports, image, (guest) => bindAndroidBootstrap(guest, hasClass));
       const ready = result.completed === result.initializers && result.boot.stop === 'return' &&
         [0x10001, 0x10002, 0x10004, 0x10006].includes(result.boot.value);
-      self.postMessage(ready ? 'engine-android-jni-ready' : 'engine-android-stopped');
+      self.postMessage({ code: ready ? 'engine-android-jni-ready' : 'engine-android-stopped',
+        engine: { phase: result.completed < result.initializers ? 'native-initializer' : 'jni', ...result.boot } });
     } else {
-      self.postMessage('engine-probe-error');
+      self.postMessage({ code: 'engine-probe-error' });
     }
   } catch {
-    self.postMessage('engine-probe-error');
+    self.postMessage({ code: 'engine-probe-error' });
   }
 };

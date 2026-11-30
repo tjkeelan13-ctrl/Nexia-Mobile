@@ -1,21 +1,32 @@
 import { runLinkedIos } from './dyld.mjs';
 import { bindEagl } from './eagl.mjs';
 import { MissingGuestService } from './guest.mjs';
+import { bindIosAudio } from './ios-audio.mjs';
 import { bindIosNative } from './ios-native.mjs';
+import { bindIosFiles, iosResources } from './ios-files.mjs';
+import { bindIosRunLoop } from './ios-run-loop.mjs';
+import { bindIosText } from './ios-text.mjs';
 import { parseExecutable } from './mach-o.mjs';
 import { createObjc } from './objc.mjs';
 import { createUIKit, readUIKitStartup } from './uikit-boot.mjs';
 
-export async function runIosBundle(wasm, bundle) {
+export async function runIosBundle(wasm, bundle, { saves, graphics, audio, input, timing } = {}) {
   const image = parseExecutable(await bundle.read('Cartoon-Wars', 28));
   const startup = await readUIKitStartup(bundle);
-  return runLinkedIos(wasm, image, (guest, executable) => bindIosBootstrap(guest, executable, startup));
+  const resources = iosResources(bundle, await saves?.load(), saves);
+  return runLinkedIos(wasm, image, (guest, executable) =>
+    bindIosBootstrap(guest, executable, startup, resources, { graphics, audio, input, timing }));
 }
 
-export function bindIosBootstrap(guest, image, startup) {
+export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
   const objc = createObjc(guest, image);
-  const native = bindIosNative(guest);
-  const graphics = bindEagl(guest, objc);
+  bindIosText(guest, objc);
+  const coreGraphics = bindCoreGraphics(guest, objc, resources);
+  const files = bindIosFiles(guest, objc, resources);
+  const runLoop = bindIosRunLoop(guest, objc);
+  const native = bindIosNative(guest, objc.allocate);
+  const graphics = bindEagl(guest, objc, host.graphics);
+  const audio = bindIosAudio(guest, objc, resources, host.audio);
   const canary = objc.allocate(4);
   guest.writeWord(canary, crypto.getRandomValues(new Uint32Array(1))[0]);
   const constants = new Map();
@@ -46,18 +57,31 @@ export function bindIosBootstrap(guest, image, startup) {
           objc.release(previous);
         }
       });
-      return objc.resolve(name) ?? native(name) ?? graphics.resolve(name);
+      return objc.resolve(name) ?? native(name) ?? files(name) ?? coreGraphics(name) ?? audio.resolve(name) ??
+        graphics.resolve(name);
     },
-    launch() {
+    async launch() {
       if (!startup) return undefined;
       objc.loadClasses();
       try {
-        const result = createUIKit(guest, objc, startup)();
-        return { ...result, graphics: graphics.ready };
+        const ui = createUIKit(guest, objc, startup);
+        let result = await ui.launch();
+        if (result.stop === 'return' && result.phase === 'delegate') {
+          result = { ...await runLoop.run({ ...host.timing, drainInput: host.input && (async () => {
+            for (const event of (host.input() ?? []).slice(0, 32)) {
+              const delivered = await ui.touch(event);
+              if (delivered && delivered.stop !== 'return') return delivered;
+            }
+          }) }), phase: 'run-loop', initialized: result.initialized };
+        }
+        return { ...result, graphics: graphics.ready, frames: graphics.frames, textures: graphics.textures,
+          drawCalls: graphics.drawCalls,
+          framebufferStatus: graphics.framebufferStatus, audioDecoded: audio.decoded, audioRequested: audio.requested };
       } catch (error) {
         if (!(error instanceof MissingGuestService)) throw error;
-        return { stop: 'missing-service', service: error.message, phase: 'uikit' };
+        return { stop: 'missing-service', service: error.message, phase: 'uikit', ...error.details };
       }
     },
   };
 }
+import { bindCoreGraphics } from './core-graphics.mjs';

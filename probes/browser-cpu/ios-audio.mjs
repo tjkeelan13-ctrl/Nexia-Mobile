@@ -1,0 +1,177 @@
+import { MissingGuestService } from './guest.mjs';
+
+const MAX_SAMPLES = 2 * 1024 * 1024;
+const ADAPTATION = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230];
+
+function waveError(reason) {
+  return new MissingGuestService('Audio WAVE ' + reason);
+}
+
+export function decodeWave(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 12 || view.getUint32(0) !== 0x52494646 || view.getUint32(8) !== 0x57415645) {
+    throw waveError('header');
+  }
+  const end = 8 + view.getUint32(4, true);
+  if (end > bytes.length) throw waveError('bounds');
+  let format;
+  let data;
+  let frameCount;
+  for (let offset = 12; offset + 8 <= end;) {
+    const type = view.getUint32(offset);
+    const size = view.getUint32(offset + 4, true);
+    const from = offset + 8;
+    if (from + size > end) throw waveError('chunk bounds');
+    if (type === 0x666d7420) format = new DataView(bytes.buffer, bytes.byteOffset + from, size);
+    else if (type === 0x64617461) data = new DataView(bytes.buffer, bytes.byteOffset + from, size);
+    else if (type === 0x66616374 && size >= 4) frameCount = view.getUint32(from, true);
+    offset = from + size + (size % 2);
+  }
+  if (!format || format.byteLength < 16 || !data) throw waveError('structure');
+  const codec = format.getUint16(0, true);
+  const channels = format.getUint16(2, true);
+  const sampleRate = format.getUint32(4, true);
+  const block = format.getUint16(12, true);
+  const bits = format.getUint16(14, true);
+  if ((channels !== 1 && channels !== 2) || !block || sampleRate < 1000 || sampleRate > 192000) throw waveError('format');
+
+  if (codec === 1) {
+    if (![8, 16].includes(bits) || block !== channels * bits / 8 || data.byteLength % block ||
+        data.byteLength * 8 / bits > MAX_SAMPLES) throw waveError('PCM format');
+    const samples = new Int16Array(data.byteLength * 8 / bits);
+    for (let i = 0; i < samples.length; i++) {
+      samples[i] = bits === 8 ? (data.getUint8(i) - 128) * 256 : data.getInt16(i * 2, true);
+    }
+    return { channels, sampleRate, samples };
+  }
+  if (codec !== 2 || bits !== 4 || format.byteLength < 22 || block < 7 * channels) throw waveError('ADPCM format');
+  const framesPerBlock = format.getUint16(18, true);
+  const coefficientCount = format.getUint16(20, true);
+  if (framesPerBlock !== 2 + 2 * (block - 7 * channels) / channels || !coefficientCount ||
+      22 + 4 * coefficientCount > format.byteLength) throw waveError('ADPCM coefficients');
+  const remaining = data.byteLength % block;
+  if (remaining && remaining < 7 * channels) throw waveError('ADPCM final block');
+  const partialFrames = remaining ? 2 + 2 * (remaining - 7 * channels) / channels : 0;
+  const decodedFrames = Math.floor(data.byteLength / block) * framesPerBlock + partialFrames;
+  const frames = frameCount ?? decodedFrames;
+  if (frames > decodedFrames || frames * channels > MAX_SAMPLES) throw waveError('sample capacity');
+  const samples = new Int16Array(frames * channels);
+  let output = 0;
+  for (let offset = 0; offset < data.byteLength && output < samples.length; offset += block) {
+    const state = Array.from({ length: channels }, (_, channel) => {
+      const prediction = data.getUint8(offset + channel);
+      if (prediction >= coefficientCount) throw waveError('ADPCM predictor');
+      return {
+        coeff1: format.getInt16(22 + prediction * 4, true),
+        coeff2: format.getInt16(24 + prediction * 4, true),
+        delta: data.getInt16(offset + channels + channel * 2, true),
+        latest: data.getInt16(offset + channels * 3 + channel * 2, true),
+        previous: data.getInt16(offset + channels * 5 + channel * 2, true),
+      };
+    });
+    for (const channel of state) samples[output++] = channel.previous;
+    for (const channel of state) samples[output++] = channel.latest;
+    for (let i = offset + 7 * channels; i < Math.min(offset + block, data.byteLength) && output < samples.length; i++) {
+      const value = data.getUint8(i);
+      for (const index of [value >> 4, value & 15]) {
+        const channel = state[output % channels];
+        const signed = index >= 8 ? index - 16 : index;
+        const predicted = Math.trunc((channel.latest * channel.coeff1 + channel.previous * channel.coeff2) / 256);
+        const sample = Math.max(-32768, Math.min(32767, predicted + signed * channel.delta));
+        channel.previous = channel.latest;
+        channel.latest = sample;
+        channel.delta = Math.max(16, Math.min(0x7fffffff, Math.floor(channel.delta * ADAPTATION[index] / 256)));
+        if (output < samples.length) samples[output++] = sample;
+      }
+    }
+  }
+  return { channels, sampleRate, samples };
+}
+
+export function bindIosAudio(guest, objc, resources, output) {
+  const sounds = new Map();
+  let next = 1;
+  let decoded = 0;
+  let requested = 0;
+  let cachedBytes = 0;
+  objc.on('NSURL', '+fileURLWithPath:', (receiver, path) =>
+    objc.newObject(receiver, { path: objc.readString(path) }));
+
+  async function load(url) {
+    const path = objc.objects.get(url)?.path;
+    const name = path && resources?.bundleMember(path);
+    if (!resources?.has(name)) return undefined;
+    const bytes = await resources.read(name);
+    if (name.endsWith('.wav')) {
+      const sound = decodeWave(bytes);
+      decoded++;
+      return sound;
+    }
+    if (name.endsWith('.mp3') && bytes.length > 3) return { mp3: bytes };
+    throw new MissingGuestService('Audio bundle format');
+  }
+
+  function play(sound, settings = {}) {
+    if (!sound) return 0;
+    requested++;
+    // The startup check has no audio output. A live session supplies a host sink.
+    output?.play(sound, settings);
+    return 1;
+  }
+
+  objc.on('AVAudioPlayer', '-initWithContentsOfURL:error:', async (receiver, url, error) => {
+    const sound = await load(url);
+    if (!sound) {
+      if (error) guest.writeWord(error, 0);
+      objc.release(receiver);
+      return 0;
+    }
+    Object.assign(objc.objects.get(receiver), { sound, loops: 0, volume: 1, playing: false });
+    return receiver;
+  });
+  objc.on('AVAudioPlayer', '-prepareToPlay', (receiver) => Number(Boolean(objc.objects.get(receiver).sound)));
+  objc.on('AVAudioPlayer', '-play', (receiver) => {
+    const player = objc.objects.get(receiver);
+    player.playing = Boolean(play(player.sound, { receiver, loops: player.loops, volume: player.volume }));
+    return Number(player.playing);
+  });
+  function stop(receiver) {
+    output?.stop(receiver);
+    objc.objects.get(receiver).playing = false;
+  }
+  objc.on('AVAudioPlayer', '-stop', stop);
+  objc.on('AVAudioPlayer', '-pause', stop);
+  objc.on('AVAudioPlayer', '-isPlaying', (receiver) => Number(objc.objects.get(receiver).playing));
+  objc.on('AVAudioPlayer', '-setNumberOfLoops:', (receiver, loops) => { objc.objects.get(receiver).loops = loops | 0; });
+  objc.on('AVAudioPlayer', '-setVolume:', (receiver, volume) => {
+    const value = new DataView(new ArrayBuffer(4));
+    value.setUint32(0, volume, true);
+    objc.objects.get(receiver).volume = Math.max(0, Math.min(1, value.getFloat32(0, true)));
+  });
+
+  const services = {
+    async _AudioServicesCreateSystemSoundID([url, id]) {
+      if (sounds.size >= 128) throw new MissingGuestService('Audio sound capacity');
+      const sound = await load(url);
+      if (!sound?.samples) return 0xffffffff;
+      if (cachedBytes + sound.samples.byteLength > 8 * 1024 * 1024) throw new MissingGuestService('Audio decoded buffer capacity');
+      guest.writeWord(id, next);
+      sounds.set(next++, sound);
+      cachedBytes += sound.samples.byteLength;
+      return 0;
+    },
+    _AudioServicesPlaySystemSound: ([id]) => { play(sounds.get(id)); },
+    _AudioServicesDisposeSystemSoundID([id]) {
+      const sound = sounds.get(id);
+      if (!sound) return 0xffffffff;
+      cachedBytes -= sound.samples.byteLength;
+      sounds.delete(id);
+      return 0;
+    },
+  };
+  return {
+    resolve: (name) => Object.hasOwn(services, name) ? guest.hostFunction(name, services[name]) : undefined,
+    get decoded() { return decoded; },
+    get requested() { return requested; },
+  };
+}

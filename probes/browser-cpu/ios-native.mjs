@@ -1,9 +1,12 @@
 import { MissingGuestService } from './guest.mjs';
+import { bindIosCxx } from './ios-cxx.mjs';
+import { floatFromWord, wordFromFloat } from './ios-text.mjs';
+import { bindIosTree } from './ios-tree.mjs';
 
 const HEAP = 0x72000000;
 const CAPACITY = 4 * 1024 * 1024;
 
-export function bindIosNative(guest) {
+export function bindIosNative(guest, staticAllocate) {
   let initialized = false;
   const freeChunks = [{ address: HEAP, size: CAPACITY }];
   const live = new Map();
@@ -94,6 +97,10 @@ export function bindIosNative(guest) {
       if (address) guest.writeWord(address, seconds);
       return seconds;
     },
+    _cosf: ([word]) => wordFromFloat(Math.cos(floatFromWord(word))),
+    _sinf: ([word]) => wordFromFloat(Math.sin(floatFromWord(word))),
+    ___divsi3: ([a, b]) => Math.trunc((a | 0) / (b | 0)),
+    ___modsi3: ([a, b]) => (a | 0) % (b | 0),
     _srand([seed]) { randomSeed = seed; },
     _rand() {
       // Darwin libc uses the Park–Miller generator with this seed for zero.
@@ -109,5 +116,7 @@ export function bindIosNative(guest) {
       unwindContext = guest.readWord(context);
     },
   };
-  return (name) => Object.hasOwn(functions, name) ? guest.hostFunction(name, functions[name]) : undefined;
+  const cxx = staticAllocate ? bindIosCxx(guest, allocate, release, staticAllocate) : undefined;
+  const tree = bindIosTree(guest);
+  return (name) => Object.hasOwn(functions, name) ? guest.hostFunction(name, functions[name]) : cxx?.(name) ?? tree(name);
 }

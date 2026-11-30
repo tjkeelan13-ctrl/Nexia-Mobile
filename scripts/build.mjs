@@ -6,8 +6,10 @@ const dist = new URL('../dist/', import.meta.url);
 const probe = new URL('../probes/browser-cpu/', import.meta.url);
 const assets = ['app.js', 'diagnostics.js', 'index.html', 'manifest.webmanifest', 'package.js',
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
-const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs',
-  'guest.mjs', 'ios-bootstrap.mjs', 'ios-native.mjs', 'mach-o.mjs', 'nib.mjs', 'objc.mjs',
+const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
+  'guest.mjs', 'ios-audio.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs', 'ios-files.mjs', 'ios-native.mjs', 'ios-png.mjs',
+  'ios-run-loop.mjs', 'ios-text.mjs',
+  'ios-touches.mjs', 'ios-tree.mjs', 'mach-o.mjs', 'nib.mjs', 'objc.mjs',
   'plist.mjs', 'uikit-boot.mjs'];
 const sourceFiles = await readdir(web, { withFileTypes: true });
 if (sourceFiles.some((entry) => !entry.isFile() || !assets.includes(entry.name)) ||

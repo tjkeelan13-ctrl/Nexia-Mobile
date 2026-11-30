@@ -43,9 +43,9 @@ function elfFixture() {
 }
 
 export async function verifyBoot(wasm) {
-  verifyUIKit(wasm);
+  await verifyUIKit(wasm);
   const image = parseExecutable(await readIosExecutable(new Blob([linkedIpaFixture()])));
-  const ios = runLinkedIos(wasm, image, bindIosBootstrap);
+  const ios = await runLinkedIos(wasm, image, bindIosBootstrap);
   assert.equal(ios.bindings, 1);
   assert.equal(ios.boot.service, '_UIApplicationMain');
 

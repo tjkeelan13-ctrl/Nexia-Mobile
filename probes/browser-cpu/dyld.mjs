@@ -114,7 +114,7 @@ export function visitFixups(bytes, regions, mode, visit) {
   return count;
 }
 
-export function runLinkedIos(wasm, image, bindServices = () => () => undefined) {
+export async function runLinkedIos(wasm, image, bindServices = () => () => undefined) {
   if (!image.dyld) throw new Error('Mach-O image has no compressed dyld fixups');
   const guest = createGuest(wasm, image.segments);
   try {
@@ -131,9 +131,21 @@ export function runLinkedIos(wasm, image, bindServices = () => () => undefined) 
         guest.writeWord(fixup.address, (address + fixup.addend) >>> 0);
       });
     }
-    const boot = guest.call(image.registers[15], [], image.cpsr | 0x10, image.registers);
-    const launch = boot.service === '_UIApplicationMain' ? binding.launch?.() : undefined;
-    return { relocations, bindings, dependencies: image.libraries.length, boot, ...(launch && { launch }) };
+    const report = { relocations, bindings, dependencies: image.libraries.length, completed: 0 };
+    const list = image.initializerList;
+    for (let index = 0; index < (list?.count ?? 0); index++) {
+      const entry = guest.readWord(list.address + index * WORD);
+      const pc = (entry & 0xfffffffe) >>> 0;
+      const size = (entry & 1) ? 2 : 4;
+      if (!image.segments.some((segment) => segment.executable && pc >= segment.address &&
+          pc + size <= segment.address + segment.contents.length)) throw new Error('Invalid Mach-O initializer address');
+      const result = await guest.callAsync(entry);
+      if (result.stop !== 'return') return { ...report, boot: { ...result, phase: 'native-initializer' } };
+      report.completed++;
+    }
+    const boot = await guest.callAsync(image.registers[15], [], image.cpsr | 0x10, image.registers);
+    const launch = boot.service === '_UIApplicationMain' ? await binding.launch?.() : undefined;
+    return { ...report, boot, ...(launch && { launch }) };
   } finally {
     guest.close();
   }

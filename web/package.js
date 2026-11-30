@@ -246,6 +246,7 @@ export async function openIosBundle(file) {
   const zip = await directory(file);
   requireZip(zip.entries.has(IPA_APP + 'Info.plist'), 'unsupported-package');
   return {
+    has: (name) => zip.entries.has(IPA_APP + name),
     read(name, minimum = 1) {
       requireZip(typeof name === 'string' && name.split('/').every((part) =>
         part && part !== '.' && part !== '..' && !part.includes('\\')), 'unsupported-package');

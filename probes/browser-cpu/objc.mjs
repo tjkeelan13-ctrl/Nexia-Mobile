@@ -11,12 +11,17 @@ const parents = new Map([
   ['NSArray', 'NSObject'], ['NSMutableArray', 'NSArray'], ['NSString', 'NSObject'],
   ['UIColor', 'NSObject'], ['CALayer', 'NSObject'], ['CAEAGLLayer', 'CALayer'],
   ['NSDate', 'NSObject'], ['NSNumber', 'NSObject'], ['NSDictionary', 'NSObject'], ['EAGLContext', 'NSObject'],
+  ['NSMutableDictionary', 'NSDictionary'], ['NSTimer', 'NSObject'],
+  ['NSBundle', 'NSObject'], ['NSURL', 'NSObject'], ['UIImage', 'NSObject'], ['UIFont', 'NSObject'],
+  ['AVAudioPlayer', 'NSObject'], ['NSSet', 'NSObject'], ['UIEvent', 'NSObject'], ['UITouch', 'NSObject'],
+  ['UIAccelerometer', 'NSObject'], ['UIDevice', 'NSObject'],
 ]);
 
 export function createObjc(guest, image) {
   guest.map(HEAP, HEAP_SIZE, true);
   let next = HEAP;
   const objects = new Map();
+  const reusable = new Map();
   const classes = new Map();
   const classNames = new Map();
   const selectors = new Map();
@@ -110,14 +115,16 @@ export function createObjc(guest, image) {
 
   function newObject(clsAddress, data = {}) {
     const cls = classAt(clsAddress);
-    const handle = allocate(Math.max(cls.size, 4));
+    const bytes = Math.max(8, Math.ceil(cls.size / 8) * 8);
+    const handle = reusable.get(bytes)?.pop() ?? allocate(bytes);
+    guest.bytes(handle, bytes).fill(0);
     guest.writeWord(handle, clsAddress);
-    objects.set(handle, { cls, references: 1, ...data });
+    objects.set(handle, { cls, bytes, references: 1, ...data });
     return handle;
   }
 
   function stringObject(text) {
-    if (!stringObjects.has(text)) stringObjects.set(text, newObject(hostClass('NSString'), { text }));
+    if (!stringObjects.has(text)) stringObjects.set(text, newObject(hostClass('NSString'), { text, immortal: true }));
     return stringObjects.get(text);
   }
 
@@ -130,13 +137,26 @@ export function createObjc(guest, image) {
 
   function retain(receiver) {
     const object = objects.get(receiver);
-    if (object) object.references++;
+    if (object && !object.immortal) object.references++;
     return receiver;
   }
 
-  function release(receiver) {
+  function dispose(receiver) {
     const object = objects.get(receiver);
-    if (object && --object.references === 0) objects.delete(receiver);
+    if (!object || object.immortal) return;
+    objects.delete(receiver);
+    object.dispose?.();
+    if (!reusable.has(object.bytes)) reusable.set(object.bytes, []);
+    reusable.get(object.bytes).push(receiver);
+  }
+
+  function release(receiver, dispatch = false) {
+    const object = objects.get(receiver);
+    if (object && !object.immortal && --object.references === 0) {
+      const implementation = dispatch ? find(object.cls, 'dealloc') : undefined;
+      if (implementation?.address) return dispatchGuest(implementation.address, [receiver, cString('dealloc')]);
+      dispose(receiver);
+    }
     return 0;
   }
 
@@ -179,7 +199,7 @@ export function createObjc(guest, image) {
 
   const message = guest.hostFunction('_objc_msgSend', send);
   function invoke(receiver, selector, ...args) {
-    return guest.call(message, [receiver, cString(selector), ...args]);
+    return guest.callAsync(message, [receiver, cString(selector), ...args]);
   }
 
   function on(name, method, fn) {
@@ -195,16 +215,33 @@ export function createObjc(guest, image) {
   on('NSObject', '-init', (receiver) => receiver);
   on('NSObject', '-class', (receiver) => guest.readWord(receiver));
   on('NSObject', '-retain', retain);
-  on('NSObject', '-release', release);
+  on('NSObject', '-release', (receiver) => release(receiver, true));
+  on('NSObject', '-dealloc', dispose);
   on('NSObject', '-autorelease', (receiver) => receiver);
   on('NSObject', '-awakeFromNib', () => 0);
-  on('NSAutoreleasePool', '-drain', release);
+  on('NSAutoreleasePool', '-drain', (receiver) => release(receiver));
   on('NSDate', '+date', (receiver) => newObject(receiver, { unixSeconds: Date.now() / 1000 }));
   on('NSDate', '-timeIntervalSince1970', (receiver) => doubleResult(objects.get(receiver).unixSeconds));
   on('NSDate', '-timeIntervalSinceReferenceDate', (receiver) =>
     doubleResult(objects.get(receiver).unixSeconds - 978307200));
   on('NSNumber', '+numberWithBool:', (receiver, value) => newObject(receiver, { number: Number(Boolean(value)) }));
+  on('NSNumber', '+numberWithInt:', (receiver, value) => newObject(receiver, { number: value | 0 }));
+  on('NSNumber', '+numberWithUnsignedInt:', (receiver, value) => newObject(receiver, { number: value }));
   on('NSNumber', '-boolValue', (receiver) => Number(Boolean(objects.get(receiver).number)));
+  on('NSNumber', '-intValue', (receiver) => objects.get(receiver).number | 0);
+  const keyFor = (key) => objects.get(key)?.number ?? readString(key);
+  const valuesFor = (receiver) => objects.get(receiver).values;
+  on('NSDictionary', '-init', (receiver) => {
+    const values = new Map();
+    Object.assign(objects.get(receiver), { values, dispose: () => values.forEach((value) => release(value)) });
+    return receiver;
+  });
+  on('NSDictionary', '-initWithCapacity:', (receiver) => {
+    const values = new Map();
+    Object.assign(objects.get(receiver), { values, dispose: () => values.forEach((value) => release(value)) });
+    return receiver;
+  });
+  on('NSDictionary', '-count', (receiver) => valuesFor(receiver).size);
   on('NSDictionary', '+dictionaryWithObjectsAndKeys:', (receiver, firstValue, firstKey, stack) => {
     const values = new Map();
     let value = firstValue;
@@ -212,7 +249,10 @@ export function createObjc(guest, image) {
     let offset = 0;
     while (value) {
       if (!key || offset >= 128 * 8) throw new MissingGuestService('NSDictionary variadic arguments');
-      values.set(readString(key), value);
+      const id = keyFor(key);
+      retain(value);
+      release(values.get(id));
+      values.set(id, value);
       value = guest.readWord(stack + offset);
       offset += 4;
       if (value) {
@@ -220,9 +260,31 @@ export function createObjc(guest, image) {
         offset += 4;
       }
     }
-    return newObject(receiver, { values });
+    return newObject(receiver, { values, dispose: () => values.forEach((value) => release(value)) });
   });
-  on('NSDictionary', '-objectForKey:', (receiver, key) => objects.get(receiver).values.get(readString(key)) ?? 0);
+  on('NSDictionary', '-objectForKey:', (receiver, key) => valuesFor(receiver).get(keyFor(key)) ?? 0);
+  on('NSMutableDictionary', '-setObject:forKey:', (receiver, value, key) => {
+    if (!key || !value) throw new MissingGuestService('NSDictionary nil key or value');
+    const target = valuesFor(receiver);
+    const id = keyFor(key);
+    const previous = target.get(id);
+    if (previous === value) return;
+    retain(value);
+    target.set(id, value);
+    release(previous);
+  });
+  on('NSMutableDictionary', '-removeObjectForKey:', (receiver, key) => {
+    const target = valuesFor(receiver);
+    const id = keyFor(key);
+    const previous = target.get(id);
+    target.delete(id);
+    release(previous);
+  });
+  on('NSMutableDictionary', '-removeAllObjects', (receiver) => {
+    const target = valuesFor(receiver);
+    target.forEach((value) => release(value));
+    target.clear();
+  });
 
   return {
     allocate, loadClasses, classAt, hostClass, classNames, newObject, objects, cString, stringObject, readString,
@@ -239,7 +301,10 @@ export function createObjc(guest, image) {
         return guest.hostFunction(name, (args, stack) => send(args, stack, name.endsWith('2') ? 2 : 1));
       }
       if (name === '_objc_retain') return guest.hostFunction(name, ([receiver]) => retain(receiver));
-      if (name === '_objc_release') return guest.hostFunction(name, ([receiver]) => release(receiver));
+      if (name === '_objc_release') return guest.hostFunction(name, ([receiver]) => release(receiver, true));
+      if (name === '_objc_copyStruct') return guest.hostFunction(name, ([dest, source, size]) => {
+        if (size) guest.bytes(dest, size).set(guest.bytes(source, size));
+      });
       if (name === '_NSLog') return guest.hostFunction(name, () => 0);
       return undefined;
     },

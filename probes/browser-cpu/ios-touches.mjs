@@ -1,0 +1,90 @@
+import { wordFromFloat } from './ios-text.mjs';
+
+const SELECTORS = new Map([
+  ['down', ['touchesBegan:withEvent:', 0]], ['move', ['touchesMoved:withEvent:', 1]],
+  ['up', ['touchesEnded:withEvent:', 3]], ['cancel', ['touchesCancelled:withEvent:', 4]],
+]);
+
+export function bindIosTouches(guest, objc) {
+  const active = new Map();
+  const mutation = objc.allocate(4);
+  const objects = objc.objects;
+
+  objc.on('NSSet', '-count', (set) => objects.get(set).items.length);
+  objc.on('NSSet', '-allObjects', (set) =>
+    objc.newObject(objc.hostClass('NSArray'), { items: objects.get(set).items }));
+  objc.on('UIEvent', '-allTouches', (event) => objects.get(event).touches);
+  objc.on('UITouch', '-phase', (touch) => objects.get(touch).phase);
+  objc.on('UITouch', '-view', (touch) => objects.get(touch).target);
+  objc.on('UITouch', '-tapCount', () => 1);
+  objc.onStructure('UITouch', 'locationInView:', (touch) => {
+    const point = objects.get(touch);
+    return [wordFromFloat(point.x), wordFromFloat(point.y)];
+  });
+
+  function enumerate(receiver, state, buffer, stack) {
+    const items = objects.get(receiver).items;
+    const offset = guest.readWord(state);
+    const count = Math.min(guest.readWord(stack), Math.max(0, items.length - offset));
+    if (!count) return 0;
+    guest.bytes(buffer, count * 4);
+    for (let i = 0; i < count; i++) guest.writeWord(buffer + i * 4, items[offset + i]);
+    guest.writeWord(state, offset + count);
+    guest.writeWord(state + 4, buffer);
+    guest.writeWord(state + 8, mutation);
+    return count;
+  }
+  const enumeration = '-countByEnumeratingWithState:objects:count:';
+  objc.on('NSSet', enumeration, enumerate);
+  objc.on('NSArray', enumeration, enumerate);
+
+  function touchView(root) {
+    const visited = new Set();
+    const pending = root ? [root] : [];
+    while (pending.length) {
+      const view = pending.pop();
+      if (visited.has(view)) continue;
+      visited.add(view);
+      const object = objects.get(view);
+      if (!object || object.interaction === false) continue;
+      if (objc.find(object.cls, 'touchesBegan:withEvent:')) return view;
+      pending.push(...(object.children ?? []).filter(Boolean));
+    }
+    return 0;
+  }
+
+  async function deliver(root, { id, phase, x, y }) {
+    const mapping = SELECTORS.get(phase);
+    if (!mapping || !Number.isSafeInteger(id) || !Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+    let touch = active.get(id);
+    if (phase === 'down') {
+      if (touch || active.size >= 16) return undefined;
+      const target = touchView(root);
+      if (!target || (active.size && !objects.get(target).multitouch)) return undefined;
+      touch = objc.newObject(objc.hostClass('UITouch'), { target });
+      active.set(id, touch);
+    }
+    if (!touch) return undefined;
+    const [selector, code] = mapping;
+    const state = objects.get(touch);
+    Object.assign(state, { x, y, phase: code });
+    const setClass = objc.hostClass('NSSet');
+    const touches = objc.newObject(setClass, { items: [touch] });
+    const all = objc.newObject(setClass, { items: [...active.values()] });
+    const event = objc.newObject(objc.hostClass('UIEvent'), { touches: all });
+    try {
+      if (!objc.find(objects.get(state.target).cls, selector)) return undefined;
+      return await objc.invoke(state.target, selector, touches, event);
+    } finally {
+      if (phase === 'up' || phase === 'cancel') {
+        active.delete(id);
+        objc.release(touch);
+      }
+      objc.release(event);
+      objc.release(touches);
+      objc.release(all);
+    }
+  }
+
+  return { deliver };
+}

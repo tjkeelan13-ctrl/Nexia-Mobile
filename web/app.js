@@ -31,7 +31,8 @@ let engineCheckStatus;
 const engineCheckMessages = {
   'engine-ios-uikit': 'Original iOS code reached UIKit startup. Gameplay is unavailable in this build.',
   'engine-ios-nib': 'The original game started initializing its bundled UIKit view.',
-  'engine-ios-graphics': 'The original game created its OpenGL ES context. Gameplay is still in development.',
+  'engine-ios-graphics': 'The original engine initialized graphics. Export diagnostics for the startup result.',
+  'engine-ios-frame': 'The original engine reached its render loop. Export diagnostics for the startup result.',
   'engine-ios-stopped': 'Original iOS code stopped before UIKit startup.',
   'engine-android-jni-ready': 'The original Android engine returned from JNI startup. Gameplay is unavailable in this build.',
   'engine-android-stopped': 'The original Android engine stopped during native startup.',
@@ -137,19 +138,19 @@ checkEngine.addEventListener('click', async () => {
     result = await new Promise((resolve, reject) => {
       worker.onmessage = ({ data }) => resolve(data);
       worker.onerror = reject;
-      timer = setTimeout(() => reject(new Error('Engine startup timeout')), 15000);
+      timer = setTimeout(() => reject(new Error('Engine startup timeout')), 25000);
       worker.postMessage({ kind: active.metadata.kind, file: active.file });
     });
   } catch {
-    result = 'engine-probe-error';
+    result = { code: 'engine-probe-error' };
   } finally {
     clearTimeout(timer);
     worker?.terminate();
     busy = false;
   }
-  if (!Object.hasOwn(engineCheckMessages, result)) result = 'engine-probe-error';
-  engineCheckStatus = engineCheckMessages[result];
-  diagnostics.add(result);
+  const code = Object.hasOwn(engineCheckMessages, result?.code) ? result.code : 'engine-probe-error';
+  engineCheckStatus = engineCheckMessages[code];
+  diagnostics.add(code, result?.engine);
   render();
 });
 

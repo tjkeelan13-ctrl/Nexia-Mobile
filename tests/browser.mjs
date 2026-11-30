@@ -97,7 +97,83 @@ test('runs the engine startup check offline in a worker', { skip: !process.env.N
       page.getByRole('button', { name: 'Export diagnostics' }).click(),
     ]);
     const data = JSON.parse(await readFile(await report.path(), 'utf8'));
-    assert.ok(data.events.some(({ code }) => code === 'engine-ios-uikit'));
+    const startup = data.events.find(({ code }) => code === 'engine-ios-uikit');
+    assert.equal(startup.engine.stop, 'missing-service');
+    assert.equal(startup.engine.phase, 'entry');
+    assert.equal(startup.engine.service, '_UIApplicationMain');
+  });
+});
+
+test('uploads a guest texture and presents a fixed-function frame in WebKit', { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    const frame = await page.evaluate(async () => {
+      const { bindEagl } = await import('./engine/eagl.mjs');
+      const { createGuest } = await import('./engine/guest.mjs');
+      const { wordFromFloat } = await import('./engine/ios-text.mjs');
+      const { createObjc } = await import('./engine/objc.mjs');
+      const response = await fetch('./engine/runtime.wasm');
+      const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
+      const guest = createGuest(instance.exports, [{ address: 0x2000, length: 1024, writable: true }]);
+      const canvas = new OffscreenCanvas(1, 1);
+      const gl = canvas.getContext('webgl', { alpha: false, depth: true, stencil: false, antialias: false });
+      if (!gl) throw new Error('WebGL context unavailable for test');
+      const color = new Uint8Array(4);
+      const objc = createObjc(guest, {});
+      const bridge = bindEagl(guest, objc, {
+        canvas,
+        onFrame: () => gl.readPixels(2, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color),
+      });
+      const contextClass = objc.hostClass('EAGLContext');
+      const context = objc.newObject(contextClass);
+      await objc.invoke(context, 'initWithAPI:', 1);
+      await objc.invoke(contextClass, 'setCurrentContext:', context);
+      const layer = objc.newObject(objc.hostClass('CAEAGLLayer'), {
+        view: objc.newObject(objc.hostClass('UIView'), { bounds: [0, 0, wordFromFloat(4), wordFromFloat(4)] }),
+      });
+
+      function glCall(name, ...args) {
+        const stack = 0xffffff00;
+        args.slice(4).forEach((word, i) => guest.writeWord(stack + 4 * i, word));
+        const registers = [];
+        registers[13] = stack;
+        const result = guest.call(bridge.resolve('_gl' + name), args.slice(0, 4), 0x10, registers);
+        if (result.stop !== 'return') throw new Error(JSON.stringify(result));
+        return result.value;
+      }
+
+      const names = 0x2000;
+      glCall('GenFramebuffersOES', 1, names);
+      glCall('BindFramebufferOES', gl.FRAMEBUFFER, guest.readWord(names));
+      glCall('GenRenderbuffersOES', 1, names);
+      const renderbuffer = guest.readWord(names);
+      glCall('BindRenderbufferOES', gl.RENDERBUFFER, renderbuffer);
+      const storage = await objc.invoke(context, 'renderbufferStorage:fromDrawable:', gl.RENDERBUFFER, layer);
+      if (storage.value !== 1) throw new Error(JSON.stringify(storage));
+      glCall('FramebufferRenderbufferOES', gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, renderbuffer);
+      const status = glCall('CheckFramebufferStatusOES', gl.FRAMEBUFFER);
+      glCall('Viewport', 0, 0, 4, 4);
+      glCall('ClearColor', 0, 0, 0, wordFromFloat(1));
+      glCall('Clear', gl.COLOR_BUFFER_BIT);
+      glCall('GenTextures', 1, names);
+      glCall('BindTexture', gl.TEXTURE_2D, guest.readWord(names));
+      guest.bytes(0x2010, 4).set([32, 144, 224, 255]);
+      glCall('TexImage2D', gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, 0x2010);
+      glCall('TexParameteri', gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      glCall('TexParameteri', gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      glCall('Enable', gl.TEXTURE_2D);
+      glCall('TexEnvi', 0x2300, 0x2200, 0x8570); // GL_COMBINE
+      glCall('TexEnvi', 0x2300, 0x8572, 0x2100); // GL_COMBINE_ALPHA = GL_MODULATE
+      [-1, -1, 1, -1, -1, 1, 1, 1].forEach((word, index) => guest.writeWord(0x2040 + 4 * index, wordFromFloat(word)));
+      glCall('EnableClientState', 0x8074);
+      glCall('VertexPointer', 2, gl.FLOAT, 0, 0x2040);
+      glCall('DrawArrays', gl.TRIANGLE_STRIP, 0, 4);
+      const presented = await objc.invoke(context, 'presentRenderbuffer:', gl.RENDERBUFFER);
+      guest.close();
+      return { color: [...color], status, complete: gl.FRAMEBUFFER_COMPLETE, frames: bridge.frames,
+        draws: bridge.drawCalls, presented: presented.value };
+    });
+    assert.deepEqual(frame, { color: [32, 144, 224, 255], status: frame.complete, complete: frame.complete,
+      frames: 1, draws: 1, presented: 1 });
   });
 });
 

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { crc32, deflateRawSync } from 'node:zlib';
+import { decodeWave } from '../probes/browser-cpu/ios-audio.mjs';
+import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
 import { createDiagnostics } from '../web/diagnostics.js';
 import { fingerprint, inspectPackage } from '../web/package.js';
 import { runtimeFor } from '../web/runtime.js';
@@ -50,4 +53,75 @@ test('limits diagnostics and exports only known event codes and timestamps', () 
 test('does not advertise an unimplemented runtime', () => {
   assert.equal(runtimeFor('apk'), null);
   assert.equal(runtimeFor('ipa'), null);
+});
+
+test('keeps structured engine failures and removes guest data from diagnostics', () => {
+  const diagnostics = createDiagnostics([{
+    code: 'engine-ios-graphics', at: 1,
+    engine: { phase: 'nib-initialization', stop: 'missing-service', service: 'Objective-C NSString.initWithFormat:',
+      pc: 4096, path: 'PRIVATE', arguments: ['PRIVATE'] },
+  }]);
+  diagnostics.add('engine-android-stopped', {
+    phase: 'native-initializer', stop: 'undefined-instruction', mode: 'thumb',
+    instructionWidth: 16, instruction: 0xde00, pc: 8192, service: '/PRIVATE',
+  });
+  const { events } = diagnostics.export({ build: 'test' });
+  assert.deepEqual(events[0].engine, {
+    phase: 'nib-initialization', stop: 'missing-service', service: 'Objective-C NSString.initWithFormat:', pc: 4096,
+  });
+  assert.deepEqual(events[1].engine, {
+    phase: 'native-initializer', stop: 'undefined-instruction', mode: 'thumb',
+    instructionWidth: 16, pc: 8192, instruction: 0xde00,
+  });
+  assert.ok(!JSON.stringify(events).includes('PRIVATE'));
+});
+
+test('decodes filtered iOS PNG pixels from premultiplied BGRA', async () => {
+  const chunk = (tag, data) => {
+    const bytes = Buffer.alloc(12 + data.length);
+    bytes.writeUInt32BE(data.length, 0);
+    bytes.write(tag, 4);
+    bytes.set(data, 8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+    return bytes;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(2, 0);
+  header.writeUInt32BE(1, 4);
+  header.set([8, 6], 8);
+  const filtered = [1, 64, 0, 0, 128, 192, 16, 32, 127];
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('CgBI', Buffer.alloc(4)),
+    chunk('IHDR', header), chunk('IDAT', deflateRawSync(Buffer.from(filtered))), chunk('IEND', Buffer.alloc(0)),
+  ]);
+  const info = describePng(png);
+  assert.equal(info.hasAlpha, true);
+  assert.equal(info.crushed, true);
+  assert.deepEqual([...await decodeCgbi(info)], [0, 0, 128, 128, 32, 16, 0, 255]);
+  assert.throws(() => describePng(png.subarray(0, -1)), /PNG structure/);
+});
+
+test('decodes Microsoft ADPCM WAVE blocks for original sound effects', () => {
+  const bytes = Buffer.alloc(62);
+  bytes.write('RIFF', 0);
+  bytes.writeUInt32LE(bytes.length - 8, 4);
+  bytes.write('WAVEfmt ', 8);
+  bytes.writeUInt32LE(26, 16);
+  for (const [offset, value] of [[20, 2], [22, 1], [32, 8], [34, 4], [36, 8], [38, 4], [40, 1], [42, 256]]) {
+    bytes.writeUInt16LE(value, offset);
+  }
+  bytes.writeUInt32LE(12048, 24);
+  bytes.write('data', 46);
+  bytes.writeUInt32LE(8, 50);
+  bytes.set([0, 16, 0, 100, 0, 90, 0, 0x17], 54);
+  const decoded = decodeWave(bytes);
+  assert.equal(decoded.channels, 1);
+  assert.equal(decoded.sampleRate, 12048);
+  assert.deepEqual([...decoded.samples], [90, 100, 116, 228]);
+  assert.throws(() => decodeWave(bytes.subarray(0, -1)), /WAVE bounds/);
+
+  const shortBlock = bytes.subarray(0, -1);
+  shortBlock.writeUInt32LE(shortBlock.length - 8, 4);
+  shortBlock.writeUInt32LE(7, 50);
+  assert.deepEqual([...decodeWave(shortBlock).samples], [90, 100]);
 });
