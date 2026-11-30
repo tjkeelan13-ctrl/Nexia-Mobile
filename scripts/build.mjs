@@ -42,15 +42,21 @@ if (process.env.NEXIA_ENGINE_WASM_FILE) {
     'name="engine-probe" content="enabled"'));
 }
 const site = 'https://tjkeelan13-ctrl.github.io/Nexia-Mobile/';
-for (const number of games) {
-  const game = 'cartoon-wars-' + number;
-  const title = 'Cartoon Wars ' + number;
+const blade = 'cartoon-wars-blade';
+const profiles = [...games.map((number) => ({
+  game: 'cartoon-wars-' + number,
+  title: 'Cartoon Wars ' + number,
+  icons: iconSizes.map((size) => ({
+    src: `./cartoon-wars-${number}-${size}.png`, sizes: `${size}x${size}`, type: 'image/png',
+  })),
+})), { game: blade, title: 'Cartoon Wars Blade' }];
+for (const { game, title, icons: profileIcons } of profiles) {
   const home = `home-${game}`;
   const install = `install-${game}`;
   const manifest = JSON.parse(source.get('manifest.webmanifest'));
-  const icons = iconSizes.map((size) => ({
-    src: `./${game}-${size}.png`, sizes: `${size}x${size}`, type: 'image/png',
-  }));
+  const icons = profileIcons ?? [{ src: './icon-180.png', sizes: '180x180', type: 'image/png' }, ...manifest.icons];
+  const touchIcon = icons.find(({ sizes }) => sizes === '180x180').src;
+  const shareIcon = icons.find(({ sizes }) => sizes === '512x512').src;
   const config = (start) => JSON.stringify({
     ...manifest, id: `./${start}.html`, start_url: `./${start}.html`, name: title, short_name: title, icons,
   });
@@ -59,15 +65,14 @@ for (const number of games) {
   source.set(`${home}.webmanifest`, config(home));
   const html = source.get('index.html')
     .replace('<title>Nexia Mobile</title>', `<meta name="game-profile" content="${game}">\n  <title>${title}</title>`)
-    .replaceAll('./icon-180.png', icons[0].src)
-    // A previously installed worker only matches the unversioned script URL.
-    .replace('./app.js', './app.js?install-icons=2')
+    .replaceAll('./icon-180.png', touchIcon)
+    .replace('./app.js', game === blade ? './__BLADE_MODULES__/app.js' : './app.js?install-icons=2')
     .replace('id="game-icon" width="56" height="56" alt="" hidden',
-      `id="game-icon" width="56" height="56" alt="" src="${icons[0].src}" data-default-src="${icons[0].src}"`)
+      `id="game-icon" width="56" height="56" alt="" src="${touchIcon}" data-default-src="${touchIcon}"`)
     .replace('  <link rel="manifest"', [
       `  <meta property="og:title" content="${title}">`,
       `  <meta name="apple-mobile-web-app-title" content="${title}">`,
-      `  <meta property="og:image" content="${new URL(icons[1].src, site).href}">`,
+      `  <meta property="og:image" content="${new URL(shareIcon, site).href}">`,
       '  <meta property="og:image:type" content="image/png">',
       '  <meta property="og:image:width" content="512">',
       '  <meta property="og:image:height" content="512">',
@@ -81,8 +86,15 @@ for (const number of games) {
 const hash = createHash('sha256');
 for (const [name, contents] of source) hash.update(name).update(contents);
 const build = hash.digest('hex').slice(0, 12);
+// Older workers match the pathname and ignore the query string. Give Blade's complete
+// module graph new paths so it can load even while another tab holds an older worker.
+const bladeModules = `blade-${build}`;
+for (const [name, contents] of [...source]) {
+  if (name !== 'sw.js' && /\.(?:m?js|wasm)$/.test(name)) source.set(`${bladeModules}/${name}`, contents);
+}
 for (const [name, html] of source) {
-  if (name.endsWith('.html')) source.set(name, html.replace('content="development"', `content="${build}"`));
+  if (name.endsWith('.html')) source.set(name,
+    html.replace('content="development"', `content="${build}"`).replace('__BLADE_MODULES__', bladeModules));
 }
 source.set('sw.js', source.get('sw.js').replace('__BUILD__', build)
   .replace('__OFFLINE_FILES__', JSON.stringify([...source.keys()].filter((name) => name !== 'sw.js'))));
@@ -90,5 +102,6 @@ source.set('sw.js', source.get('sw.js').replace('__BUILD__', build)
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist);
 await mkdir(new URL('engine/', dist));
+await mkdir(new URL(`${bladeModules}/engine/`, dist), { recursive: true });
 await Promise.all([...source].map(([name, text]) => writeFile(new URL(name, dist), text)));
 console.log(`Built Nexia Mobile ${build}`);

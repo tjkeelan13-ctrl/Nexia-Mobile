@@ -212,7 +212,7 @@ async function frameRegion(page, region = [220, 100, 80, 280]) {
 
 test('plays the original Blade first battle and reloads its native save offline',
   { skip: !bladeFile, timeout: 180000 }, async (t) => {
-    await withLauncher(t, async ({ context, page }) => {
+    await withLauncher(t, async ({ context, page, url }) => {
       const title = '46,46,29';
       const stageMenu = '144,161,168';
       const tutorialBattle = '132,179,78';
@@ -225,6 +225,7 @@ test('plays the original Blade first battle and reloads its native save offline'
         const files = decodeFiles(await storage.saveSlot(metadata.id).load());
         return ['save2.bz', 'lev2.bz'].map((name) => Array.from(files.get(name) ?? []));
       });
+      await page.goto(new URL('home-cartoon-wars-blade.html', url).href);
       await importGame(page, bladeFile);
       await show(page, title);
       assert.equal(await page.locator('main').isVisible(), false);

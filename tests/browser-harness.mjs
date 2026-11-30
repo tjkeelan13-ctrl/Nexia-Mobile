@@ -9,17 +9,27 @@ const mime = {
   'webmanifest': 'application/manifest+json', 'wasm': 'application/wasm', 'png': 'image/png',
 };
 
-export async function withLauncher(t, execute, { landscape = false, standalone = false, observe } = {}) {
+export async function withLauncher(t, execute, { landscape = false, standalone = false, observe, previousBladeBuild = false } = {}) {
   let newBuild = false;
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
     const name = pathname.slice('/Nexia-Mobile/'.length) || 'index.html';
-    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest|png)$/.test(name)) {
+    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(blade-[a-f0-9]{12}\/)?(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest|png)$/.test(name)) {
       response.writeHead(404).end();
       return;
     }
     try {
       let bytes = await readFile(new URL('../dist/' + name, import.meta.url));
+      if (previousBladeBuild && !newBuild) {
+        if (name === 'sw.js') {
+          bytes = bytes.toString().replace("const CACHE = 'nexia-mobile-", "const CACHE = 'nexia-mobile-before-blade-")
+            .replace(/const FILES = (\[.*\]);/, (_, files) =>
+              `const FILES = ${JSON.stringify(JSON.parse(files).filter((file) =>
+                !file.includes('cartoon-wars-blade') && !file.startsWith('blade-')))};`);
+        }
+        if (name === 'index.html') bytes = bytes.toString().replace(/^.*home-cartoon-wars-blade\.html.*\n/m, '');
+        if (name === 'package.js') bytes = bytes.toString().replace(/^.*app: 'CW_Blade'.*\n/m, '');
+      }
       if (newBuild && name === 'sw.js') bytes = bytes.toString().replace("const CACHE = 'nexia-mobile-", "const CACHE = 'nexia-mobile-update-");
       if (newBuild && name === 'index.html') bytes = bytes.toString().replace(/(name="app-build" content=")/, '$1update-');
       response.writeHead(200, { 'Content-Type': mime[name.split('.').at(-1)], 'Cache-Control': 'no-cache' }).end(bytes);

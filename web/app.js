@@ -22,7 +22,7 @@ const engineProbe = document.querySelector('meta[name=engine-probe]')?.content =
 const profile = document.querySelector('meta[name=game-profile]')?.content;
 const fitsProfile = (entry) => !profile || (entry?.kind === 'ipa' && (entry.game ?? 'cartoon-wars-1') === profile);
 const installed = navigator.standalone === true || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
-element('install-pages').hidden = Boolean(profile || installed);
+element('install-pages').hidden = Boolean(profile);
 element('all-games').hidden = !profile || installed;
 if (installed) {
   playScreen.dataset.installed = '';

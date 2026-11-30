@@ -30,6 +30,48 @@ test('opens an unrestricted file picker and validates files after selection', as
   });
 });
 
+test('opens the Blade install page and imports a Blade IPA while an old launcher worker is active', async (t) => {
+  await withLauncher(t, async ({ page, context, url, publishUpdate }) => {
+    const picker = page.locator('#import-file');
+    const blade = { name: 'Blade.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture({ app: 'CW_Blade' }) };
+    const link = page.getByRole('link', { name: 'Cartoon Wars Blade install page' });
+    assert.equal(await link.count(), 0);
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    await picker.setInputFiles(blade);
+    await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars package layouts/).waitFor();
+
+    publishUpdate();
+    const bladePage = new URL('home-cartoon-wars-blade.html', url).href;
+    await page.goto(bladePage);
+    await page.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
+    const manifestURL = await page.locator('link[rel=manifest]').getAttribute('href');
+    const manifest = await (await page.request.get(new URL(manifestURL, bladePage).href)).json();
+    assert.equal(new URL(manifest.start_url, bladePage).href, bladePage);
+    assert.equal(manifest.name, 'Cartoon Wars Blade');
+    assert.equal(manifest.display, 'fullscreen');
+    assert.equal(manifest.orientation, 'landscape');
+    await picker.setInputFiles(blade);
+    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+
+    await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
+    await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.ready).waiting));
+    await page.close();
+    const reopened = await context.newPage();
+    await reopened.goto(new URL('/outside-app', url).href);
+    await reopened.waitForFunction(async (scope) => {
+      const registration = await navigator.serviceWorker.getRegistration(scope);
+      return registration?.active?.state === 'activated' && !registration.waiting;
+    }, url);
+    await reopened.goto(url);
+    const installedLink = reopened.getByRole('link', { name: 'Cartoon Wars Blade install page' });
+    await installedLink.waitFor();
+    await context.setOffline(true);
+    await installedLink.click();
+    await reopened.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
+    await reopened.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+  }, { previousBladeBuild: true });
+});
+
 test('keeps both titles and their formats selectable after an offline reload', async (t) => {
   await withLauncher(t, async ({ page, context }) => {
     const picker = page.locator('#import-file');
