@@ -43,6 +43,8 @@ The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF ima
 
 The uploaded iOS archive uses the `CW2` bundle, build `111`, with ARMv7 and ARMv7s executable slices. Both slices declare encryption. Nexia detects this on import and keeps execution disabled for that package.
 
+The original UIKit startup archive parses independently of the executable. Its ARMv7 rebase and binding streams end at the length declared by Mach-O. Nexia now accepts that legacy form while still rejecting incomplete operands and encrypted execution. The iOS bridge also supplies native class lookup, superclass and instance-size queries, and the imported `atanf` and `memset_pattern16` functions. These checks cover package metadata and individual services. The original Cartoon Wars 2 engine has yet to run.
+
 The uploaded Android 1.1.2 archive supplies an ARM32 `libgameDSO.so`. The WebAssembly compatibility check applied 39,693 relocations, ran all 74 native initializers, and received JNI 1.4 from `JNI_OnLoad`. The original app still needs its Java-side initialization, Android asset services and graphics context before gameplay can be verified. The startup check stops at JNI and does not enable Play.
 
 Game setup holds one local package per title and format, so importing the second game keeps the first game's IPA and save slot. The active selection survives offline reloads. Each save and backup remains tied to the exact package fingerprint. Neither uploaded archive is included in deployments.
@@ -52,6 +54,8 @@ The build's **Check engine startup** button runs the local package in a WebAssem
 ## Browser host contract
 
 A runtime adapter provides an asynchronous `start` operation and returns a session with `touch(event)` and `close()`. The iOS adapter accepts the supported 1.1.4 IPA, reads it locally, renders to a safe-area landscape canvas, and routes native sound to Web Audio. The landscape game retains its 480 × 320 proportions. The drawable scales to the available area and renders at up to 1440 × 960 while guest sizing and touch mapping use the original framebuffer coordinates. The host namespaces opaque save bytes by package contents and acknowledges commits after IndexedDB transactions complete. Page visibility and lifecycle events pause and resume the engine and audio, and the service worker caches the launcher and runtime for offline relaunch.
+
+The game surface suppresses WebKit selection, context callouts and browser zoom gestures while forwarding touch events to the engine. The scrolling battle tiles carry wrapped edge pixels in the unused texture padding, so linear filtering at a join samples the original artwork on both sides. This removes the vertical seam seen during automated WebKit camera scrolling.
 
 The text bridge measures and draws the font requested by the original engine using shared line layout, alignment, and clipping. It preserves glyph coverage when transferring grayscale and alpha-only bitmaps. Existing artwork textures come from the imported package. The original Ranking request can hand off its link after a user confirmation. The Store menu uses the browser's unavailable-payment capability, with StoreKit failures delivered to the guest.
 

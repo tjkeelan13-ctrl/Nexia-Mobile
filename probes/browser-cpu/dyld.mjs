@@ -110,7 +110,8 @@ export function visitFixups(bytes, regions, mode, visit) {
       }
     }
   }
-  if (mode !== 'lazy') throw new Error('Missing dyld fixup terminator');
+  // Legacy dyld can also stop at the declared end of a complete opcode stream.
+  // Operand reads still reject any value or symbol that runs past that boundary.
   return count;
 }
 

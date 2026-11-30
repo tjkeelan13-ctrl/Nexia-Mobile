@@ -3,6 +3,7 @@ import { fingerprint, gameName, inspectPackage } from './package.js';
 import { isPlayableIpa } from './ios-runtime.js';
 import { runtimeFor, startRuntime } from './runtime.js';
 import { openStorage } from './storage.js';
+import { bindGameGestures } from './touch.js';
 
 const element = (id) => document.getElementById(id);
 const picker = element('import-file');
@@ -287,6 +288,7 @@ async function startGame() {
   }
   const controller = new AbortController();
   gameController = controller;
+  bindGameGestures(playScreen.querySelector('.game-viewport'), controller.signal);
   busy = true;
   render();
   launcher.hidden = true;

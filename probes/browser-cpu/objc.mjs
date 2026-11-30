@@ -299,6 +299,13 @@ export function createObjc(guest, image) {
       if (name === '___CFConstantStringClassReference') return hostClass('NSString');
       if (name === '_objc_msgSend') return message;
       if (name === '_objc_msgSend_stret') return guest.hostFunction(name, sendStructure);
+      if (name === '_NSClassFromString') return guest.hostFunction(name, ([value]) => {
+        if (!value) return 0;
+        const name = readString(value);
+        return classNames.get(name) ?? (parents.has(name) ? hostClass(name) : 0);
+      });
+      if (name === '_class_getInstanceSize') return guest.hostFunction(name, ([value]) => classAt(value)?.size ?? 0);
+      if (name === '_class_getSuperclass') return guest.hostFunction(name, ([value]) => superclass(classAt(value))?.address ?? 0);
       if (name === '_objc_msgSendSuper2' || name === '_objc_msgSendSuper') {
         return guest.hostFunction(name, (args, stack) => send(args, stack, name.endsWith('2') ? 2 : 1));
       }

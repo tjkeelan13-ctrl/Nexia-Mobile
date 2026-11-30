@@ -14,6 +14,27 @@ export function toGameViewport(clientX, clientY, rect, width, height, rotation) 
   return { x: point.inside ? Math.min(width - 1 / 1024, x) : x, y: point.x, inside: point.inside };
 }
 
+export function bindGameGestures(viewport, signal) {
+  const document = viewport.ownerDocument;
+  const window = document.defaultView;
+  const prevent = (event) => event.preventDefault();
+  const options = { signal, passive: false };
+  for (const type of ['selectstart', 'contextmenu', 'dragstart', 'dblclick']) {
+    viewport.addEventListener(type, prevent, options);
+  }
+  viewport.addEventListener('touchmove', (event) => {
+    if (event.touches.length > 1) event.preventDefault();
+  }, options);
+  for (const type of ['gesturestart', 'gesturechange']) {
+    window.addEventListener(type, (event) => {
+      if (event.target === window || event.target === document || viewport.contains(event.target)) event.preventDefault();
+    }, { ...options, capture: true });
+  }
+  const selection = document.getSelection();
+  // A selection left over from the launcher can otherwise paint over the first game frame.
+  if (selection?.rangeCount) selection.removeAllRanges();
+}
+
 export function bindTouches(canvas, send, rotation, dimensions = () => canvas) {
   const active = new Map();
   const listeners = new AbortController();

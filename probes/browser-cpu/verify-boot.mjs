@@ -55,8 +55,10 @@ export async function verifyBoot(wasm) {
   assert.equal(visitFixups(backwards, [{ mapped: true, address: 0x1000, length: 16 }], 'bind',
     (fixup) => addresses.push(fixup.address)), 2);
   assert.deepEqual(addresses, [0x1004, 0x1000]);
-  assert.throws(() => visitFixups(backwards.subarray(0, -1), [{ mapped: true, address: 0x1000, length: 16 }],
-    'bind', () => {}), /terminator/);
+  const regions = [{ mapped: true, address: 0x1000, length: 16 }];
+  assert.equal(visitFixups(backwards.subarray(0, -1), regions, 'bind', () => {}), 2);
+  assert.equal(visitFixups(Uint8Array.of(0x20, 0, 0x51), regions, 'rebase', () => {}), 1);
+  assert.throws(() => visitFixups(Uint8Array.of(0x70, 0x80), regions, 'bind', () => {}), /Truncated dyld/);
 
   const elf = elfFixture();
   const android = runLinkedAndroid(wasm, parseElf(elf), (guest) => bindAndroidBootstrap(guest, () => false));

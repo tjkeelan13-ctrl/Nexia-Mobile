@@ -91,6 +91,12 @@ export function bindIosNative(guest, staticAllocate) {
       if (size) guest.bytes(address, size).fill(value);
       return address;
     },
+    _memset_pattern16([address, source, size]) {
+      if (!size) return;
+      const dest = guest.bytes(address, size);
+      dest.set(guest.bytes(source, 16).subarray(0, size));
+      for (let done = 16; done < size; done *= 2) dest.copyWithin(done, 0, Math.min(done, size - done));
+    },
     _bzero([address, size]) { if (size) guest.bytes(address, size).fill(0); },
     _time([address]) {
       const seconds = Math.floor(Date.now() / 1000);
@@ -99,6 +105,7 @@ export function bindIosNative(guest, staticAllocate) {
     },
     _cosf: ([word]) => wordFromFloat(Math.cos(floatFromWord(word))),
     _sinf: ([word]) => wordFromFloat(Math.sin(floatFromWord(word))),
+    _atanf: ([word]) => wordFromFloat(Math.atan(floatFromWord(word))),
     ___divsi3: ([a, b]) => Math.trunc((a | 0) / (b | 0)),
     ___modsi3: ([a, b]) => (a | 0) % (b | 0),
     _srand([seed]) { randomSeed = seed; },

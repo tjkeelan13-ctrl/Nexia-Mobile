@@ -72,6 +72,12 @@ async function launchFixture(guest) {
 
 async function verifyServices(guest, objc) {
   bindIosText(guest, objc);
+  const resolveClass = objc.resolve('_NSClassFromString');
+  const view = objc.classNames.get('FixtureView');
+  assert.equal(guest.call(resolveClass, [objc.stringObject('FixtureView')]).value, view);
+  assert.equal(guest.call(resolveClass, [objc.stringObject('UnknownFixtureClass')]).value, 0);
+  assert.equal(guest.call(objc.resolve('_class_getSuperclass'), [view]).value, objc.hostClass('UIView'));
+  assert.equal(guest.call(objc.resolve('_class_getInstanceSize'), [view]).value, 8);
   const stringClass = objc.hostClass('NSString');
   const string = objc.newObject(stringClass);
   const formatted = await objc.invoke(string, 'initWithFormat:', objc.stringObject('%c'), 65);
@@ -235,6 +241,11 @@ export async function verifyUIKit(wasm) {
     });
 
     const native = bindIosNative(guest);
+    const pattern = Uint8Array.from({ length: 16 }, (_, index) => index + 31);
+    guest.bytes(0x2528, 16).set(pattern);
+    assert.equal(guest.call(native('_memset_pattern16'), [0x2540, 0x2528, 35]).stop, 'return');
+    assert.deepEqual([...guest.bytes(0x2540, 35)], [...pattern, ...pattern, ...pattern.slice(0, 3)]);
+    assert.equal(guest.call(native('_atanf'), [0x3f800000]).value, 0x3f490fdb);
     guest.call(native('_srand'), [1]);
     assert.equal(guest.call(native('_rand')).value, 16807);
     assert.equal(guest.call(native('_rand')).value, 282475249);

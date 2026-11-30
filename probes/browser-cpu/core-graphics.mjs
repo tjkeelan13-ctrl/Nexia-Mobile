@@ -4,6 +4,7 @@ import { floatFromWord, layoutIosText, wordFromFloat } from './ios-text.mjs';
 
 const MAX_PIXELS = 2048 * 2048;
 const IDENTITY = [1, 0, 0, 1, 0, 0];
+const BATTLE_TILES = new Set(['bg_0.png', 'bg_7.png']);
 
 export function bindCoreGraphics(guest, objc, resources) {
   const handles = new Map();
@@ -96,6 +97,35 @@ export function bindCoreGraphics(guest, objc, resources) {
     return [x, y, w, guest.readWord(stack)].map(floatFromWord);
   }
 
+  function wrapTilePadding(context, left, bottom, width, height) {
+    const { ctx, address, stride, channels } = context;
+    if (!address) return;
+    const transform = ctx.getTransform();
+    if (transform.b || transform.c) return;
+    const x = [left, left + width].map((value) => value * transform.a + transform.e);
+    const y = [bottom, bottom + height].map((value) => value * transform.d + transform.f);
+    const first = Math.min(...x);
+    const right = Math.max(...x);
+    const top = Math.min(...y);
+    const end = Math.max(...y);
+    if (![first, right, top, end].every(Number.isInteger) || first < 0 || right > context.width ||
+        top < 0 || end > context.height || right <= first || context.width - (right - first) < 2) return;
+
+    // The engine tiles these images across the map, but OpenGL filters across
+    // the power-of-two backing texture. Supply the next tile's edge where it
+    // would otherwise sample transparent padding. Leave the artwork untouched.
+    const before = (first + context.width - 1) % context.width;
+    const after = right % context.width;
+    const pixels = guest.bytes(address, stride * context.height);
+    for (let row = top; row < end; row++) {
+      const offset = row * stride;
+      const start = offset + first * channels;
+      const last = offset + (right - 1) * channels;
+      pixels.copyWithin(offset + before * channels, last, last + channels);
+      pixels.copyWithin(offset + after * channels, start, start + channels);
+    }
+  }
+
   async function loadImage(receiver, path) {
     if (!resources || !path || !resources.has(path)) {
       if (receiver) objc.release(receiver);
@@ -114,7 +144,8 @@ export function bindCoreGraphics(guest, objc, resources) {
       throw new MissingGuestService('Core Graphics PNG decoding');
     }
     const colorSpace = put({ kind: 'color space', channels: [0, 4].includes(info.color) ? 1 : 3 });
-    const image = put({ kind: 'image', decoded, colorSpace, alpha: info.hasAlpha ? (info.crushed ? 1 : 3) : 0 });
+    const image = put({ kind: 'image', decoded, colorSpace, alpha: info.hasAlpha ? (info.crushed ? 1 : 3) : 0,
+      tiled: BATTLE_TILES.has(path) });
     const object = objc.objects.get(receiver);
     object.image = image;
     object.dispose = () => {
@@ -197,14 +228,15 @@ export function bindCoreGraphics(guest, objc, resources) {
     _CGContextDrawImage: ([handle, x, y, w], stack) => {
       const context = get(handle, 'bitmap context');
       const [left, bottom, width, height] = fromRect(x, y, w, stack);
-      const source = get(guest.readWord(stack + 4), 'image').decoded;
+      const source = get(guest.readWord(stack + 4), 'image');
       const ctx = context.ctx;
       ctx.save();
       ctx.translate(left, bottom + height);
       ctx.scale(1, -1);
-      ctx.drawImage(source, 0, 0, width, height);
+      ctx.drawImage(source.decoded, 0, 0, width, height);
       ctx.restore();
       flush(context);
+      if (source.tiled) wrapTilePadding(context, left, bottom, width, height);
     },
   };
   return (name) => {

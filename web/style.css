@@ -70,7 +70,17 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   background: #000;
   overscroll-behavior: none;
 }
-.game-viewport { position: relative; height: 100%; container-type: size; overflow: hidden; }
+.game-viewport {
+  position: relative;
+  height: 100%;
+  container-type: size;
+  overflow: hidden;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
 .game-surface {
   position: absolute;
   top: 50%;
@@ -98,7 +108,6 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   padding: 0;
   border: 0;
   background: transparent;
-  touch-action: manipulation;
 }
 #play-options:not(:focus-visible) span { clip-path: inset(50%); position: absolute; }
 #rotate-help { display: none; }

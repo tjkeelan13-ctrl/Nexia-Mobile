@@ -66,6 +66,11 @@ for (const arm of [true, false]) {
 const malformed = fixture();
 malformed.writeUInt32LE(1, 32);
 assert.throws(() => parseExecutable(malformed), /load command size/);
+const encrypted = Buffer.alloc(48);
+for (const [offset, value] of [[0, 0xfeedface], [4, 12], [8, 9], [12, 2], [16, 1], [20, 20], [28, 0x21], [32, 20], [44, 1]]) {
+  encrypted.writeUInt32LE(value, offset);
+}
+assert.throws(() => parseExecutable(encrypted), /executable is encrypted/);
 const badArchive = makeIpa(fixture());
 const member = Buffer.from(root + 'Cartoon-Wars');
 const record = badArchive.lastIndexOf(member) - 46;

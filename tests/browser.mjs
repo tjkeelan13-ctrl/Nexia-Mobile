@@ -118,6 +118,58 @@ test('fits the scene into the safe viewport without a reserved Exit gutter', asy
   }, { landscape: true });
 });
 
+test('suppresses WebKit selection and zoom gestures while preserving game taps', async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    const input = await page.evaluate(async () => {
+      const { bindGameGestures, bindTouches } = await import('./touch.js');
+      const controller = new AbortController();
+      const status = document.querySelector('#package-status');
+      const range = document.createRange();
+      range.selectNodeContents(status);
+      document.getSelection().addRange(range);
+      const viewport = document.querySelector('.game-viewport');
+      const canvas = document.querySelector('#game');
+      viewport.parentElement.hidden = false;
+      bindGameGestures(viewport, controller.signal);
+      const received = [];
+      const unbind = bindTouches(canvas, (input) => received.push(input.phase), 'left');
+      canvas.setPointerCapture = () => {};
+      const { x, y, width, height } = canvas.getBoundingClientRect();
+      for (let i = 0; i < 12; i++) {
+        for (const type of ['pointerdown', 'pointerup']) {
+          canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, pointerType: 'touch', button: 0,
+            clientX: x + width / 2, clientY: y + height / 2 }));
+        }
+      }
+      function prevented(target, type, contacts) {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        if (contacts) Object.defineProperty(event, 'touches', { value: new Array(contacts) });
+        target.dispatchEvent(event);
+        return event.defaultPrevented;
+      }
+      const blocked = ['selectstart', 'contextmenu', 'dblclick', 'dragstart', 'gesturestart', 'gesturechange'].map((name) =>
+        prevented(canvas, name));
+      const zoom = [prevented(canvas, 'touchmove', 1), prevented(canvas, 'touchmove', 2), prevented(document, 'gesturestart')];
+      const outside = [prevented(status, 'selectstart'), prevented(status, 'gesturestart')];
+      const css = getComputedStyle(viewport);
+      const result = { blocked, zoom, outside, received, select: css.userSelect, touchAction: css.touchAction,
+        viewport: document.querySelector('meta[name=viewport]').content, remainingSelection: document.getSelection().toString() };
+      controller.abort();
+      unbind();
+      return { ...result, afterGame: prevented(canvas, 'gesturestart') };
+    });
+    assert.deepEqual(input.blocked, Array(6).fill(true));
+    assert.deepEqual(input.zoom, [false, true, true]);
+    assert.deepEqual(input.outside, [false, false]);
+    assert.deepEqual(input.received, Array.from({ length: 24 }, (_, i) => i % 2 ? 'up' : 'down'));
+    assert.equal(input.select, 'none');
+    assert.equal(input.touchAction, 'none');
+    assert.doesNotMatch(input.viewport, /user-scalable|maximum-scale/i);
+    assert.equal(input.remainingSelection, '');
+    assert.equal(input.afterGame, false);
+  }, { landscape: true });
+});
+
 test('cleans up a failed playable session and permits another launch',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
     await withLauncher(t, async ({ page }) => {
@@ -259,6 +311,56 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       logicalWidth: 4, logicalViewport: [0, 0, 4, 4], physicalViewport: [0, 0, 12, 12] });
   });
 });
+
+test('wraps the original battle tile edges into texture padding without changing sprite padding',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const { bindCoreGraphics } = await import('./engine/core-graphics.mjs');
+        const { createGuest } = await import('./engine/guest.mjs');
+        const { wordFromFloat: f } = await import('./engine/ios-text.mjs');
+        const { createObjc } = await import('./engine/objc.mjs');
+        const { instance } = await WebAssembly.instantiate(await (await fetch('./engine/runtime.wasm')).arrayBuffer());
+        const guest = createGuest(instance.exports, [{ address: 0x2000, length: 1024, writable: true }]);
+        const objc = createObjc(guest, {});
+        const artwork = new OffscreenCanvas(3, 2);
+        const ctx = artwork.getContext('2d');
+        for (const [x, color] of ['#ff0000', '#00ff00', '#0000ff'].entries()) {
+          ctx.fillStyle = color;
+          ctx.fillRect(x, 0, 1, 2);
+        }
+        const bytes = new Uint8Array(await (await artwork.convertToBlob()).arrayBuffer());
+        const resolve = bindCoreGraphics(guest, objc, { bundleMember: (name) => name, has: () => true, read: async () => bytes });
+        function call(name, ...args) {
+          const registers = [];
+          registers[13] = 0xffffff00;
+          args.slice(4).forEach((word, i) => guest.writeWord(registers[13] + i * 4, word));
+          const result = guest.call(resolve(name), args.slice(0, 4), 0x10, registers);
+          if (result.stop !== 'return') throw new Error(JSON.stringify(result));
+          return result.value;
+        }
+        const colors = call('_CGColorSpaceCreateDeviceRGB');
+        async function draw(name, address) {
+          const image = await objc.invoke(objc.hostClass('UIImage'), 'imageWithContentsOfFile:', objc.stringObject(name));
+          const source = await objc.invoke(image.value, 'CGImage');
+          const target = call('_CGBitmapContextCreate', address, 8, 2, 8, 32, colors, 1);
+          call('_CGContextDrawImage', target, f(0), f(0), f(3), f(2), source.value);
+          const pixels = guest.bytes(address, 32);
+          return Array.from({ length: 8 }, (_, x) => Array.from(pixels.subarray(x * 4, x * 4 + 4)));
+        }
+        const tiles = [await draw('bg_0.png', 0x2000), await draw('bg_7.png', 0x2040)];
+        const sprite = await draw('sprite.png', 0x2080);
+        guest.close();
+        return { tiles, sprite };
+      });
+      const red = [255, 0, 0, 255];
+      const green = [0, 255, 0, 255];
+      const blue = [0, 0, 255, 255];
+      const empty = [0, 0, 0, 0];
+      for (const tile of result.tiles) assert.deepEqual(tile, [red, green, blue, red, empty, empty, empty, blue]);
+      assert.deepEqual(result.sprite, [red, green, blue, empty, empty, empty, empty, empty]);
+    });
+  });
 
 test('preserves gray glyph coverage and centers text inside the guest bitmap',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
