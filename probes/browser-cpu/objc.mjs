@@ -424,6 +424,10 @@ export function createObjc(guest, image) {
   on('NSNumber', '+numberWithBool:', (receiver, value) => newObject(receiver, { number: Number(Boolean(value)) }));
   on('NSNumber', '+numberWithInt:', (receiver, value) => newObject(receiver, { number: value | 0 }));
   on('NSNumber', '+numberWithUnsignedInt:', (receiver, value) => newObject(receiver, { number: value }));
+  on('NSNumber', '-initWithInt:', (receiver, value) => {
+    objects.get(receiver).number = value | 0;
+    return receiver;
+  });
   on('NSNumber', '-boolValue', (receiver) => Number(Boolean(objects.get(receiver).number)));
   on('NSNumber', '-intValue', (receiver) => objects.get(receiver).number | 0);
   const describeNumber = (receiver) => stringObject(String(objects.get(receiver).number));

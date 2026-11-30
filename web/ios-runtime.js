@@ -26,7 +26,16 @@ export async function isPlayableIpa(file) {
 }
 
 export const iosRuntime = {
-  async start({ canvas, packageFile, saves, presentAlert, presentLink, onStop, onEnd, audioFailed, signal }) {
+  openAudio(audioFailed) {
+    try {
+      const audio = createGameAudio(new AudioContext(), audioFailed);
+      audio.resume();
+      return audio;
+    } catch {
+      audioFailed();
+    }
+  },
+  async start({ canvas, packageFile, saves, presentAlert, presentLink, onStop, onEnd, gameAudio, audioFailed, signal }) {
     const stop = new AbortController();
     const closeFromHost = () => stop.abort();
     signal?.addEventListener('abort', closeFromHost, { once: true });
@@ -40,13 +49,6 @@ export const iosRuntime = {
     let background = false;
     let pendingVisibility;
     let logicalSize;
-    let gameAudio;
-    try {
-      gameAudio = createGameAudio(new AudioContext(), audioFailed);
-      gameAudio.resume();
-    } catch {
-      audioFailed();
-    }
     function updateAudio() {
       if (background || hostPaused) gameAudio?.suspend();
       else gameAudio?.resume();

@@ -347,17 +347,22 @@ async function startGame() {
   canvas = fresh;
   bindGameGestures(playScreen.querySelector('.game-viewport'), canvas, controller.signal);
   let failure;
+  let gameAudio;
+  const audioFailed = () => diagnostics.add('audio-failed');
   const stopped = 'The original engine stopped. Export diagnostics to report the failure.';
   const status = element('engine-status');
   try {
+    // Use the launch tap before acquiring the asynchronous Web Lock.
+    gameAudio = adapter.openAudio(audioFailed);
     releaseGame = await holdGame(active.metadata.id);
     if (!releaseGame) {
       failure = 'This game is open in another window.';
       await leaveGame();
       return;
     }
-    session = await startRuntime(adapter, {
+    const launching = startRuntime(adapter, {
       canvas, file: active.file, save: storage.saveSlot(active.metadata.id), diagnostics,
+      gameAudio,
       signal: controller.signal,
       presentAlert,
       presentLink,
@@ -370,6 +375,8 @@ async function startGame() {
         });
       },
     });
+    gameAudio = undefined;
+    session = await launching;
     if (failure || controller.signal.aborted) {
       await leaveGame();
       return;
@@ -380,6 +387,7 @@ async function startGame() {
     if (!controller.signal.aborted) failure ??= stopped;
     await leaveGame();
   } finally {
+    await gameAudio?.close().catch(audioFailed);
     element('game-loading').hidden = true;
     busy = false;
     render();

@@ -63,20 +63,21 @@ The text bridge measures and draws the font requested by the original engine usi
 
 ## Automated gameplay verification
 
-Tests using the original 1.1.4 IPA drove the same Play button and game surface as the iPhone PWA. They verified the original New Game confirmation, Stage 1 tutorial, combat with units and the castle bow, mana use, earned gold, and Stage 1 victory. Further input reached Stage 2 and purchased a Warrior upgrade with earned gold. The original Save Game confirmation, offline relaunch, and original Continue action restored Stage 2 and the upgraded Warrior from IndexedDB. Audio signal was measured in Web Audio during the session.
+Tests using the original 1.1.4 IPA drove the same Play button and game surface as the iPhone PWA. They verified the original New Game confirmation, Stage 1 tutorial, combat with units and the castle bow, mana use, earned gold, and Stage 1 victory. Further input reached Stage 2 and purchased a Warrior upgrade with earned gold. The original Save Game confirmation, offline relaunch, and original Continue action restored Stage 2 and the upgraded Warrior from IndexedDB. WebKit played the original logo sound and started the prepared music buffer by the first title frame.
 
 The original-package visual review covered the title, settings, stage selection, upgrades, help and tutorial, battle HUD, pause, victory, defeat, and Store. The first battle reached defeat by letting the opponent win during normal play. Browser fixtures check asymmetric safe areas in both landscape directions, scaled touch alignment, glyph coverage, high-density drawable presentation, and game-session lifecycle events. Physical iPhone rendering and later stages remain pending verification.
 
 For Cartoon Wars 2, iPhone-profile WebKit drove the original New Game confirmation, story, hero purchase and equip actions, Act I map and first battle. Touchscreen automation spawned units, operated the castle bow and viewed the opposing army. In-game sound was measured through Web Audio. Full campaign completion and physical-device gameplay remain unverified.
 
-Cartoon Wars Blade uses the original iOS 1.0.1 executable and assets supplied by a local IPA. The original title, opening story, Stage 001 menu, tutorial, battle, and defeat screen ran in iPhone-profile WebKit. The game uses a 2× UIKit drawable and the host still maps input in UIKit points. The original sound files play through Web Audio, and the engine writes its native save files to the per-package save slot. Obsolete analytics and remote services use offline framework responses and have no access to the host clipboard or network interfaces. Later stages and physical iPhone gameplay remain unverified.
+Cartoon Wars Blade uses the original iOS 1.0.1 executable and assets supplied by a local IPA. The original title, opening story, Stage 001 menu, tutorial, battle, defeat screen, and Stage Clear rewards ran in iPhone-profile WebKit. The game uses a 2× UIKit drawable and the host still maps input in UIKit points. The original sound files play through Web Audio, and the engine writes its native save files to the per-package save slot. Obsolete analytics and remote services use offline framework responses and have no access to the host clipboard or network interfaces. Physical iPhone gameplay remains unverified.
 
-To run the gameplay suite locally after compiling the CPU module, supply the paths to the compiled module and either or both private original IPAs:
+To run the gameplay suite locally after compiling the CPU module, supply the path to the compiled module and each available private IPA:
 
 ```sh
 NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
   NEXIA_TEST_IPA=/private/path/Cartoon-Wars.ipa \
-  NEXIA_TEST_CW2_IPA=/private/path/Cartoon-Wars-2.ipa npm run test:gameplay
+  NEXIA_TEST_CW2_IPA=/private/path/Cartoon-Wars-2.ipa \
+  NEXIA_TEST_BLADE_IPA=/private/path/Cartoon-Wars-Blade.ipa npm run test:gameplay
 ```
 
 ## Feature-complete release gate

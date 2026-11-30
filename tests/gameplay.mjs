@@ -210,21 +210,21 @@ async function frameRegion(page, region = [220, 100, 80, 280]) {
   }, region);
 }
 
-test('plays the original Blade first battle and reloads its native save offline',
-  { skip: !bladeFile, timeout: 180000 }, async (t) => {
+test('clears the original Blade first battle and restores Stage 2 offline',
+  { skip: !bladeFile, timeout: 360000 }, async (t) => {
     await withLauncher(t, async ({ context, page, url }) => {
       const title = '46,46,29';
       const stageMenu = '144,161,168';
       const tutorialBattle = '132,179,78';
-      const nativeFiles = () => page.evaluate(async () => {
+      const nativeLevel = async () => {
         const [{ openStorage }, { decodeFiles }] = await Promise.all([
           import('./storage.js'), import('./engine/save-data.mjs'),
         ]);
         const storage = await openStorage();
         const { metadata } = await storage.activePackage();
         const files = decodeFiles(await storage.saveSlot(metadata.id).load());
-        return ['save2.bz', 'lev2.bz'].map((name) => Array.from(files.get(name) ?? []));
-      });
+        return Array.from(files.get('lev2.bz') ?? []);
+      };
       await page.goto(new URL('home-cartoon-wars-blade.html', url).href);
       await importGame(page, bladeFile);
       await show(page, title);
@@ -235,27 +235,77 @@ test('plays the original Blade first battle and reloads its native save offline'
       await touch(page, 240, 155);
       await show(page, '0,0,0');
       await show(page, stageMenu, 65000);
+      const beforeBattle = await page.evaluate(nativeLevel);
+      assert.ok(beforeBattle.length);
       await touch(page, 304, 285);
       await show(page, tutorialBattle);
-      const battlefield = await frameRegion(page, [105, 155, 114, 170]);
-      await tap(page, 119, 250, 650);
-      await tap(page, 397, 253, 700);
-      await waitForFrames(page, 5);
-      assert.notEqual(await frameRegion(page, [105, 155, 114, 170]), battlefield);
-      assert.equal(await page.locator('#play-screen').isVisible(), true);
-      const progress = await nativeFiles();
-      assert.ok(progress.every((file) => file.length));
+      const contact = (phase, id, x, y) => page.evaluate(({ phase, id, x, y }) => {
+        const canvas = document.querySelector('#game');
+        const bounds = canvas.getBoundingClientRect();
+        canvas.setPointerCapture = () => {};
+        canvas.dispatchEvent(new PointerEvent('pointer' + phase, {
+          pointerId: id, pointerType: 'touch', button: 0, bubbles: true,
+          clientX: bounds.x + bounds.width * x / 480, clientY: bounds.y + bounds.height * y / 320,
+        }));
+      }, { phase, id, x, y });
+      await touch(page, 419, 263);
+      await page.waitForTimeout(450);
+      await contact('down', 2, 397, 253);
+      // The solid gray results panel covers this portrait framebuffer point at Stage Clear.
+      const clearPanel = new Uint8Array(9 * 4).map((_, index) => index % 4 === 3 ? 255 : 30);
+      let clearSignature = 2166136261;
+      for (const byte of clearPanel) clearSignature = Math.imul(clearSignature ^ byte, 16777619);
+      let cleared = false;
+      for (let turn = 0; turn < 330; turn++) {
+        assert.equal(await page.locator('#game').isVisible(), true, 'Original engine stopped before Stage Clear');
+        if (turn % 8 === 0 && matchesScene(await page.evaluate(() => window.gameObservation.corner), '117,179,72') &&
+            await frameRegion(page, [195, 470, 1, 1]) === clearSignature >>> 0) {
+          cleared = true;
+          break;
+        }
+        const attackX = turn % 16 < 8 ? 450 : 344;
+        await contact('move', 2, attackX, 253);
+        if (turn % 18 === 0) {
+          const x = turn % 36 === 0 ? 112 : 57;
+          const y = [222, 273, 250][Math.floor(turn / 18) % 3];
+          await contact('down', 1, 85, 249);
+          await contact('move', 1, x, y);
+          await page.waitForTimeout(300);
+          await contact('up', 1, x, y);
+        }
+        if (turn % 10 === 0) {
+          await contact('up', 2, attackX, 253);
+          await contact('down', 2, 397, 253);
+        }
+        await page.waitForTimeout(260);
+      }
+      assert.ok(cleared, 'Blade Stage 1 was not cleared by the original controls');
+      await contact('up', 2, 397, 253);
+      await touch(page, 240, 218);
+      await show(page, stageMenu);
+      const deadline = Date.now() + 3000;
+      let progress;
+      do {
+        progress = await page.evaluate(nativeLevel);
+        if (progress.some((byte, index) => byte !== beforeBattle[index])) break;
+        await page.waitForTimeout(50);
+      } while (Date.now() < deadline);
+      assert.notDeepEqual(progress, beforeBattle, 'Stage Clear did not advance the native level save');
 
       await context.setOffline(true);
       await page.reload();
       await show(page, title);
       assert.equal(await page.locator('main').isVisible(), false);
-      const restored = await nativeFiles();
-      // Blade rewrites its timestamped save envelope on boot. The native level data is stable.
-      assert.equal(restored[0].length, progress[0].length);
-      assert.deepEqual(restored[1], progress[1]);
+      assert.deepEqual(await page.evaluate(nativeLevel), progress);
       await touch(page, 240, 155);
       await show(page, stageMenu);
+      await touch(page, 304, 285);
+      await page.waitForFunction((menu) => {
+        const { corner } = window.gameObservation;
+        return corner !== menu && corner !== '0,0,0' && corner !== '';
+      }, stageMenu);
+      await waitForFrames(page, 20);
+      assert.equal(await page.locator('#game').isVisible(), true, 'Original engine stopped starting the next battle');
     }, { standalone: true, landscape: true, observe: observeGame });
   });
 

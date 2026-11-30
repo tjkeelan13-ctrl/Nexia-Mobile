@@ -140,9 +140,15 @@ export function bindIosAudio(guest, objc, resources, output) {
       return 0;
     }
     Object.assign(objc.objects.get(receiver), { sound, loops: 0, volume: 1, playing: false, currentTime: 0 });
+    if (sound.mp3) void output?.prepare?.(sound);
     return receiver;
   });
-  objc.on('AVAudioPlayer', '-prepareToPlay', (receiver) => Number(Boolean(objc.objects.get(receiver).sound)));
+  objc.on('AVAudioPlayer', '-prepareToPlay', (receiver) => {
+    const { sound } = objc.objects.get(receiver);
+    if (!sound) return 0;
+    void output?.prepare?.(sound);
+    return 1;
+  });
   objc.on('AVAudioPlayer', '-play', (receiver) => {
     const player = objc.objects.get(receiver);
     player.playing = Boolean(play(player.sound, { receiver, loops: player.loops, volume: player.volume, offset: player.currentTime }));

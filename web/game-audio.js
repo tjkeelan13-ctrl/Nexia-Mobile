@@ -56,6 +56,10 @@ export function createGameAudio(context, reportFailure, destination = context.de
   }
 
   return {
+    async prepare(sound) {
+      if (closed) return;
+      try { await decode(sound); } catch {}
+    },
     play(sound, { receiver, loops = 0, volume = 1, offset = 0 } = {}) {
       if (closed) return;
       if (receiver) end(music.get(receiver));

@@ -5,7 +5,7 @@ export function runtimeFor(kind, playable = false) {
   return kind === 'ipa' && playable ? iosRuntime : null;
 }
 
-export async function startRuntime(adapter, { canvas, file, save, diagnostics, presentAlert, presentLink, onStop, onSaveFailed, signal }) {
+export async function startRuntime(adapter, { canvas, file, save, diagnostics, presentAlert, presentLink, onStop, onSaveFailed, gameAudio, signal }) {
   let session;
   let unbind;
   try {
@@ -16,6 +16,7 @@ export async function startRuntime(adapter, { canvas, file, save, diagnostics, p
       presentLink,
       onStop,
       onEnd: (engine) => diagnostics.add('engine-session-ended', engine),
+      gameAudio,
       signal,
       audioFailed: () => diagnostics.add('audio-failed'),
       saves: {

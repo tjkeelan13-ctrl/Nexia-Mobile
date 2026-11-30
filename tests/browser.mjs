@@ -385,7 +385,7 @@ test('suppresses WebKit selection and zoom gestures while preserving game taps',
   }, { landscape: true });
 });
 
-test('cleans up a failed playable session and permits another launch',
+test('opens audio during the Play tap and cleans up failed sessions',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
     await withLauncher(t, async ({ page }) => {
       await page.locator('#import-file').setInputFiles({
@@ -398,7 +398,24 @@ test('cleans up a failed playable session and permits another launch',
         assert.equal(await page.locator('#play-screen').isVisible(), false);
         assert.equal(await page.locator('main').getAttribute('inert'), null);
       }
-    });
+      assert.deepEqual(await page.evaluate(() => window.launchAudio), ['gesture', 'closed', 'gesture', 'closed']);
+    }, { observe: () => {
+      let playClick;
+      window.launchAudio = [];
+      document.addEventListener('click', (event) => {
+        if (event.target.closest('#play')) playClick = event;
+      }, true);
+      window.AudioContext = class extends window.AudioContext {
+        resume() {
+          window.launchAudio.push(playClick?.isTrusted && playClick.eventPhase > 0 ? 'gesture' : 'late');
+          return super.resume();
+        }
+        async close() {
+          await super.close();
+          window.launchAudio.push('closed');
+        }
+      };
+    } });
   });
 
 test('mixes guest PCM into the browser audio destination', async (t) => {
@@ -408,12 +425,23 @@ test('mixes guest PCM into the browser audio destination', async (t) => {
       const context = new OfflineAudioContext(1, 256, 22050);
       const failures = [];
       const audio = createGameAudio(context, () => failures.push(true));
-      audio.play({ channels: 1, sampleRate: 22050, samples: new Int16Array(128).fill(16384) }, { volume: 0.5 });
+      let decodes = 0;
+      context.decodeAudioData = async () => {
+        decodes++;
+        const decoded = context.createBuffer(1, 128, 22050);
+        decoded.getChannelData(0).fill(0.5);
+        return decoded;
+      };
+      const music = { mp3: new Uint8Array([1]) };
+      await audio.prepare(music);
+      const prepared = decodes;
+      audio.play(music, { volume: 0.25 });
+      audio.play({ channels: 1, sampleRate: 22050, samples: new Int16Array(128).fill(16384) }, { volume: 0.25 });
       await Promise.resolve();
       const output = (await context.startRendering()).getChannelData(0);
-      return { level: output[20], silence: output[200], failures: failures.length };
+      return { level: output[20], silence: output[200], failures: failures.length, prepared, decodes };
     });
-    assert.deepEqual(result, { level: 0.25, silence: 0, failures: 0 });
+    assert.deepEqual(result, { level: 0.25, silence: 0, failures: 0, prepared: 1, decodes: 1 });
   });
 });
 
