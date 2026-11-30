@@ -61,6 +61,8 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {
     const width = Math.round(float(bounds[2]));
     const height = Math.round(float(bounds[3]));
     if (!(width > 0 && height > 0 && width * height <= 2048 * 2048)) throw failure('EAGL drawable dimensions');
+    const guestScale = layer.scale ? float(layer.scale) : 1;
+    if (!(guestScale >= 1 && guestScale <= 3)) throw failure('EAGL drawable scale');
     const [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     const maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     const factor = Math.max(1, Math.min(3, Math.floor(scale) || 1,
@@ -87,10 +89,13 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {
     gl.texImage2D(gl.TEXTURE_2D, 0, format, rasterWidth, rasterHeight, 0, format, type, null);
     gl.bindTexture(gl.TEXTURE_2D, previous);
     checkError(gl, 'WebGL drawable storage');
-    buffer.width = width;
-    buffer.height = height;
+    buffer.width = Math.round(width * guestScale);
+    buffer.height = Math.round(height * guestScale);
+    buffer.pointWidth = width;
+    buffer.pointHeight = height;
     buffer.scale = factor;
-    context.drawableScale = factor;
+    buffer.viewportScale = factor / guestScale;
+    context.drawableScale = buffer.viewportScale;
     updateViewport(context);
     return 1;
   });
@@ -108,7 +113,7 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {
       fixed.present(rendered.texture);
       checkError(gl, 'WebGL presentation');
       frames++;
-      onFrame?.({ width: rendered.width, height: rendered.height, scale: rendered.scale });
+      onFrame?.({ width: rendered.pointWidth, height: rendered.pointHeight, scale: rendered.scale });
       return 1;
     } finally {
       gl.bindFramebuffer(gl.FRAMEBUFFER, objects.get(bindings.get(gl.FRAMEBUFFER))?.object ?? null);
@@ -212,7 +217,7 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {
       checkError(gl, 'WebGL framebuffer attachment');
       const framebuffer = objects.get(bindings.get(gl.FRAMEBUFFER));
       if (framebuffer && attachment === gl.COLOR_ATTACHMENT0) {
-        framebuffer.scale = buffer?.scale ?? 1;
+        framebuffer.scale = buffer?.viewportScale ?? 1;
         updateViewport(context);
       }
     },

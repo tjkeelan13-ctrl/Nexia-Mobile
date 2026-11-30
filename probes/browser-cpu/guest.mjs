@@ -33,6 +33,10 @@ export function doubleResult(value) {
   return { [registerResult]: [words.getUint32(0, true), words.getUint32(4, true)] };
 }
 
+export function int64Result(value) {
+  return { [registerResult]: [Number(value & 0xffffffffn), Number((value >> 32n) & 0xffffffffn)] };
+}
+
 export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   const maps = [];
   const services = [];

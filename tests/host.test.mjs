@@ -41,6 +41,12 @@ test('recognizes the second game in both formats and identifies the encrypted IP
   assert.equal((await bundle.read(bundle.executable)).length, 4096);
 });
 
+test('recognizes an original Blade iOS bundle without treating it as either numbered game', async () => {
+  const ipa = new Blob([ipaFixture({ app: 'CW_Blade' })]);
+  assert.deepEqual(await inspectPackage(ipa), { kind: 'ipa', game: 'cartoon-wars-blade', architecture: 'ARM32', version: null });
+  assert.equal((await openIosBundle(ipa)).executable, 'CW_Blade');
+});
+
 test('rejects ZIP archives with duplicate member names', async () => {
   const entry = ['duplicate', Buffer.from('fixture')];
   await assert.rejects(() => inspectPackage(new Blob([makeZip([entry, entry])])), { code: 'invalid-archive' });

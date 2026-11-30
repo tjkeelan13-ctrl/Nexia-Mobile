@@ -35,12 +35,19 @@ export function bindIosTouches(guest, objc) {
   });
 
   function enumerate(receiver, state, buffer, stack) {
-    const items = objects.get(receiver).items;
+    const object = objects.get(receiver);
+    const keys = !object.items && object.values;
+    const items = keys ? [...keys.keys()] : object.items;
     const offset = guest.readWord(state);
     const count = Math.min(guest.readWord(stack), Math.max(0, items.length - offset));
     if (!count) return 0;
     guest.bytes(buffer, count * 4);
-    for (let i = 0; i < count; i++) guest.writeWord(buffer + i * 4, items[offset + i]);
+    for (let i = 0; i < count; i++) {
+      const item = items[offset + i];
+      const object = !keys ? item : typeof item === 'number'
+        ? objc.newObject(objc.hostClass('NSNumber'), { number: item }) : objc.stringObject(item);
+      guest.writeWord(buffer + i * 4, object);
+    }
     guest.writeWord(state, offset + count);
     guest.writeWord(state + 4, buffer);
     guest.writeWord(state + 8, mutation);
@@ -49,6 +56,7 @@ export function bindIosTouches(guest, objc) {
   const enumeration = '-countByEnumeratingWithState:objects:count:';
   objc.on('NSSet', enumeration, enumerate);
   objc.on('NSArray', enumeration, enumerate);
+  objc.on('NSDictionary', enumeration, enumerate);
 
   function touchView(root) {
     const visited = new Set();

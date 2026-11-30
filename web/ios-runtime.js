@@ -4,6 +4,7 @@ import { createGameAudio } from './game-audio.js';
 const playableBuilds = {
   'cartoon-wars-1': { id: 'Cartoon-Wars', build: '1.1.4' },
   'cartoon-wars-2': { id: 'CW2', build: '111' },
+  'cartoon-wars-blade': { id: 'com.gamevil.cartoonwarsblade', build: '1.0.1' },
 };
 
 export function drawableScale(viewport, pixelRatio) {

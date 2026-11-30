@@ -7,6 +7,7 @@ const ENGINE = 'lib/armeabi/libgameDSO.so';
 const titles = [
   { game: 'cartoon-wars-1', app: 'Cartoon-Wars', android: 'com.gamevil.cartoonwars.one.global' },
   { game: 'cartoon-wars-2', app: 'CW2', android: 'com.gamevil.cartoonwars.two.global' },
+  { game: 'cartoon-wars-blade', app: 'CW_Blade' },
 ];
 const bundleRoot = ({ app }) => `Payload/${app}.app/`;
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -234,6 +235,7 @@ function iosTitle(zip) {
 }
 
 export function gameName(game) {
+  if (game === 'cartoon-wars-blade') return 'Cartoon Wars Blade';
   return game === 'cartoon-wars-2' ? 'Cartoon Wars 2' : 'Cartoon Wars 1';
 }
 
@@ -245,7 +247,7 @@ export async function inspectPackage(file) {
       const size = zip.entries.get('AndroidManifest.xml').unpacked;
       requireZip(size <= 256 * 1024);
       const manifest = androidManifest(await entryPrefix(file, zip, 'AndroidManifest.xml', size));
-      const title = titles.find(({ android }) => android === manifest.package);
+      const title = titles.find(({ android }) => android && android === manifest.package);
       requireZip(title, 'unsupported-package');
       const elf = await entryPrefix(file, zip, ENGINE, 20);
       requireZip(elf.getUint32(0) === 0x7f454c46 && elf.getUint16(4) === 0x0101 &&
@@ -314,7 +316,7 @@ export async function readAndroidEngine(file) {
   const metadata = zip.entries.get('AndroidManifest.xml');
   requireZip(metadata && metadata.unpacked <= 256 * 1024, 'unsupported-package');
   const manifest = androidManifest(await entryPrefix(file, zip, 'AndroidManifest.xml', metadata.unpacked));
-  requireZip(titles.some(({ android }) => android === manifest.package), 'unsupported-package');
+  requireZip(titles.some(({ android }) => android && android === manifest.package), 'unsupported-package');
   const elf = await checkedMember(file, zip, ENGINE, 52);
   const dex = await checkedMember(file, zip, 'classes.dex', 112);
   return { elf, dex };

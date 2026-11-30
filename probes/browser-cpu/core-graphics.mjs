@@ -193,6 +193,17 @@ export function bindCoreGraphics(guest, objc, resources) {
   });
 
   const calls = {
+    _CGAffineTransformMakeRotation([dest, angle]) {
+      const radians = floatFromWord(angle);
+      const cos = Math.cos(radians), sin = Math.sin(radians);
+      setWords(dest, [cos, sin, -sin, cos, 0, 0]);
+    },
+    _CGAffineTransformRotate([dest, a, b, c], stack) {
+      const [x, y, z, w, tx, ty, angle] = [a, b, c, ...Array.from({ length: 4 }, (_, i) => guest.readWord(stack + i * 4))]
+        .map(floatFromWord);
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      setWords(dest, [x * cos + z * sin, y * cos + w * sin, z * cos - x * sin, w * cos - y * sin, tx, ty]);
+    },
     _CGColorSpaceCreateDeviceGray: () => put({ kind: 'color space', channels: 1 }),
     _CGColorSpaceCreateDeviceRGB: () => put({ kind: 'color space', channels: 3 }),
     _CGColorSpaceRelease: ([address]) => { handles.delete(address); },

@@ -362,14 +362,19 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       const objc = createObjc(guest, {});
       const bridge = bindEagl(guest, objc, {
         canvas, scale: 3,
-        onFrame: () => gl.readPixels(6, 6, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color),
+        onFrame: (size) => {
+          presentedSize = size;
+          gl.readPixels(6, 6, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color);
+        },
       });
+      let presentedSize;
       const contextClass = objc.hostClass('EAGLContext');
       const context = objc.newObject(contextClass);
       await objc.invoke(context, 'initWithAPI:', 1);
       await objc.invoke(contextClass, 'setCurrentContext:', context);
       const layer = objc.newObject(objc.hostClass('CAEAGLLayer'), {
         view: objc.newObject(objc.hostClass('UIView'), { bounds: [0, 0, wordFromFloat(4), wordFromFloat(4)] }),
+        scale: wordFromFloat(2),
       });
 
       function glCall(name, ...args) {
@@ -392,7 +397,7 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       if (storage.value !== 1) throw new Error(JSON.stringify(storage));
       glCall('FramebufferRenderbufferOES', gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, renderbuffer);
       const status = glCall('CheckFramebufferStatusOES', gl.FRAMEBUFFER);
-      glCall('Viewport', 0, 0, 4, 4);
+      glCall('Viewport', 0, 0, 8, 8);
       glCall('GetRenderbufferParameterivOES', gl.RENDERBUFFER, gl.RENDERBUFFER_WIDTH, names);
       const logicalWidth = guest.readWord(names);
       glCall('GetIntegerv', gl.VIEWPORT, names);
@@ -423,11 +428,12 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       await objc.invoke(context, 'presentRenderbuffer:', gl.RENDERBUFFER);
       guest.close();
       return { rgba, alphaTexture: [...color], status, complete: gl.FRAMEBUFFER_COMPLETE, frames: bridge.frames,
-        draws: bridge.drawCalls, presented: presented.value, logicalWidth, logicalViewport, physicalViewport };
+        draws: bridge.drawCalls, presented: presented.value, presentedSize, logicalWidth, logicalViewport, physicalViewport };
     });
     assert.deepEqual(frame, { rgba: [32, 144, 224, 255], alphaTexture: [255, 128, 0, 255],
       status: frame.complete, complete: frame.complete, frames: 2, draws: 2, presented: 1,
-      logicalWidth: 4, logicalViewport: [0, 0, 4, 4], physicalViewport: [0, 0, 12, 12] });
+      presentedSize: { width: 4, height: 4, scale: 3 },
+      logicalWidth: 8, logicalViewport: [0, 0, 8, 8], physicalViewport: [0, 0, 12, 12] });
   });
 });
 

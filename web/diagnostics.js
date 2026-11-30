@@ -19,7 +19,7 @@ const STOPS = new Set(['return', 'missing-service', 'memory-fault', 'undefined-i
 const SERVICE = /^(?:Objective-C (?:structure )?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$:]*|(?:_+|pthread_|AAsset)[A-Za-z0-9_$]+|(?:UIKit|WebGL|OpenGL|EAGL|Core Graphics|NSString|Guest|iOS|Audio|Android|JNI|JavaVM) [A-Za-z0-9 -]+)$/;
 const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
   'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices',
-  'relocations', 'initializers', 'completed', 'jniVersion'];
+  'relocations', 'initializers', 'completed', 'jniVersion', 'allocationBytes'];
 
 function eventRecord(code, at, input) {
   const entry = { code, at };

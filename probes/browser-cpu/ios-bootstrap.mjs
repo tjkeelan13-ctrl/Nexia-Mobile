@@ -7,6 +7,7 @@ import { bindIosAudio } from './ios-audio.mjs';
 import { bindIosBlocks } from './ios-blocks.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
+import { bindIosFoundation } from './ios-foundation.mjs';
 import { bindIosGameKit } from './ios-gamekit.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
 import { bindIosStoreKit } from './ios-storekit.mjs';
@@ -31,7 +32,10 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   const coreGraphics = bindCoreGraphics(guest, objc, resources);
   const files = bindIosFiles(guest, objc, resources);
   const runLoop = bindIosRunLoop(guest, objc);
-  const native = bindIosNative(guest, objc.allocate);
+  const foundation = bindIosFoundation(guest, objc, runLoop.current);
+  // Blade needs a contiguous 4 MiB texture scratch buffer after loading its base assets and sounds.
+  const heapCapacity = resources?.game === 'cartoon-wars-blade' ? 8 * 1024 * 1024 : undefined;
+  const native = bindIosNative(guest, objc.allocate, heapCapacity);
   const graphics = bindEagl(guest, objc, host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
@@ -45,11 +49,37 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   const constantValues = {
     _kEAGLDrawablePropertyColorFormat: 'ColorFormat', _kEAGLDrawablePropertyRetainedBacking: 'RetainedBacking',
     _kEAGLColorFormatRGBA8: 'RGBA8', _kEAGLColorFormatRGB565: 'RGB565',
+    _kCFBundleVersionKey: 'CFBundleVersion',
+    _NSRunLoopCommonModes: 'NSRunLoopCommonModes', _NSDefaultRunLoopMode: 'NSDefaultRunLoopMode',
+    _kSecClass: 'class', _kSecClassGenericPassword: 'genp',
+    _kSecAttrAccount: 'acct', _kSecAttrService: 'svce', _kSecAttrLabel: 'labl',
+    _kSecReturnAttributes: 'r_Attributes', _kSecReturnData: 'r_Data', _kSecValueData: 'v_Data',
+    _NSLocalizedDescriptionKey: 'NSLocalizedDescription',
+    _NSLocaleCountryCode: 'NSLocaleCountryCode', _NSLocaleLanguageCode: 'NSLocaleLanguageCode',
+    _UIApplicationDidBecomeActiveNotification: 'UIApplicationDidBecomeActiveNotification',
+    _UIApplicationWillEnterForegroundNotification: 'UIApplicationWillEnterForegroundNotification',
+    _UIApplicationWillResignActiveNotification: 'UIApplicationWillResignActiveNotification',
+    _UIApplicationWillTerminateNotification: 'UIApplicationWillTerminateNotification',
   };
+  const unavailableKeychain = new Set(['_SecItemAdd', '_SecItemCopyMatching', '_SecItemUpdate', '_SecItemDelete']);
   return {
     close: graphics.close,
+    prepare: objc.loadClasses,
     resolve(name) {
       if (name === '___stack_chk_guard') return canary;
+      if (name === '_dladdr') return guest.hostFunction(name, ([address, info]) => {
+        if (!info) return 0;
+        const segment = image.segments.find((entry) => address >= entry.address && address < entry.address + entry.length);
+        const method = objc.hostMethod(address);
+        const foundationMethod = method?.owner === 'NSFileManager';
+        if (!segment && !foundationMethod) return 0;
+        const path = foundationMethod ? '/System/Library/Frameworks/Foundation.framework/Foundation' : resources?.executablePath;
+        const base = foundationMethod ? address & ~0xffff : image.segments[0].address;
+        [path ? objc.cString(path) : 0, base, foundationMethod ? objc.cString(method.name) : 0, foundationMethod ? address : 0]
+          .forEach((value, i) => guest.writeWord(info + i * 4, value));
+        return 1;
+      });
+      if (unavailableKeychain.has(name)) return guest.hostFunction(name, () => -25291); // errSecNotAvailable
       if (Object.hasOwn(constantValues, name)) {
         if (!constants.has(name)) {
           const address = objc.allocate(4);
@@ -61,23 +91,25 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       if (name === '___stack_chk_fail') return guest.hostFunction(name, () => {
         throw new MissingGuestService('Guest stack check failed');
       });
+      if (name === '_objc_getProperty') return guest.hostFunction(name, ([receiver, , offset]) =>
+        receiver ? guest.readWord(receiver + offset) : 0);
       if (name === '_objc_setProperty') return guest.hostFunction(name, ([receiver, , offset, value], stack) => {
-        if (guest.readWord(stack + 4)) throw new MissingGuestService('Objective-C copied property');
         const previous = guest.readWord(receiver + offset);
-        if (previous !== value) {
-          objc.retain(value);
-          guest.writeWord(receiver + offset, value);
-          objc.release(previous);
-        }
+        const policy = guest.readWord(stack + 4) & 255;
+        if (!policy && previous === value) return;
+        const copySelector = policy === 2 ? 'mutableCopyWithZone:' : 'copyWithZone:';
+        const next = policy && value ? guest.callFromHost(objc.message, [value, objc.cString(copySelector), 0], stack)
+          : objc.retain(value);
+        guest.writeWord(receiver + offset, next);
+        objc.release(previous);
       });
-      return objc.resolve(name) ?? blocks.resolve(name) ?? native(name) ?? files(name) ?? coreGraphics(name) ?? audio.resolve(name) ??
+      return objc.resolve(name) ?? blocks.resolve(name) ?? native(name) ?? files(name) ?? foundation.resolve(name) ?? coreGraphics(name) ?? audio.resolve(name) ??
         graphics.resolve(name);
     },
     async launch() {
       if (!startup) return undefined;
-      objc.loadClasses();
       try {
-        const ui = createUIKit(guest, objc, startup, host.presentLink);
+        const ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify);
         let result = await ui.launch();
         if (result.stop === 'return' && result.phase === 'delegate') {
           result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
@@ -92,6 +124,10 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             if (store) return store;
             const gameKit = await drainGameKit();
             if (gameKit) return gameKit;
+            const pushRegistration = await ui.drainRemoteRegistration();
+            if (pushRegistration) return pushRegistration;
+            const connection = await foundation.drain();
+            if (connection) return connection;
             const dispatch = await blocks.drain();
             if (dispatch) return dispatch;
             const choice = await alerts.drain();

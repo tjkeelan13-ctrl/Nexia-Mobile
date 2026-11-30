@@ -1,5 +1,6 @@
 import { doubleResult, MissingGuestService } from './guest.mjs';
 import { decodeWav49 } from './gsm-wave.mjs';
+import { bindIosOpenAl } from './ios-openal.mjs';
 
 const MAX_SAMPLES = 2 * 1024 * 1024;
 const ADAPTATION = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230];
@@ -201,8 +202,9 @@ export function bindIosAudio(guest, objc, resources, output) {
       return 0;
     },
   };
+  const openAl = bindIosOpenAl(guest, load, play, (receiver) => output?.stop(receiver));
   return {
-    resolve: (name) => Object.hasOwn(services, name) ? guest.hostFunction(name, services[name]) : undefined,
+    resolve: (name) => Object.hasOwn(services, name) ? guest.hostFunction(name, services[name]) : openAl(name),
     get decoded() { return decoded; },
     get requested() { return requested; },
   };

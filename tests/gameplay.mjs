@@ -4,6 +4,7 @@ import { withLauncher } from './browser-harness.mjs';
 
 const gameFile = process.env.NEXIA_TEST_IPA;
 const gameFile2 = process.env.NEXIA_TEST_CW2_IPA;
+const bladeFile = process.env.NEXIA_TEST_BLADE_IPA;
 const GAME = Object.freeze({
   menu: '43,102,36',
   stage: '19,76,97',
@@ -208,6 +209,54 @@ async function frameRegion(page, region = [220, 100, 80, 280]) {
     return observation.signature;
   }, region);
 }
+
+test('plays the original Blade first battle and reloads its native save offline',
+  { skip: !bladeFile, timeout: 180000 }, async (t) => {
+    await withLauncher(t, async ({ context, page }) => {
+      const title = '46,46,29';
+      const stageMenu = '144,161,168';
+      const tutorialBattle = '132,179,78';
+      const nativeFiles = () => page.evaluate(async () => {
+        const [{ openStorage }, { decodeFiles }] = await Promise.all([
+          import('./storage.js'), import('./engine/save-data.mjs'),
+        ]);
+        const storage = await openStorage();
+        const { metadata } = await storage.activePackage();
+        const files = decodeFiles(await storage.saveSlot(metadata.id).load());
+        return ['save2.bz', 'lev2.bz'].map((name) => Array.from(files.get(name) ?? []));
+      });
+      await importGame(page, bladeFile);
+      await show(page, title);
+      assert.equal(await page.locator('main').isVisible(), false);
+      assert.deepEqual(await page.locator('#game').evaluate((canvas) => [canvas.width, canvas.height]), [960, 1440]);
+      await page.waitForFunction(() => window.gameObservation.peak > 0.05);
+
+      await touch(page, 240, 155);
+      await show(page, '0,0,0');
+      await show(page, stageMenu, 65000);
+      await touch(page, 304, 285);
+      await show(page, tutorialBattle);
+      const battlefield = await frameRegion(page, [105, 155, 114, 170]);
+      await tap(page, 119, 250, 650);
+      await tap(page, 397, 253, 700);
+      await waitForFrames(page, 5);
+      assert.notEqual(await frameRegion(page, [105, 155, 114, 170]), battlefield);
+      assert.equal(await page.locator('#play-screen').isVisible(), true);
+      const progress = await nativeFiles();
+      assert.ok(progress.every((file) => file.length));
+
+      await context.setOffline(true);
+      await page.reload();
+      await show(page, title);
+      assert.equal(await page.locator('main').isVisible(), false);
+      const restored = await nativeFiles();
+      // Blade rewrites its timestamped save envelope on boot. The native level data is stable.
+      assert.equal(restored[0].length, progress[0].length);
+      assert.deepEqual(restored[1], progress[1]);
+      await touch(page, 240, 155);
+      await show(page, stageMenu);
+    }, { standalone: true, landscape: true, observe: observeGame });
+  });
 
 test('opens the original title from the Home Screen and keeps a native save through an offline update', options, async (t) => {
   await withLauncher(t, async ({ context, page, url, openContext, publishUpdate }) => {

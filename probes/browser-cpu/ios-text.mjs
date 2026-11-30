@@ -1,4 +1,4 @@
-import { MissingGuestService } from './guest.mjs';
+import { doubleResult, MissingGuestService } from './guest.mjs';
 
 const floatWord = new DataView(new ArrayBuffer(4));
 
@@ -18,9 +18,7 @@ const FACES = new Map([
   ['TimesNewRomanPSMT', 'Times New Roman'], ['CourierNewPSMT', 'Courier New'],
 ]);
 
-function formattedString(guest, objc, format, first, stack) {
-  let index = 0;
-  const argument = () => index++ === 0 ? first : guest.readWord(stack + (index - 2) * 4);
+export function formatGuestString(guest, format, argument, readObject) {
   const token = /%(?:%|(?:([0 -]?)(\d{0,3})(?:\.(\d{1,3}))?)([@scdiuxXf]))/y;
   let text = '';
   for (let start = 0; start < format.length;) {
@@ -29,7 +27,7 @@ function formattedString(guest, objc, format, first, stack) {
     text += format.slice(start, offset);
     token.lastIndex = offset;
     const match = token.exec(format);
-    if (!match) throw new MissingGuestService('NSString format conversion');
+    if (!match) throw new MissingGuestService('Guest format conversion');
     start = token.lastIndex;
     if (match[0] === '%%') {
       text += '%';
@@ -39,7 +37,11 @@ function formattedString(guest, objc, format, first, stack) {
     const value = argument();
     let result;
     switch (spec) {
-      case '@': result = value ? objc.readString(value) : '(null)'; break;
+      case '@': {
+        if (!readObject) throw new MissingGuestService('Guest format conversion');
+        result = value ? readObject(value) : '(null)';
+        break;
+      }
       case 's': result = value ? guest.string(value) : '(null)'; break;
       case 'c': result = String.fromCharCode(value & 0xffff); break;
       case 'd':
@@ -68,6 +70,22 @@ function formattedString(guest, objc, format, first, stack) {
     if (text.length > 16384) throw new MissingGuestService('NSString format length');
   }
   return text;
+}
+
+function formattedString(guest, objc, format, first, stack) {
+  let index = 0;
+  return formatGuestString(guest, format, () => index++ === 0 ? first : guest.readWord(stack + (index - 2) * 4),
+    objc.readString);
+}
+
+function stringHash(text) {
+  const length = text.length;
+  let hash = length;
+  const ranges = length <= 96 ? [[0, length]] : [[0, 32], [Math.floor(length / 2) - 16, 32], [length - 32, 32]];
+  for (const [start, count] of ranges) {
+    for (let i = start; i < start + count; i++) hash = Math.imul(hash, 257) + text.charCodeAt(i);
+  }
+  return (hash + (hash << (length & 31))) >>> 0;
 }
 
 // Legacy UIKit lays out the string inside the guest's rectangle. Canvas supplies
@@ -154,14 +172,74 @@ export function bindIosText(guest, objc) {
     objc.objects.get(receiver).text = text;
     return receiver;
   }
+  function stringFromC(receiver, pointer, encoding) {
+    if (![1, 4].includes(encoding)) throw new MissingGuestService('NSString C string encoding');
+    if (!pointer) return 0;
+    const text = guest.string(pointer);
+    return encoding === 1 && /[^\x00-\x7f]/.test(text) ? 0 : store(receiver, text);
+  }
   objc.on('NSString', '-initWithFormat:', (receiver, format, first, stack) =>
     store(receiver, formattedString(guest, objc, objc.readString(format), first, stack)));
   objc.on('NSString', '+stringWithFormat:', (receiver, format, first, stack) =>
     store(objc.newObject(receiver), formattedString(guest, objc, objc.readString(format), first, stack)));
   objc.on('NSString', '-initWithUTF8String:', (receiver, value) => store(receiver, guest.string(value)));
   objc.on('NSString', '+stringWithUTF8String:', (receiver, value) => store(objc.newObject(receiver), guest.string(value)));
+  objc.on('NSString', '-initWithCString:encoding:', stringFromC);
+  objc.on('NSString', '+stringWithCString:encoding:', (receiver, value, encoding) =>
+    stringFromC(objc.newObject(receiver), value, encoding));
+  objc.on('NSString', '-initWithString:', (receiver, value) => store(receiver, objc.readString(value)));
+  objc.on('NSString', '+stringWithString:', (receiver, value) => store(objc.newObject(receiver), objc.readString(value)));
+  objc.on('NSString', '-stringByAppendingString:', (receiver, value) =>
+    store(objc.newObject(objc.hostClass('NSString')), objc.readString(receiver) + objc.readString(value)));
+  objc.on('NSString', '-stringByReplacingOccurrencesOfString:withString:', (receiver, search, replacement) => {
+    const pattern = objc.readString(search);
+    const text = objc.readString(receiver);
+    return store(objc.newObject(objc.hostClass('NSString')), pattern ? text.replaceAll(pattern, () => objc.readString(replacement)) : text);
+  });
   objc.on('NSString', '-UTF8String', (receiver) => objc.cString(objc.readString(receiver)));
+  objc.on('NSString', '-fileSystemRepresentation', (receiver) => objc.cString(objc.readString(receiver)));
   objc.on('NSString', '-length', (receiver) => objc.readString(receiver).length);
+  objc.on('NSString', '-description', (receiver) => receiver);
+  objc.on('NSString', '-lengthOfBytesUsingEncoding:', (receiver, encoding) => {
+    const text = objc.readString(receiver);
+    if (encoding === 1) return /^[\x00-\x7f]*$/.test(text) ? text.length : 0;
+    if (encoding === 4) return new TextEncoder().encode(text).length;
+    if ([10, 0x90000100, 0x94000100].includes(encoding)) return text.length * 2;
+    return 0;
+  });
+  objc.on('NSString', '-lowercaseString', (receiver) => objc.stringObject(objc.readString(receiver).toLowerCase()));
+  objc.on('NSString', '-uppercaseString', (receiver) => objc.stringObject(objc.readString(receiver).toUpperCase()));
+  function substring(receiver, start, length) {
+    const text = objc.readString(receiver);
+    const end = length === undefined ? text.length : start + length;
+    if (start > end || end > text.length) throw new MissingGuestService('NSString substring range');
+    return objc.stringObject(text.slice(start, end));
+  }
+  objc.on('NSString', '-substringWithRange:', substring);
+  objc.on('NSString', '-substringFromIndex:', (receiver, start) => substring(receiver, start));
+  objc.on('NSString', '-substringToIndex:', (receiver, end) => substring(receiver, 0, end));
+  objc.on('NSString', '-hash', (receiver) => stringHash(objc.readString(receiver)));
+  const integerValue = (receiver) => Math.max(-2147483648, Math.min(2147483647, parseInt(objc.readString(receiver), 10) || 0));
+  objc.on('NSString', '-intValue', integerValue);
+  objc.on('NSString', '-integerValue', integerValue);
+  objc.on('NSString', '-floatValue', (receiver) => wordFromFloat(parseFloat(objc.readString(receiver)) || 0));
+  objc.on('NSString', '-doubleValue', (receiver) => doubleResult(parseFloat(objc.readString(receiver)) || 0));
+  objc.onStructure('NSString', 'rangeOfString:', (receiver, search) => {
+    const term = objc.readString(search);
+    const index = term ? objc.readString(receiver).indexOf(term) : -1;
+    return index < 0 ? [0x7fffffff, 0] : [index, term.length];
+  });
+  objc.on('NSString', '-copyWithZone:', (receiver) => objc.retain(receiver));
+  objc.on('NSString', '+string', (receiver) => store(objc.newObject(receiver), ''));
+  objc.on('NSMutableString', '+stringWithCapacity:', (receiver) => store(objc.newObject(receiver), ''));
+  objc.on('NSMutableString', '-initWithCapacity:', (receiver) => store(receiver, ''));
+  objc.on('NSMutableString', '-setString:', (receiver, value) => { store(receiver, objc.readString(value)); });
+  objc.on('NSMutableString', '-appendString:', (receiver, value) => { store(receiver, objc.readString(receiver) + objc.readString(value)); });
+  objc.on('NSMutableString', '-appendFormat:', (receiver, format, first, stack) => {
+    store(receiver, objc.readString(receiver) + formattedString(guest, objc, objc.readString(format), first, stack));
+  });
+  objc.on('NSMutableString', '-copyWithZone:', (receiver) =>
+    store(objc.newObject(objc.hostClass('NSString')), objc.readString(receiver)));
   objc.on('NSString', '-characterAtIndex:', (receiver, index) => {
     const string = objc.readString(receiver);
     if (index >= string.length) throw new MissingGuestService('NSString character index');
@@ -169,7 +247,7 @@ export function bindIosText(guest, objc) {
   });
   objc.on('NSString', '-isEqualToString:', (receiver, other) =>
     Number(Boolean(other) && objc.readString(receiver) === objc.readString(other)));
-  objc.on('NSString', '-compare:options:', (receiver, other, options) => {
+  function compareStrings(receiver, other, options) {
     const caseInsensitive = 1, literal = 2, numeric = 64;
     if (options & ~(caseInsensitive | literal | numeric)) throw new MissingGuestService('NSString comparison options');
     let left = objc.readString(receiver);
@@ -187,7 +265,9 @@ export function bindIosText(guest, objc) {
       right = right.normalize('NFC');
     }
     return left < right ? -1 : Number(left > right);
-  });
+  }
+  objc.on('NSString', '-compare:', (receiver, other) => compareStrings(receiver, other, 0));
+  objc.on('NSString', '-compare:options:', compareStrings);
   objc.on('NSString', '-stringByAddingPercentEscapesUsingEncoding:', (receiver, encoding) => {
     const original = objc.readString(receiver);
     if ((encoding === 1 && /[^\x00-\x7f]/.test(original)) || ![1, 4].includes(encoding)) return 0;

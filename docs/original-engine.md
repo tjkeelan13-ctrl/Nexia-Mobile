@@ -69,6 +69,8 @@ The original-package visual review covered the title, settings, stage selection,
 
 For Cartoon Wars 2, iPhone-profile WebKit drove the original New Game confirmation, story, hero purchase and equip actions, Act I map and first battle. Touchscreen automation spawned units, operated the castle bow and viewed the opposing army. In-game sound was measured through Web Audio. Full campaign completion and physical-device gameplay remain unverified.
 
+Cartoon Wars Blade uses the original iOS 1.0.1 executable and assets supplied by a local IPA. The original title, opening story, Stage 001 menu, tutorial, battle, and defeat screen ran in iPhone-profile WebKit. The game uses a 2× UIKit drawable and the host still maps input in UIKit points. The original sound files play through Web Audio, and the engine writes its native save files to the per-package save slot. Obsolete analytics and remote services use offline framework responses and have no access to the host clipboard or network interfaces. Later stages and physical iPhone gameplay remain unverified.
+
 To run the gameplay suite locally after compiling the CPU module, supply the paths to the compiled module and either or both private original IPAs:
 
 ```sh

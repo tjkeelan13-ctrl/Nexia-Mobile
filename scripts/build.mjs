@@ -12,7 +12,7 @@ const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'game-icon.js', 'in
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
 const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'cartoon-wars-save.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
   'gsm-wave.mjs', 'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-blocks.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs',
-  'ios-files.mjs', 'ios-gamekit.mjs', 'ios-native.mjs', 'ios-png.mjs',
+  'ios-files.mjs', 'ios-foundation.mjs', 'ios-gamekit.mjs', 'ios-native.mjs', 'ios-openal.mjs', 'ios-png.mjs',
   'ios-run-loop.mjs', 'ios-storekit.mjs', 'ios-text.mjs',
   'ios-touches.mjs', 'ios-tree.mjs', 'mach-o.mjs', 'nib.mjs', 'objc.mjs',
   'plist.mjs', 'uikit-boot.mjs'];

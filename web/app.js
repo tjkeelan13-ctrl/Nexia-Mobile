@@ -136,11 +136,15 @@ function render() {
     : metadata ? `${metadata.kind.toUpperCase()}${metadata.version ? ' ' + metadata.version : ''} · ${metadata.architecture} · Stored on this device`
       : 'Choose a game file to check compatibility.';
   if (metadata && !adapter) {
+    const supportedBuild = {
+      'cartoon-wars-1': 'Cartoon Wars 1 iOS 1.1.4',
+      'cartoon-wars-2': 'Cartoon Wars 2 iOS build 111',
+      'cartoon-wars-blade': 'Cartoon Wars Blade iOS 1.0.1',
+    }[metadata.game];
     element('engine-status').textContent = engineCheckStatus ?? (metadata.encrypted ?
       'This IPA contains an encrypted executable. Nexia requires an unencrypted original executable to check iOS startup.' :
-      metadata.game === 'cartoon-wars-2' ? 'Play requires the original Cartoon Wars 2 iOS build 111 IPA.' :
-        engineProbe ? 'Play requires the original Cartoon Wars 1 iOS 1.1.4 IPA.' :
-          'Package recognized. The original game runtime is unavailable in this build.');
+      engineProbe && supportedBuild ? `Play requires the original ${supportedBuild} IPA.` :
+        'Package recognized. The original game runtime is unavailable in this build.');
   } else if (adapter && !session) {
     element('engine-status').textContent = 'Ready to start the original engine.';
   } else if (!adapter) {
@@ -432,7 +436,8 @@ async function showSaves() {
       const { encodeBackup } = await import('./engine/save-data.mjs');
       if (!deviceDialog.open) return;
       backupLink.href = URL.createObjectURL(new Blob([encodeBackup(id, state.current)], { type: 'application/octet-stream' }));
-      backupLink.download = active?.metadata.game === 'cartoon-wars-2' ? 'cartoon-wars-2.nexiasave' : 'cartoon-wars.nexiasave';
+      const name = active.metadata.game === 'cartoon-wars-1' ? 'cartoon-wars' : active.metadata.game;
+      backupLink.download = `${name ?? 'cartoon-wars'}.nexiasave`;
       backupLink.hidden = false;
       restorePrevious.hidden = !state.previous;
     }

@@ -1,6 +1,6 @@
 # Browser ARM CPU proof of concept
 
-This probe executes ARM and Thumb instructions in WebAssembly. It maps a validated ARM32 Mach-O image from a local IPA, initializes its ARM thread state, and runs with an instruction budget and an 8 MiB mapped-memory cap. Automated tests construct their own executables and archives and check mapping, entry execution, the supervisor-call handoff, and rejected archive data.
+This probe executes ARM and Thumb instructions in WebAssembly. It maps a validated ARM32 Mach-O image from a local IPA, initializes its ARM thread state, and runs with an instruction budget and a 12 MiB mapped-memory cap. Automated tests construct their own executables and archives and check mapping, entry execution, the supervisor-call handoff, and rejected archive data.
 
 The upstream CPU core uses native memory mappings and takes a concrete native memory type. The attached MPL 2.0 patch excludes native mappings from the WebAssembly build and lets the CPU accept its existing guest memory interface. Game-specific interpreter options remain disabled.
 

@@ -133,6 +133,7 @@ export async function runLinkedIos(wasm, image, bindServices = () => () => undef
         guest.writeWord(fixup.address, (address + fixup.addend) >>> 0);
       });
     }
+    binding.prepare?.();
     const report = { relocations, bindings, dependencies: image.libraries.length, completed: 0 };
     const list = image.initializerList;
     for (let index = 0; index < (list?.count ?? 0); index++) {

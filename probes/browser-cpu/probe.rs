@@ -49,7 +49,7 @@ pub extern "C" fn probe_thumb() -> i32 {
     run(&[19, 32, 23, 48, 7, 223], true)
 }
 
-const MAX_GUEST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GUEST_BYTES: usize = 12 * 1024 * 1024;
 const MAX_GUEST_REGIONS: usize = 32;
 const MAX_GUEST_BUDGET: u64 = 65_536;
 

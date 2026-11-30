@@ -43,6 +43,7 @@ export function parseExecutable(bytes) {
   const regions = [];
   const libraries = [];
   let classList;
+  let categoryList;
   let initializerList;
   let dyld;
   let registers;
@@ -75,14 +76,15 @@ export function parseExecutable(bytes) {
           const name = new Uint8Array(view.buffer, view.byteOffset + section, 16);
           const sectionName = utf8.decode(name.subarray(0, name.indexOf(0) < 0 ? 16 : name.indexOf(0)));
           const constructors = (word(section + 56) & 255) === 9; // S_MOD_INIT_FUNC_POINTERS
-          if (!constructors && sectionName !== '__objc_classlist') continue;
+          if (!constructors && !['__objc_classlist', '__objc_catlist'].includes(sectionName)) continue;
           const from = word(section + 32);
           const bytes = word(section + 36);
-          const existing = constructors ? initializerList : classList;
+          const existing = constructors ? initializerList : sectionName === '__objc_catlist' ? categoryList : classList;
           requireImage(!existing && bytes % 4 === 0 && bytes <= (constructors ? 256 : 16384) && from >= address &&
             from + bytes <= address + fileLength, 'Invalid Mach-O runtime section');
           const list = { address: from, count: bytes / 4 };
           if (constructors) initializerList = list;
+          else if (sectionName === '__objc_catlist') categoryList = list;
           else classList = list;
         }
       }
@@ -123,7 +125,7 @@ export function parseExecutable(bytes) {
   'ARM entry is outside its executable segment');
   if (registers[15] & 1) cpsr |= 32;
   registers[15] = entry;
-  return { segments, registers, cpsr, libraries, regions, dyld, classList, initializerList };
+  return { segments, registers, cpsr, libraries, regions, dyld, classList, categoryList, initializerList };
 }
 
 const STOP = ['budget', 'supervisor-call', 'memory-fault', 'undefined-instruction', 'breakpoint'];

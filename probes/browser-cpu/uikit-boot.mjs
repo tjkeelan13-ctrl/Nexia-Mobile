@@ -1,4 +1,5 @@
 import { doubleResult, MissingGuestService } from './guest.mjs';
+import { wordFromFloat } from './ios-text.mjs';
 import { bindIosTouches } from './ios-touches.mjs';
 import { parseNib } from './nib.mjs';
 import { parseBundlePlist } from './plist.mjs';
@@ -25,12 +26,50 @@ function coordinates(value, count) {
   return Array.from({ length: count }, (_, i) => view.getUint32(1 + i * 4, true));
 }
 
-export function createUIKit(guest, objc, startup, presentLink) {
+export function createUIKit(guest, objc, startup, presentLink, notify) {
   const { archive } = startup;
   const handles = new Map();
   const application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
   let initialized = 0;
+  let remoteRegistrationPending = false;
   const touches = bindIosTouches(guest, objc);
+  const screen = objc.newObject(objc.hostClass('UIScreen'), { immortal: true });
+  const screenMode = objc.newObject(objc.hostClass('UIScreenMode'), { immortal: true });
+  const screenBounds = [0, 0, wordFromFloat(320), wordFromFloat(480)];
+  objc.on('UIScreen', '+mainScreen', () => screen);
+  objc.onStructure('UIScreen', 'bounds', () => screenBounds);
+  objc.onStructure('UIScreen', 'applicationFrame', () => screenBounds);
+  objc.on('UIScreen', '-scale', () => wordFromFloat(1));
+  objc.on('UIScreen', '-currentMode', () => screenMode);
+  objc.onStructure('UIScreenMode', 'size', () => screenBounds.slice(2));
+  const pasteboards = new Map();
+  objc.on('UIPasteboard', '+pasteboardWithName:create:', (receiver, name, create) => {
+    if (!name) return 0;
+    const key = objc.readString(name);
+    if (!pasteboards.has(key) && create && pasteboards.size < 16) {
+      // Each emulated app owns its named pasteboards. They never access the iPhone clipboard.
+      pasteboards.set(key, objc.newObject(receiver, { contents: new Map(), immortal: true }));
+    }
+    return pasteboards.get(key) ?? 0;
+  });
+  objc.on('UIPasteboard', '-setPersistent:', (receiver, persistent) => {
+    objc.objects.get(receiver).persistent = Boolean(persistent);
+  });
+  function pasteboardValue(receiver, type) {
+    return objc.objects.get(receiver).contents.get(objc.readString(type)) ?? 0;
+  }
+  function setPasteboardValue(receiver, value, type) {
+    const contents = objc.objects.get(receiver).contents;
+    const name = objc.readString(type);
+    objc.retain(value);
+    objc.release(contents.get(name));
+    if (value) contents.set(name, value);
+    else contents.delete(name);
+  }
+  for (const type of ['Data', 'Value']) {
+    objc.on('UIPasteboard', '-' + type.toLowerCase() + 'ForPasteboardType:', pasteboardValue);
+    objc.on('UIPasteboard', '-set' + type + ':forPasteboardType:', setPasteboardValue);
+  }
   const device = objc.newObject(objc.hostClass('UIDevice'));
   objc.on('UIDevice', '+currentDevice', () => device);
   objc.on('UIDevice', '-name', () => objc.stringObject('iPhone'));
@@ -114,20 +153,37 @@ export function createUIKit(guest, objc, startup, presentLink) {
     view.center = center ? coordinates(center, 2) : [0, 0];
     return receiver;
   });
-  objc.on('UIView', '-initWithFrame:', (receiver, x, y, stack) => {
+  function setFrame(receiver, x, y, stack) {
     const view = objc.objects.get(receiver);
     const width = guest.readWord(stack);
     const height = guest.readWord(stack + 4);
     view.frame = [x, y, width, height];
     view.bounds = [0, 0, width, height];
+  }
+  objc.on('UIView', '-setFrame:', setFrame);
+  objc.on('UIView', '-initWithFrame:', (receiver, x, y, stack) => {
+    setFrame(receiver, x, y, stack);
     return receiver;
   });
   objc.onStructure('UIView', 'bounds', (receiver) => objc.objects.get(receiver).bounds ?? [0, 0, 0, 0]);
   objc.onStructure('UIView', 'frame', (receiver) => objc.objects.get(receiver).frame ??
     objc.objects.get(receiver).bounds ?? [0, 0, 0, 0]);
+  const identityTransform = [1, 0, 0, 1, 0, 0].map(wordFromFloat);
+  objc.onStructure('UIView', 'transform', (receiver) => objc.objects.get(receiver).transform ?? identityTransform);
+  objc.on('UIView', '-setTransform:', (receiver, a, b, stack) => {
+    objc.objects.get(receiver).transform = [a, b, ...Array.from({ length: 4 }, (_, i) => guest.readWord(stack + i * 4))];
+  });
   objc.on('UIView', '-addSubview:', (receiver, child) => {
     const view = objc.objects.get(receiver);
     (view.children ??= []).push(child);
+  });
+  objc.on('UIView', '-bringSubviewToFront:', (receiver, child) => {
+    const children = objc.objects.get(receiver).children;
+    const previous = children?.indexOf(child) ?? -1;
+    if (previous >= 0) {
+      children.splice(previous, 1);
+      children.push(child);
+    }
   });
   objc.on('UIView', '-setMultipleTouchEnabled:', (receiver, enabled) => {
     objc.objects.get(receiver).multitouch = Boolean(enabled);
@@ -138,7 +194,54 @@ export function createUIKit(guest, objc, startup, presentLink) {
   objc.on('UIView', '-setOpaque:', (receiver, enabled) => {
     objc.objects.get(receiver).opaque = Boolean(enabled);
   });
+  objc.on('UIView', '-setContentScaleFactor:', (receiver, factor) => {
+    objc.objects.get(receiver).contentScale = factor;
+  });
+  objc.on('UIView', '-contentScaleFactor', (receiver) => objc.objects.get(receiver).contentScale ?? wordFromFloat(1));
+  objc.on('UIView', '-setHidden:', (receiver, hidden) => { objc.objects.get(receiver).hidden = Boolean(hidden); });
+  objc.on('UIView', '-isHidden', (receiver) => Number(Boolean(objc.objects.get(receiver).hidden)));
+  objc.on('UIButton', '-setImage:forState:', (receiver, image, state) => {
+    const button = objc.objects.get(receiver);
+    if (!button.images) {
+      button.images = new Map();
+      button.dispose = () => button.images.forEach((image) => objc.release(image));
+    }
+    objc.retain(image);
+    objc.release(button.images.get(state));
+    if (image) button.images.set(state, image);
+    else button.images.delete(state);
+  });
+  objc.on('UIControl', '-addTarget:action:forControlEvents:', (receiver, target, action, stack) => {
+    const control = objc.objects.get(receiver);
+    (control.actions ??= []).push({ target, action, events: guest.readWord(stack) });
+  });
   objc.on('UIView', '-layoutSubviews', () => {});
+  objc.on('UIViewController', '-setView:', (receiver, handle) => {
+    const controller = objc.objects.get(receiver);
+    if (controller.view !== handle) {
+      objc.retain(handle);
+      objc.release(controller.view);
+      controller.view = handle;
+      controller.dispose = () => objc.release(controller.view);
+    }
+  });
+  objc.on('UIViewController', '-loadView', (receiver) => {
+    const controller = objc.objects.get(receiver);
+    const keyWindow = objc.objects.get(application).keyWindow;
+    const bounds = objc.objects.get(keyWindow)?.bounds ?? [0, 0, wordFromFloat(320), wordFromFloat(480)];
+    controller.view = objc.newObject(objc.hostClass('UIView'), { bounds, children: [] });
+    controller.dispose = () => objc.release(controller.view);
+  });
+  objc.on('UIViewController', '-viewDidLoad', () => {});
+  objc.on('UIViewController', '-isViewLoaded', (receiver) => Number(Boolean(objc.objects.get(receiver).view)));
+  objc.on('UIViewController', '-view', (receiver, _a, _b, stack) => {
+    const controller = objc.objects.get(receiver);
+    if (!controller.view) {
+      guest.callFromHost(objc.message, [receiver, objc.cString('loadView')], stack);
+      guest.callFromHost(objc.message, [receiver, objc.cString('viewDidLoad')], stack);
+    }
+    return controller.view ?? 0;
+  });
   objc.on('UIWindow', '-makeKeyAndVisible', (window) => {
     objc.objects.get(application).keyWindow = window;
   });
@@ -154,18 +257,50 @@ export function createUIKit(guest, objc, startup, presentLink) {
   objc.on('CALayer', '-setOpaque:', (receiver, opaque) => {
     objc.objects.get(receiver).opaque = Boolean(opaque);
   });
+  objc.on('CALayer', '-setContentsScale:', (receiver, scale) => { objc.objects.get(receiver).scale = scale; });
+  objc.on('CALayer', '-contentsScale', (receiver) => objc.objects.get(receiver).scale ?? wordFromFloat(1));
   objc.on('CAEAGLLayer', '-setDrawableProperties:', (receiver, properties) => {
     objc.objects.get(receiver).drawableProperties = properties;
   });
   objc.on('UIApplication', '+sharedApplication', () => application);
-  objc.on('NSURL', '+URLWithString:', (receiver, value) => {
-    if (!value) return 0;
+  objc.on('UIApplication', '-keyWindow', (receiver) => objc.objects.get(receiver).keyWindow ?? 0);
+  objc.on('UIApplication', '-registerForRemoteNotificationTypes:', (_receiver, types) => {
+    remoteRegistrationPending = Boolean(types);
+  });
+  objc.on('UIApplication', '-unregisterForRemoteNotifications', () => { remoteRegistrationPending = false; });
+  objc.on('UIApplication', '-enabledRemoteNotificationTypes', () => 0);
+  objc.on('UIApplication', '-setApplicationIconBadgeNumber:', (receiver, number) => {
+    objc.objects.get(receiver).badge = Math.max(0, number | 0);
+  });
+  objc.on('UIApplication', '-applicationIconBadgeNumber', (receiver) => objc.objects.get(receiver).badge ?? 0);
+  function initializeUrl(receiver, value) {
     try {
-      const href = new URL(objc.readString(value)).href;
-      return objc.newObject(receiver, { href });
+      if (value) {
+        objc.objects.get(receiver).href = new URL(objc.readString(value)).href;
+        return receiver;
+      }
     } catch {
-      return 0;
+      // NSURL can fail initialization for malformed input.
     }
+    objc.release(receiver);
+    return 0;
+  }
+  objc.on('NSURL', '-initWithString:', initializeUrl);
+  objc.on('NSURL', '+URLWithString:', (receiver, value) => initializeUrl(objc.newObject(receiver), value));
+  objc.on('NSURL', '-path', (receiver) => {
+    const { path, href } = objc.objects.get(receiver);
+    if (path !== undefined) return objc.stringObject(path);
+    if (!href) return 0;
+    const pathname = new URL(href).pathname;
+    try { return objc.stringObject(decodeURIComponent(pathname)); } catch { return objc.stringObject(pathname); }
+  });
+  objc.on('NSURL', '-absoluteString', (receiver) => {
+    const { path, href } = objc.objects.get(receiver);
+    return href ? objc.stringObject(href) : path ? objc.stringObject('file://' + encodeURI(path)) : 0;
+  });
+  objc.on('NSURL', '-isFileURL', (receiver) => {
+    const { path, href } = objc.objects.get(receiver);
+    return Number(path !== undefined || href?.startsWith('file:') === true);
   });
   objc.on('UIApplication', '-openURL:', (_receiver, url) => {
     const href = objc.objects.get(url)?.href;
@@ -276,6 +411,20 @@ export function createUIKit(guest, objc, startup, presentLink) {
   }
   return {
     launch,
+    async drainRemoteRegistration() {
+      if (!remoteRegistrationPending) return;
+      remoteRegistrationPending = false;
+      const delegate = objc.objects.get(application).delegate;
+      const selector = 'application:didFailToRegisterForRemoteNotificationsWithError:';
+      if (!objc.find(objc.objects.get(delegate)?.cls, selector)) return;
+      const error = objc.newObject(objc.hostClass('NSError'), { domain: 'NSCocoaErrorDomain', code: 3000 });
+      try {
+        const result = await objc.invoke(delegate, selector, application, error);
+        if (result.stop !== 'return') return result;
+      } finally {
+        objc.release(error);
+      }
+    },
     touch: (event) => touches.deliver(objc.objects.get(application).keyWindow, event),
     async visibility(hidden) {
       const delegate = objc.objects.get(application).delegate;
@@ -283,9 +432,13 @@ export function createUIKit(guest, objc, startup, presentLink) {
       const callbacks = hidden ? ['applicationWillResignActive:', 'applicationDidEnterBackground:']
         : ['applicationWillEnterForeground:', 'applicationDidBecomeActive:'];
       for (const selector of callbacks) {
-        if (!objc.find(cls, selector)) continue;
-        const result = await objc.invoke(delegate, selector, application);
-        if (result.stop !== 'return') return result;
+        if (objc.find(cls, selector)) {
+          const result = await objc.invoke(delegate, selector, application);
+          if (result.stop !== 'return') return result;
+        }
+        const name = selector.slice('application'.length, -1);
+        const notification = await notify?.('UIApplication' + name + 'Notification', application);
+        if (notification) return notification;
       }
     },
   };
