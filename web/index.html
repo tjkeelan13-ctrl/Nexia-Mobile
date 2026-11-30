@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#14171b">
   <meta name="app-build" content="development">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="engine-probe" content="disabled">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Nexia Mobile</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./style.css">
@@ -33,6 +34,7 @@
     <section aria-labelledby="runtime-heading">
       <h2 id="runtime-heading">Original engine</h2>
       <p id="engine-status" role="status">The game runtime is unavailable in this build.</p>
+      <button type="button" id="check-engine" hidden>Check engine startup</button>
       <button type="button" id="play" hidden>Play</button>
       <canvas id="game" hidden></canvas>
     </section>

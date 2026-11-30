@@ -4,17 +4,18 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { chromium, devices, webkit } from 'playwright';
-import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
+import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
 
 const mime = {
-  'html': 'text/html', 'js': 'text/javascript', 'css': 'text/css', 'webmanifest': 'application/manifest+json',
+  'html': 'text/html', 'js': 'text/javascript', 'mjs': 'text/javascript', 'css': 'text/css',
+  'webmanifest': 'application/manifest+json', 'wasm': 'application/wasm',
 };
 
 async function withLauncher(t, execute) {
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
-    const name = pathname === '/Nexia-Mobile/' ? 'index.html' : pathname.split('/').at(-1);
-    if (!pathname.startsWith('/Nexia-Mobile/') || !/^[a-z]+\.(html|js|css|webmanifest)$/.test(name)) {
+    const name = pathname.slice('/Nexia-Mobile/'.length) || 'index.html';
+    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest)$/.test(name)) {
       response.writeHead(404).end();
       return;
     }
@@ -76,6 +77,27 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
     const manifest = await response.json();
     assert.equal(manifest.display, 'fullscreen');
     assert.equal(manifest.orientation, 'landscape');
+  });
+});
+
+test('runs the engine startup check offline in a worker', { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+  await withLauncher(t, async ({ context, page }) => {
+    await page.locator('#import-file').setInputFiles({
+      name: 'engine.ipa', mimeType: 'application/octet-stream', buffer: linkedIpaFixture(),
+    });
+    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+    await page.getByText('The Nexia launcher is available offline.').waitFor();
+    await context.setOffline(true);
+    await page.reload();
+    await page.getByRole('button', { name: 'Check engine startup', exact: true }).click();
+    await page.getByText(/Original iOS code reached UIKit startup/).waitFor({ timeout: 18000 });
+    assert.equal(await page.getByRole('button', { name: 'Play', exact: true }).count(), 0);
+    const [report] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Export diagnostics' }).click(),
+    ]);
+    const data = JSON.parse(await readFile(await report.path(), 'utf8'));
+    assert.ok(data.events.some(({ code }) => code === 'engine-ios-uikit'));
   });
 });
 

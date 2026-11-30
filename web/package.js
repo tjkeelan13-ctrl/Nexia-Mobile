@@ -227,13 +227,10 @@ export async function fingerprint(file) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export async function readIosExecutable(file) {
-  requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
-  const zip = await directory(file);
-  const name = IPA_APP + 'Cartoon-Wars';
+async function checkedMember(file, zip, name, minimum = 1) {
   const entry = zip.entries.get(name);
-  requireZip(zip.entries.has(IPA_APP + 'Info.plist') && entry, 'unsupported-package');
-  requireZip(entry.unpacked >= 28 && entry.unpacked <= 8 * 1024 * 1024, 'unsupported-engine');
+  requireZip(entry, 'unsupported-package');
+  requireZip(entry.unpacked >= minimum && entry.unpacked <= 8 * 1024 * 1024, 'unsupported-engine');
   const contents = new Uint8Array((await entryPrefix(file, zip, name, entry.unpacked)).buffer);
   let crc = 0xffffffff;
   for (const byte of contents) {
@@ -242,4 +239,23 @@ export async function readIosExecutable(file) {
   }
   requireZip((~crc >>> 0) === entry.crc);
   return contents;
+}
+
+export async function readIosExecutable(file) {
+  requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
+  const zip = await directory(file);
+  requireZip(zip.entries.has(IPA_APP + 'Info.plist'), 'unsupported-package');
+  return checkedMember(file, zip, IPA_APP + 'Cartoon-Wars', 28);
+}
+
+export async function readAndroidEngine(file) {
+  requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
+  const zip = await directory(file);
+  const metadata = zip.entries.get('AndroidManifest.xml');
+  requireZip(metadata && metadata.unpacked <= 256 * 1024, 'unsupported-package');
+  const manifest = androidManifest(await entryPrefix(file, zip, 'AndroidManifest.xml', metadata.unpacked));
+  requireZip(manifest.package === APK_ID, 'unsupported-package');
+  const elf = await checkedMember(file, zip, ENGINE, 52);
+  const dex = await checkedMember(file, zip, 'classes.dex', 112);
+  return { elf, dex };
 }

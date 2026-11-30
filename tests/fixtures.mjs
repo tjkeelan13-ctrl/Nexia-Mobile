@@ -111,3 +111,42 @@ export function ipaFixture({ truncate = false, architecture = 12 } = {}) {
   const secondHeader = zip.indexOf(Buffer.from('504b0304', 'hex'), 4);
   return zip.subarray(0, secondHeader + 140);
 }
+
+export function linkedIpaFixture() {
+  const bytes = Buffer.alloc(320);
+  const word = (offset, value) => bytes.writeUInt32LE(value, offset);
+  word(0, 0xfeedface);
+  word(4, 12);
+  word(8, 9);
+  word(12, 2);
+  word(16, 3);
+  word(20, 188);
+  word(28, 1);
+  word(32, 56);
+  bytes.write('__TEXT', 36);
+  word(52, 0x1000);
+  word(56, 4096);
+  word(64, bytes.length);
+  word(68, 5);
+  word(72, 5);
+  word(84, 5);
+  word(88, 84);
+  word(92, 1);
+  word(96, 17);
+  word(160, 0x1100);
+  word(168, 0x80000022);
+  word(172, 48);
+  const binding = Buffer.concat([
+    Buffer.from([0x40]), Buffer.from('_UIApplicationMain\0'),
+    Buffer.from([0x70, 0x88, 0x02, 0x90, 0]),
+  ]);
+  word(184, 272);
+  word(188, binding.length);
+  binding.copy(bytes, 272);
+  word(256, 0xe59fc000); // ldr ip, [pc]
+  word(260, 0xe12fff1c); // bx ip
+  return makeZip([
+    [iosRoot + 'Info.plist', Buffer.from('generated fixture')],
+    [iosRoot + 'Cartoon-Wars', bytes],
+  ]);
+}

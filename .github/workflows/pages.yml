@@ -8,6 +8,7 @@ permissions:
   contents: read
 jobs:
   test-and-build:
+    needs: arm-browser-probe
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -16,11 +17,16 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-cpu
+          path: ${{ runner.temp }}/nexia-engine
       - run: npm test
       - run: npx playwright install --with-deps webkit
       - run: npm run test:browser
         env:
           NEXIA_BROWSER: webkit
+          NEXIA_ENGINE_WASM_FILE: ${{ runner.temp }}/nexia-engine/nexia_arm_probe.wasm
       - uses: actions/upload-pages-artifact@v4
         if: github.event_name != 'pull_request'
         with:
@@ -46,6 +52,11 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --release --locked --target wasm32-unknown-unknown
       - run: node verify.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-cpu
+          path: probes/browser-cpu/target/wasm32-unknown-unknown/release/nexia_arm_probe.wasm
+          if-no-files-found: error
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: [test-and-build, arm-browser-probe]

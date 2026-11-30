@@ -73,6 +73,8 @@ struct GuestProbe {
     mapped_bytes: usize,
     registers: [u32; 16],
     supervisor_call: u32,
+    cpu: Option<Box<Cpu>>,
+    cpsr: u32,
 }
 
 impl GuestMem for GuestProbe {
@@ -150,16 +152,23 @@ pub extern "C" fn get_supervisor_call() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn get_guest_cpsr() -> u32 {
+    GUEST.with_borrow(|guest| guest.cpsr)
+}
+
+#[no_mangle]
 pub extern "C" fn probe_guest(cpsr: u32, budget: u32) -> u32 {
     use touchhle_arm_interpreter::CpuError;
 
     GUEST.with_borrow_mut(|guest| {
-        let mut cpu = Cpu::new(1);
+        let mut cpu = guest.cpu.take().unwrap_or_else(|| Cpu::new(1));
         cpu.regs_mut().copy_from_slice(&guest.registers);
         cpu.set_cpsr(cpsr);
         let mut budget = u64::from(budget).min(MAX_GUEST_BUDGET);
         let result = cpu.run_or_step(guest, Some(&mut budget));
         guest.registers.copy_from_slice(cpu.regs());
+        guest.cpsr = cpu.cpsr();
+        guest.cpu = Some(cpu);
 
         match result {
             CpuState::Normal => 0,

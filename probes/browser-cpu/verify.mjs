@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { verifyBoot } from './verify-boot.mjs';
+import { bindIosBootstrap } from './ios-bootstrap.mjs';
+import { runLinkedIos } from './dyld.mjs';
+import { bindAndroidBootstrap, dexHasClass } from './android-bootstrap.mjs';
+import { parseElf, runLinkedAndroid } from './elf32.mjs';
 
 const wasm = new URL('./target/wasm32-unknown-unknown/release/nexia_arm_probe.wasm', import.meta.url);
 const { instance } = await WebAssembly.instantiate(await readFile(wasm));
@@ -7,7 +12,7 @@ assert.equal(instance.exports.probe_arm(), 42);
 assert.equal(instance.exports.probe_thumb(), 42);
 console.log('ARM and Thumb arithmetic and supervisor-call handling passed in WebAssembly.');
 
-const { readIosExecutable } = await import('../../web/package.js');
+const { readAndroidEngine, readIosExecutable } = await import('../../web/package.js');
 const { makeZip } = await import('../../tests/fixtures.mjs');
 const { parseExecutable, probeImage } = await import('./mach-o.mjs');
 
@@ -69,13 +74,22 @@ badArchive.writeUInt32LE((badArchive.readUInt32LE(record + 16) ^ 1) >>> 0, recor
 await assert.rejects(() => readIosExecutable(new Blob([badArchive])), { code: 'invalid-archive' });
 
 console.log('Mach-O mapping, ARM and Thumb entry, memory budget and archive validation passed.');
+await verifyBoot(instance.exports);
+console.log('Engine linking, guest dispatch and JNI bootstrap tests passed.');
 
 if (process.argv[2]) {
   assert.equal(process.argv.length, 4);
-  assert.equal(process.argv[2], '--ipa');
   const localFile = new Blob([await readFile(process.argv[3])]);
-  const image = parseExecutable(await readIosExecutable(localFile));
-  const singleStep = probeImage(instance.exports, image, 1);
-  const boot = probeImage(instance.exports, image, 65536);
-  console.log(JSON.stringify({ entry: image.registers[15], segments: image.segments.length, singleStep, boot }));
+  if (process.argv[2] === '--ipa') {
+    const image = parseExecutable(await readIosExecutable(localFile));
+    const result = runLinkedIos(instance.exports, image, bindIosBootstrap);
+    console.log(JSON.stringify(result));
+  } else {
+    assert.equal(process.argv[2], '--apk');
+    const { elf, dex } = await readAndroidEngine(localFile);
+    const image = parseElf(elf);
+    const hasClass = dexHasClass(dex);
+    const result = runLinkedAndroid(instance.exports, image, (guest) => bindAndroidBootstrap(guest, hasClass));
+    console.log(JSON.stringify(result));
+  }
 }

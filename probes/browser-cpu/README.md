@@ -15,4 +15,6 @@ cargo build --release --locked --target wasm32-unknown-unknown
 node verify.mjs
 ```
 
-Use `node verify.mjs --ipa /private/path/to/Cartoon-Wars.ipa` to run the same entry probe against a locally available game package. In a private run, the original 1.1.4 executable advanced from its entry point and halted at an unmapped address during startup. The probe still needs dynamic linking and iOS platform services to start the game.
+Use `node verify.mjs --ipa /private/path/to/Cartoon-Wars.ipa` or `node verify.mjs --apk /private/path/to/Cartoon-Wars.apk` to check the respective original engine locally. The iOS path links the Mach-O image through its compressed dyld fixups and resumes the ARM interpreter across Objective-C host calls. The APK fallback maps the ELF image, processes dynamic relocations, and runs native initializers before JNI.
+
+A build with `NEXIA_ENGINE_WASM_FILE` pointing to the compiled CPU module exposes the same checks in an offline-capable browser worker. GitHub Actions packages that module with the launcher and uses generated test packages.

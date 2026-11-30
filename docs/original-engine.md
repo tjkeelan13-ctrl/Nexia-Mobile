@@ -27,7 +27,15 @@ cargo build --release --locked
 ./target/release/touchHLE /private/path/to/Cartoon-Wars.ipa
 ```
 
-The [browser CPU probe](../probes/browser-cpu/README.md) maps ARM32 Mach-O segments from a locally provided IPA and executes the declared entry point in WebAssembly. In an automated WebKit run, the original 1.1.4 executable reached an unmapped address during startup. Dynamic linking and iOS platform calls remain implementation tasks.
+## iPhone engine startup
+
+[Hardware test 001](iphone-test-001.md) confirmed APK import and launcher diagnostics. [Hardware test 002](iphone-test-002.md) confirmed IPA import. Both reports recorded `engine-unavailable`.
+
+The [WebAssembly startup check](../probes/browser-cpu/README.md) runs the original iOS engine first. It maps the ARM32 Mach-O image at its preferred address and processes the rebases and eager, weak, and lazy bindings. The verified 1.1.4 executable advanced through 1,820 rebases, 395 bindings, and autorelease-pool creation to `UIApplicationMain`. UIKit lifecycle, application windows, rendering, audio, and input are still needed to reach the game menus.
+
+The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF image. The first native initializer still faults. The JavaVM and JNI bootstrap, DEX class lookup, and a complete synthetic initializer pass automated checks. The original APK has yet to reach `JNI_OnLoad`.
+
+The build's **Check engine startup** button runs the local package in a WebAssembly worker and adds the result to diagnostic exports. The worker and CPU module are cached for offline execution. The button reports startup progress while the playable runtime is under development.
 
 ## Browser host contract
 

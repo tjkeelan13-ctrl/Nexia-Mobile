@@ -40,6 +40,9 @@ export function parseExecutable(bytes) {
   requireImage(count <= 256 && commandEnd <= view.byteLength, 'Invalid Mach-O load-command table');
 
   const segments = [];
+  const regions = [];
+  const libraries = [];
+  let dyld;
   let registers;
   let cpsr;
   let offset = 28;
@@ -59,6 +62,7 @@ export function parseExecutable(bytes) {
       requireImage(fileLength <= length && fileOffset + fileLength <= view.byteLength &&
         address + length <= 0x100000000 && (permissions & ~maxPermissions) === 0 &&
         permissions <= 7, 'Mach-O segment lies outside its bounds');
+      regions.push({ address, length, mapped: Boolean(permissions && length) });
       if (permissions && length) {
         requireImage(address >= 0x1000, 'Mach-O segment overlaps the null page');
         segments.push({
@@ -73,6 +77,23 @@ export function parseExecutable(bytes) {
       cpsr = word(offset + 80);
     } else if (cmd === 0x21) {
       requireImage(size === 20 && word(offset + 16) === 0, 'The Mach-O executable is encrypted');
+    } else if ([0xc, 0x80000018, 0x8000001f, 0x20].includes(cmd)) {
+      requireImage(size >= 24, 'Truncated Mach-O library load command');
+      const start = word(offset + 8);
+      requireImage(start >= 24 && start < size, 'Invalid Mach-O library name');
+      const name = new Uint8Array(view.buffer, view.byteOffset + offset + start, size - start);
+      const end = name.indexOf(0);
+      requireImage(end > 0, 'Unterminated Mach-O library name');
+      libraries.push(utf8.decode(name.subarray(0, end)));
+    } else if (cmd === 0x22 || cmd === 0x80000022) {
+      requireImage(size === 48 && !dyld, 'Invalid Mach-O dyld command');
+      dyld = {};
+      for (const [i, key] of ['rebase', 'bind', 'weak', 'lazy'].entries()) {
+        const from = word(offset + 8 + i * 8);
+        const length = word(offset + 12 + i * 8);
+        requireImage(from + length <= view.byteLength, 'Truncated Mach-O dyld data');
+        dyld[key] = new Uint8Array(view.buffer, view.byteOffset + from, length);
+      }
     }
     offset += size;
   }
@@ -86,7 +107,7 @@ export function parseExecutable(bytes) {
   'ARM entry is outside its executable segment');
   if (registers[15] & 1) cpsr |= 32;
   registers[15] = entry;
-  return { segments, registers, cpsr };
+  return { segments, registers, cpsr, libraries, regions, dyld };
 }
 
 const STOP = ['budget', 'supervisor-call', 'memory-fault', 'undefined-instruction', 'breakpoint'];

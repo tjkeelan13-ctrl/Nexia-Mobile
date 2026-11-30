@@ -7,8 +7,10 @@ const element = (id) => document.getElementById(id);
 const picker = element('import-file');
 const remove = element('remove-package');
 const play = element('play');
+const checkEngine = element('check-engine');
 const canvas = element('game');
 const build = document.querySelector('meta[name=app-build]').content;
+const engineProbe = document.querySelector('meta[name=engine-probe]')?.content === 'enabled';
 
 const messages = {
   'archive-size': 'Choose an APK or IPA under 64 MB.',
@@ -24,6 +26,15 @@ let active;
 let closeRuntime;
 let offlineReady = false;
 let busy = true;
+let engineCheckStatus;
+
+const engineCheckMessages = {
+  'engine-ios-uikit': 'Original iOS code reached UIKit startup. Gameplay is unavailable in this build.',
+  'engine-ios-stopped': 'Original iOS code stopped before UIKit startup.',
+  'engine-android-jni-ready': 'The original Android engine returned from JNI startup. Gameplay is unavailable in this build.',
+  'engine-android-stopped': 'The original Android engine stopped during native startup.',
+  'engine-probe-error': 'The engine startup check could not finish. Export diagnostics to report it.',
+};
 
 try {
   storage = await openStorage();
@@ -46,11 +57,14 @@ function render() {
   const adapter = runtimeFor(metadata?.kind);
   play.hidden = !adapter || Boolean(closeRuntime);
   play.disabled = busy;
+  checkEngine.hidden = !engineProbe || !active || Boolean(adapter);
+  checkEngine.disabled = busy;
   element('package-status').textContent = !storage ? 'Local storage is unavailable in this browser.'
     : metadata ? `${metadata.kind.toUpperCase()}${metadata.version ? ' ' + metadata.version : ''} · ${metadata.architecture} · Stored on this device`
       : 'Choose a game file to check compatibility.';
   if (metadata && !adapter) {
-    element('engine-status').textContent = 'Package recognized. The original game runtime is unavailable in this build.';
+    element('engine-status').textContent = engineCheckStatus ??
+      'Package recognized. The original game runtime is unavailable in this build.';
   } else if (adapter && !closeRuntime) {
     element('engine-status').textContent = 'Ready to start the original engine.';
   } else if (!adapter) {
@@ -76,6 +90,7 @@ picker.addEventListener('change', async () => {
       canvas.hidden = true;
     }
     active = { metadata, file };
+    engineCheckStatus = undefined;
     diagnostics.add('package-imported');
     if (!runtimeFor(metadata.kind)) diagnostics.add('engine-unavailable');
   } catch (error) {
@@ -96,6 +111,7 @@ remove.addEventListener('click', async () => {
   try {
     await storage.clearActivePackage();
     active = null;
+    engineCheckStatus = undefined;
     diagnostics.add('package-removed');
   } catch {
     diagnostics.add('package-store-failed');
@@ -104,6 +120,35 @@ remove.addEventListener('click', async () => {
     busy = false;
     render();
   }
+});
+
+checkEngine.addEventListener('click', async () => {
+  if (!active || busy || !engineProbe) return;
+  busy = true;
+  engineCheckStatus = 'Checking original engine startup…';
+  render();
+  let worker;
+  let timer;
+  let result;
+  try {
+    worker = new Worker(new URL('./engine/boot-worker.mjs', import.meta.url), { type: 'module' });
+    result = await new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) => resolve(data);
+      worker.onerror = reject;
+      timer = setTimeout(() => reject(new Error('Engine startup timeout')), 15000);
+      worker.postMessage({ kind: active.metadata.kind, file: active.file });
+    });
+  } catch {
+    result = 'engine-probe-error';
+  } finally {
+    clearTimeout(timer);
+    worker?.terminate();
+    busy = false;
+  }
+  if (!Object.hasOwn(engineCheckMessages, result)) result = 'engine-probe-error';
+  engineCheckStatus = engineCheckMessages[result];
+  diagnostics.add(result);
+  render();
 });
 
 play.addEventListener('click', async () => {
