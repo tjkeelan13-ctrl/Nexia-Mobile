@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { bindUpgradeCheckpoint } from '../probes/browser-cpu/cartoon-wars-save.mjs';
@@ -196,4 +197,21 @@ test('decodes Microsoft ADPCM WAVE blocks for original sound effects', () => {
   shortBlock.writeUInt32LE(shortBlock.length - 8, 4);
   shortBlock.writeUInt32LE(7, 50);
   assert.deepEqual([...decodeWave(shortBlock).samples], [90, 100]);
+});
+
+test('decodes a GSM WAV49 block to the reference PCM and preserves the WAVE metadata', async () => {
+  // 40 ms of a generated 440 Hz sine wave, encoded with FFmpeg libgsm_ms.
+  const bytes = Buffer.from('UklGRpgAAABXQVZFZm10IBQAAAAxAAEAQB8AAFkGAABBAAAAAgBAAWZhY3QEAAAAQAEAAExJU1QaAAAASU5GT0lTRlQNAAAATGF2ZjYxLjcuMTAzAABkYXRhQQAAAIjd4RqFQu8WQJvSioLmHNtpJEcFYkP6L1mLRwLxv2Qthdg97lF4CMRJayfR2wSG0J5Cm7YGorrKak5IBcZyEltJAA==', 'base64');
+  bytes.writeUInt32LE(44100, 24);
+  const decoded = await decodeWave(bytes);
+  assert.equal(decoded.channels, 1);
+  assert.equal(decoded.sampleRate, 44100);
+  assert.equal(decoded.samples.length, 320);
+  const sampleBytes = Buffer.alloc(decoded.samples.length * 2);
+  decoded.samples.forEach((value, index) => sampleBytes.writeInt16LE(value, index * 2));
+  const digest = createHash('sha256').update(sampleBytes).digest('hex');
+  assert.equal(digest, 'f681f10593eefd0995718f16073f9a0a17628e646ff5226c13450659d4274477');
+
+  bytes.writeUInt32LE(100, bytes.indexOf('fact') + 8);
+  assert.deepEqual((await decodeWave(bytes)).samples, decoded.samples.subarray(0, 100));
 });

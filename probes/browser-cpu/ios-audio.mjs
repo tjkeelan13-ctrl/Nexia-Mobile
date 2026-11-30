@@ -1,4 +1,5 @@
 import { doubleResult, MissingGuestService } from './guest.mjs';
+import { decodeWav49 } from './gsm-wave.mjs';
 
 const MAX_SAMPLES = 2 * 1024 * 1024;
 const ADAPTATION = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230];
@@ -43,6 +44,17 @@ export function decodeWave(bytes) {
       samples[i] = bits === 8 ? (data.getUint8(i) - 128) * 256 : data.getInt16(i * 2, true);
     }
     return { channels, sampleRate, samples };
+  }
+  if (codec === 49) {
+    if (channels !== 1 || bits !== 0 || block !== 65 || format.byteLength < 20 ||
+        format.getUint16(18, true) !== 320 || data.byteLength % block) throw waveError('GSM format');
+    const decodedFrames = data.byteLength / block * 320;
+    const frames = frameCount ?? decodedFrames;
+    if (frames > decodedFrames || decodedFrames > MAX_SAMPLES) throw waveError('sample capacity');
+    const packets = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return decodeWav49(packets, frames).then((samples) => ({ channels, sampleRate, samples }), () => {
+      throw waveError('GSM decoding');
+    });
   }
   if (codec !== 2 || bits !== 4 || format.byteLength < 22 || block < 7 * channels) throw waveError('ADPCM format');
   const framesPerBlock = format.getUint16(18, true);
@@ -103,7 +115,7 @@ export function bindIosAudio(guest, objc, resources, output) {
     if (!resources?.has(name)) return undefined;
     const bytes = await resources.read(name);
     if (name.endsWith('.wav')) {
-      const sound = decodeWave(bytes);
+      const sound = await decodeWave(bytes);
       decoded++;
       return sound;
     }

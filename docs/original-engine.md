@@ -41,11 +41,11 @@ The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF ima
 
 ## Cartoon Wars 2 compatibility
 
-The uploaded iOS archive uses the `CW2` bundle, build `111`, with ARMv7 and ARMv7s executable slices. Both slices declare encryption. Nexia detects this on import and keeps execution disabled for that package.
+The iOS runtime supports the original unencrypted `CW2` bundle, build `111`, using its ARMv7 executable. The armv7 linker applies 1,949 rebases and 408 bindings, runs all five constructors, and initializes the original UIKit view. Encrypted copies remain gated on import.
 
-The original UIKit startup archive parses independently of the executable. Its ARMv7 rebase and binding streams end at the length declared by Mach-O. Nexia now accepts that legacy form while still rejecting incomplete operands and encrypted execution. The iOS bridge also supplies native class lookup, superclass and instance-size queries, and the imported `atanf` and `memset_pattern16` functions. These checks cover package metadata and individual services. The original Cartoon Wars 2 engine has yet to run.
+The first device trace stopped in the byte-at-a-time animation loader. The asynchronous host-call budget accommodates the original animation table while letting the browser yield during startup. The Objective-C bridge caches stable selector and method lookups, implements the string comparison used in startup, and retains the original block captures across deferred main-queue callbacks. Offline Game Center authentication reports the unauthenticated state to the original code. The library uses the app's ordinary local game flow in that state.
 
-The Objective-C bridge can also read method and instance-variable metadata through the runtime queries imported by Cartoon Wars 2. Synthetic ARM32 classes exercise lookup, ivar names and offsets, and object class lookup. Running the original startup path still requires an unencrypted iOS executable.
+The WAV decoder covers PCM, Microsoft ADPCM and GSM WAV49. A generated WAV49 fixture matches reference PCM sample-for-sample. All 73 original WAV effects from build `111` decode using the rates recorded in the game files.
 
 The uploaded Android 1.1.2 archive supplies an ARM32 `libgameDSO.so`. The WebAssembly compatibility check applied 39,693 relocations, ran all 74 native initializers, and received JNI 1.4 from `JNI_OnLoad`. The original app still needs its Java-side initialization, Android asset services and graphics context before gameplay can be verified. The startup check stops at JNI and does not enable Play.
 
@@ -55,7 +55,7 @@ The build's **Check engine startup** button runs the local package in a WebAssem
 
 ## Browser host contract
 
-A runtime adapter provides an asynchronous `start` operation and returns a session with `touch(event)` and `close()`. The iOS adapter accepts the supported 1.1.4 IPA, reads it locally, renders to a safe-area landscape canvas, and routes native sound to Web Audio. The landscape game retains its 480 × 320 proportions. The drawable scales to the available area and renders at up to 1440 × 960 while guest sizing and touch mapping use the original framebuffer coordinates. The host namespaces opaque save bytes by package contents and acknowledges commits after IndexedDB transactions complete. Page visibility and lifecycle events pause and resume the engine and audio, and the service worker caches the launcher and runtime for offline relaunch.
+A runtime adapter provides an asynchronous `start` operation and returns a session with `touch(event)` and `close()`. The iOS adapter accepts the supported Cartoon Wars 1 and Cartoon Wars 2 IPAs, reads them locally, renders to a safe-area landscape canvas, and routes native sound to Web Audio. The landscape game retains its 480 × 320 proportions. The drawable scales to the available area and renders at up to 1440 × 960 while guest sizing and touch mapping use the original framebuffer coordinates. The host namespaces opaque save bytes by package contents and acknowledges commits after IndexedDB transactions complete. Page visibility and lifecycle events pause and resume the engine and audio, and the service worker caches the launcher and runtime for offline relaunch.
 
 The game surface suppresses WebKit selection, context callouts and browser zoom gestures while forwarding touch events to the engine. The scrolling battle tiles carry wrapped edge pixels in the unused texture padding, so linear filtering at a join samples the original artwork on both sides. This removes the vertical seam seen during automated WebKit camera scrolling.
 
@@ -67,11 +67,14 @@ Tests using the original 1.1.4 IPA drove the same Play button and game surface a
 
 The original-package visual review covered the title, settings, stage selection, upgrades, help and tutorial, battle HUD, pause, victory, defeat, and Store. The first battle reached defeat by letting the opponent win during normal play. Browser fixtures check asymmetric safe areas in both landscape directions, scaled touch alignment, glyph coverage, high-density drawable presentation, and game-session lifecycle events. Physical iPhone rendering and later stages remain pending verification.
 
-To run the gameplay suite locally after compiling the CPU module, supply the paths to the compiled module and a private original IPA:
+For Cartoon Wars 2, iPhone-profile WebKit drove the original New Game confirmation, story, hero purchase and equip actions, Act I map and first battle. Touchscreen automation spawned units, operated the castle bow and viewed the opposing army. In-game sound was measured through Web Audio. Full campaign completion and physical-device gameplay remain unverified.
+
+To run the gameplay suite locally after compiling the CPU module, supply the paths to the compiled module and either or both private original IPAs:
 
 ```sh
 NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
-  NEXIA_TEST_IPA=/private/path/Cartoon-Wars.ipa npm run test:gameplay
+  NEXIA_TEST_IPA=/private/path/Cartoon-Wars.ipa \
+  NEXIA_TEST_CW2_IPA=/private/path/Cartoon-Wars-2.ipa npm run test:gameplay
 ```
 
 ## Feature-complete release gate

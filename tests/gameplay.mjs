@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { withLauncher } from './browser-harness.mjs';
 
 const gameFile = process.env.NEXIA_TEST_IPA;
+const gameFile2 = process.env.NEXIA_TEST_CW2_IPA;
 const GAME = Object.freeze({
   menu: '43,102,36',
   stage: '19,76,97',
@@ -76,10 +77,10 @@ function observeGame() {
 }
 
 const options = { skip: !gameFile, timeout: 360000 };
-async function show(page, scene) {
+async function show(page, scene, timeout = 45000) {
   await page.waitForFunction((expected) => expected.every((value, i) =>
     Math.abs(Number(window.gameObservation.corner.split(',')[i]) - value) <= 3),
-  scene.split(',').map(Number), { timeout: 45000 });
+  scene.split(',').map(Number), { timeout });
 }
 function matchesScene(actual, expected) {
   return expected.split(',').every((value, i) => Math.abs(Number(actual.split(',')[i]) - Number(value)) <= 3);
@@ -107,11 +108,73 @@ async function touch(page, x, y) {
   assert.ok(box);
   await page.touchscreen.tap(box.x + box.width * x / 480, box.y + box.height * y / 320);
 }
-async function importGame(page) {
-  await page.locator('#import-file').setInputFiles(gameFile);
+async function importGame(page, file = gameFile) {
+  await page.locator('#import-file').setInputFiles(file);
   await page.waitForFunction(() => document.querySelector('#offline-status').textContent.includes('available offline.'));
   await page.waitForFunction(() => document.querySelector('#package-status').textContent.includes('Stored on this device'));
 }
+
+test('runs the original Cartoon Wars 2 new game, hero purchase, Act I combat and offline relaunch',
+  { skip: !gameFile2, timeout: 260000 }, async (t) => {
+    await withLauncher(t, async ({ context, page, url }) => {
+      const title = '19,127,151';
+      const hero = '232,235,25';
+      const acts = '148,148,148';
+      const kingdom = '25,25,25';
+      const tutorial = '0,0,107';
+      const battle = '139,139,139';
+      await page.goto(new URL('home-cartoon-wars-2.html', url).href);
+      await page.getByText('The Nexia launcher is available offline.').waitFor();
+      await importGame(page, gameFile2);
+      await show(page, title);
+      await page.waitForFunction(() => window.gameObservation.peak > 0.05);
+      const originalSave = await savedBytes(page);
+      assert.ok(originalSave.length);
+
+      await touch(page, 60, 285);
+      await waitForFrames(page, 5);
+      await touch(page, 188, 267);
+      await show(page, hero, 95000);
+      await touch(page, 240, 267);
+      await waitForFrames(page, 5);
+      await touch(page, 195, 297);
+      await waitForFrames(page, 5);
+      await touch(page, 335, 297);
+      await waitForFrames(page, 5);
+      await touch(page, 451, 28);
+      await show(page, acts);
+      await touch(page, 81, 248);
+      await show(page, kingdom);
+      await touch(page, 413, 258);
+      await waitForFrames(page, 6);
+      await touch(page, 188, 267);
+      await waitForFrames(page, 12);
+      const checkpoint = await savedBytes(page);
+      assert.ok(checkpoint.length);
+      assert.notDeepEqual(checkpoint, originalSave, 'Original hero selection did not update the save');
+      // The game displays a save notice before returning to the map.
+      await touch(page, 240, 267);
+      await waitForFrames(page, 10);
+      await touch(page, 411, 162);
+      await show(page, tutorial);
+      await touch(page, 183, 295);
+      await waitForFrames(page, 5);
+      await touch(page, 183, 295);
+      await show(page, battle);
+      for (let i = 0; i < 10; i++) {
+        await touch(page, 183, 295);
+        await waitForFrames(page, 12);
+      }
+      await tap(page, 444, 291, 650);
+      await waitForFrames(page, 12);
+      assert.equal(await page.locator('#play-screen').isVisible(), true);
+
+      await context.setOffline(true);
+      await page.reload();
+      await show(page, title);
+      assert.deepEqual(await savedBytes(page), checkpoint);
+    }, { standalone: true, landscape: true, observe: observeGame });
+  });
 async function savedBytes(page) {
   return page.evaluate(async () => {
     const { openStorage } = await import('./storage.js');

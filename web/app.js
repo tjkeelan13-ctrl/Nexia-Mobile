@@ -91,7 +91,7 @@ if (!storage) diagnostics.add('storage-unavailable');
 
 async function updatePlayable() {
   playable = Boolean(engineProbe && active?.metadata.kind === 'ipa' && !active.metadata.encrypted &&
-    active.metadata.game !== 'cartoon-wars-2' && await isPlayableIpa(active.file));
+    await isPlayableIpa(active.file));
 }
 
 async function updateGameIcon() {
@@ -138,7 +138,7 @@ function render() {
   if (metadata && !adapter) {
     element('engine-status').textContent = engineCheckStatus ?? (metadata.encrypted ?
       'This IPA contains an encrypted executable. Nexia requires an unencrypted original executable to check iOS startup.' :
-      metadata.game === 'cartoon-wars-2' ? 'Cartoon Wars 2 is available for engine startup checks. Gameplay is still in development.' :
+      metadata.game === 'cartoon-wars-2' ? 'Play requires the original Cartoon Wars 2 iOS build 111 IPA.' :
         engineProbe ? 'Play requires the original Cartoon Wars 1 iOS 1.1.4 IPA.' :
           'Package recognized. The original game runtime is unavailable in this build.');
   } else if (adapter && !session) {

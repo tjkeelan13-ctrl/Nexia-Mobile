@@ -114,7 +114,11 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     const register = (index) => wasm.get_guest_register(index) >>> 0;
     let instructionSlices = 0;
     let hostCalls = 0;
-    while (instructionSlices < 1024 && hostCalls < 524288) {
+    let lastService;
+    // Original asset loaders can make over a million byte-sized reads from a timer callback.
+    // Only asynchronous callbacks can yield reliably during that much host work.
+    const hostLimit = cooperative ? 2 * 1024 * 1024 : 512 * 1024;
+    while (instructionSlices < 1024 && hostCalls < hostLimit) {
       if (signal?.aborted) return { stop: 'cancelled' };
       const stop = STOPS[wasm.probe_guest(cpsr, 16384)];
       const pc = register(15);
@@ -130,6 +134,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
       if (!svc || HOST_BASE + id * THUNK_SIZE + 4 !== pc) return { stop: 'guest-supervisor-call', pc, id };
       if (id === 0) return { stop: 'return', pc, value: register(0) };
       if (!svc.handler) return { stop: 'missing-service', service: svc.name, pc };
+      lastService = svc.name;
       try {
         let value = svc.handler([register(0), register(1), register(2), register(3)], register(13));
         if (typeof value?.then === 'function') value = yield value;
@@ -154,7 +159,8 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
         return { stop: 'missing-service', service: error.message, pc, ...error.details };
       }
     }
-    return { stop: 'execution-budget', pc: register(15), link: register(14), hostCalls, instructionSlices };
+    return { stop: 'execution-budget', pc: register(15), link: register(14), hostCalls, instructionSlices,
+      ...(hostCalls === hostLimit ? { service: lastService } : {}) };
   }
 
   function call(...args) {

@@ -11,11 +11,12 @@ const parents = new Map([
   ['NSArray', 'NSObject'], ['NSMutableArray', 'NSArray'], ['NSString', 'NSObject'],
   ['UIColor', 'NSObject'], ['CALayer', 'NSObject'], ['CAEAGLLayer', 'CALayer'],
   ['NSDate', 'NSObject'], ['NSNumber', 'NSObject'], ['NSDictionary', 'NSObject'], ['EAGLContext', 'NSObject'],
-  ['NSMutableDictionary', 'NSDictionary'], ['NSTimer', 'NSObject'],
+  ['NSMutableDictionary', 'NSDictionary'], ['NSTimer', 'NSObject'], ['NSThread', 'NSObject'],
   ['NSBundle', 'NSObject'], ['NSURL', 'NSObject'], ['UIImage', 'NSObject'], ['UIFont', 'NSObject'],
   ['AVAudioPlayer', 'NSObject'], ['NSSet', 'NSObject'], ['UIEvent', 'NSObject'], ['UITouch', 'NSObject'],
   ['UIAccelerometer', 'NSObject'], ['UIDevice', 'NSObject'], ['UIAlertView', 'NSObject'],
-  ['NSError', 'NSObject'], ['SKPaymentQueue', 'NSObject'], ['SKRequest', 'NSObject'],
+  ['NSError', 'NSObject'], ['GKLocalPlayer', 'NSObject'], ['GKScore', 'NSObject'],
+  ['SKPaymentQueue', 'NSObject'], ['SKRequest', 'NSObject'],
   ['SKProductsRequest', 'SKRequest'],
 ]);
 
@@ -27,9 +28,11 @@ export function createObjc(guest, image) {
   const classes = new Map();
   const classNames = new Map();
   const selectors = new Map();
+  const selectorNames = new Map();
   const stringObjects = new Map();
   const handlers = new Map();
   const structures = new Map();
+  const dispatchCache = new Map();
 
   function allocate(bytes) {
     const address = next;
@@ -46,6 +49,15 @@ export function createObjc(guest, image) {
       selectors.set(text, address);
     }
     return selectors.get(text);
+  }
+
+  function selectorName(address) {
+    let name = selectorNames.get(address);
+    if (name === undefined) {
+      name = guest.string(address);
+      selectorNames.set(address, name);
+    }
+    return name;
   }
 
   function hostClass(name) {
@@ -111,6 +123,10 @@ export function createObjc(guest, image) {
   }
 
   function find(cls, name, isClass = false) {
+    if (!cls) return;
+    const cacheKey = cls.address + (isClass ? '+' : '-') + name;
+    const cached = dispatchCache.get(cacheKey);
+    if (cached) return cached;
     if (isClass && cls && !cls.host) cls = classAt(guest.readWord(cls.address));
     const visited = new Set();
     while (cls) {
@@ -118,9 +134,12 @@ export function createObjc(guest, image) {
       visited.add(cls.address);
       const entry = metadataRecord(cls, name, 20, 12);
       const address = entry ? guest.readWord(entry + 8) : 0;
-      if (address) return { address };
       const fn = handlers.get(cls.name + (isClass ? '+' : '-') + name);
-      if (fn) return { fn };
+      if (address || fn) {
+        const result = address ? { address } : { fn };
+        dispatchCache.set(cacheKey, result);
+        return result;
+      }
       cls = superclass(cls);
     }
   }
@@ -181,7 +200,7 @@ export function createObjc(guest, image) {
       receiver = guest.readWord(receiver);
     }
     if (!receiver) return 0;
-    const method = guest.string(selector);
+    const method = selectorName(selector);
     const isClass = classes.has(receiver);
     const cls = start ?? (isClass ? classAt(receiver) : (objects.get(receiver)?.cls ?? classAt(guest.readWord(receiver))));
     const implementation = find(cls, method, isClass);
@@ -192,7 +211,7 @@ export function createObjc(guest, image) {
 
   function sendStructure([result, receiver, selector, argument], stack) {
     if (!receiver) return;
-    const name = guest.string(selector);
+    const name = selectorName(selector);
     const object = objects.get(receiver);
     const cls = object?.cls ?? classAt(guest.readWord(receiver));
     const implementation = find(cls, name);
@@ -216,6 +235,7 @@ export function createObjc(guest, image) {
 
   function on(name, method, fn) {
     handlers.set(name + method, fn);
+    dispatchCache.clear();
   }
 
   on('NSObject', '+alloc', (receiver) => newObject(receiver));
@@ -232,10 +252,14 @@ export function createObjc(guest, image) {
   on('NSObject', '-autorelease', (receiver) => receiver);
   on('NSObject', '-awakeFromNib', () => 0);
   on('NSAutoreleasePool', '-drain', (receiver) => release(receiver));
+  on('NSThread', '+isMainThread', () => 1); // All guest callbacks run on the emulated UIKit thread.
   on('NSDate', '+date', (receiver) => newObject(receiver, { unixSeconds: Date.now() / 1000 }));
   on('NSDate', '-timeIntervalSince1970', (receiver) => doubleResult(objects.get(receiver).unixSeconds));
   on('NSDate', '-timeIntervalSinceReferenceDate', (receiver) =>
     doubleResult(objects.get(receiver).unixSeconds - 978307200));
+  on('NSError', '-localizedDescription', (receiver) => stringObject(objects.get(receiver).description));
+  on('NSError', '-domain', (receiver) => stringObject(objects.get(receiver).domain));
+  on('NSError', '-code', (receiver) => objects.get(receiver).code);
   on('NSNumber', '+numberWithBool:', (receiver, value) => newObject(receiver, { number: Number(Boolean(value)) }));
   on('NSNumber', '+numberWithInt:', (receiver, value) => newObject(receiver, { number: value | 0 }));
   on('NSNumber', '+numberWithUnsignedInt:', (receiver, value) => newObject(receiver, { number: value }));

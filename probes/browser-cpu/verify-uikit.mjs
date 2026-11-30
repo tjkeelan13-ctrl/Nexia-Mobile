@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createGuest } from './guest.mjs';
 import { bindIosAlerts } from './ios-alerts.mjs';
+import { bindIosBlocks } from './ios-blocks.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
+import { bindIosGameKit } from './ios-gamekit.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
 import { bindIosStoreKit } from './ios-storekit.mjs';
@@ -95,6 +97,18 @@ async function verifyServices(guest, objc) {
   const escaped = await objc.invoke(objc.stringObject('https://example.com/a b%20c'),
     'stringByAddingPercentEscapesUsingEncoding:', 4);
   assert.equal(objc.readString(escaped.value), 'https://example.com/a%20b%20c');
+  const compare = (left, right, options) =>
+    objc.invoke(objc.stringObject(left), 'compare:options:', objc.stringObject(right), options);
+  assert.equal((await compare('Resume', 'resume', 1)).value, 0);
+  assert.equal((await compare('a', 'b', 0)).value, 0xffffffff);
+  assert.equal((await compare('é', 'e\u0301', 0)).value, 0);
+  assert.equal((await compare('é', 'e\u0301', 2)).value, 1);
+  assert.equal((await compare('level2', 'level10', 64)).value, 0xffffffff);
+  const fixture = objc.newObject(objc.hostClass('NSObject'));
+  objc.on('NSObject', '-fixtureValue', () => 10);
+  assert.equal((await objc.invoke(fixture, 'fixtureValue')).value, 10);
+  objc.on('NSObject', '-fixtureValue', () => 20);
+  assert.equal((await objc.invoke(fixture, 'fixtureValue')).value, 20);
   let link;
   createUIKit(guest, objc, { archive: [] }, (href) => { link = href; return true; });
   const app = (await objc.invoke(objc.hostClass('UIApplication'), 'sharedApplication')).value;
@@ -221,6 +235,55 @@ async function verifyServices(guest, objc) {
   ]);
 }
 
+async function verifyGameKitAndDispatch(guest, objc) {
+  const blocks = bindIosBlocks(guest, objc);
+  const gameKit = bindIosGameKit(objc, blocks);
+  const localPlayer = (await objc.invoke(objc.hostClass('GKLocalPlayer'), 'localPlayer')).value;
+  assert.equal((await objc.invoke(localPlayer, 'isAuthenticated')).value, 0);
+  const captured = objc.newObject(objc.hostClass('NSObject'));
+  const block = objc.allocate(24);
+  const descriptor = objc.allocate(16);
+  const assign = blocks.resolve('__Block_object_assign');
+  const dispose = blocks.resolve('__Block_object_dispose');
+  const keepObject = guest.hostFunction('fixture-block-copy', ([dest, original], stack) =>
+    guest.callFromHost(assign, [dest + 20, guest.readWord(original + 20), 3], stack));
+  const dropObject = guest.hostFunction('fixture-block-dispose', ([address], stack) =>
+    guest.callFromHost(dispose, [guest.readWord(address + 20), 3], stack));
+  const invocations = [];
+  const body = guest.hostFunction('fixture-block-body', ([address, error]) => {
+    invocations.push({ address, captured: guest.readWord(address + 20), error });
+  });
+  [0, 24, keepObject, dropObject].forEach((word, index) => guest.writeWord(descriptor + index * 4, word));
+  [blocks.resolve('__NSConcreteStackBlock'), 1 << 25, 0, body, descriptor, captured]
+    .forEach((word, index) => guest.writeWord(block + index * 4, word));
+
+  assert.equal((await objc.invoke(localPlayer, 'authenticateWithCompletionHandler:', block)).stop, 'return');
+  const dispatch = blocks.resolve('_dispatch_async');
+  assert.equal(guest.call(dispatch, [blocks.resolve('__dispatch_main_q'), block]).stop, 'return');
+  assert.equal(objc.objects.get(captured).references, 3);
+  assert.deepEqual(invocations, []);
+  guest.bytes(block, 24).fill(0);
+  await gameKit();
+  await blocks.drain();
+  assert.equal(invocations.length, 2);
+  for (const invocation of invocations) {
+    assert.notEqual(invocation.address, block);
+    assert.equal(invocation.captured, captured);
+  }
+  const [{ error }] = invocations;
+  assert.equal(objc.readString((await objc.invoke(error, 'domain')).value), 'GKErrorDomain');
+  assert.equal((await objc.invoke(error, 'code')).value, 6);
+  assert.equal(invocations[1].error, 0);
+  assert.equal(objc.objects.get(captured).references, 1);
+
+  const score = (await objc.invoke(objc.hostClass('GKScore'), 'alloc')).value;
+  await objc.invoke(score, 'initWithCategory:', objc.stringObject('fixture-board'));
+  await objc.invoke(score, 'setValue:', 0xfffffffe, 0xffffffff);
+  assert.equal(objc.objects.get(score).category, 'fixture-board');
+  assert.equal(objc.objects.get(score).score, -2n);
+  assert.equal((await objc.invoke(score, 'reportScoreWithCompletionHandler:', 0)).stop, 'return');
+}
+
 export async function verifyUIKit(wasm) {
   const archive = archiveFixture();
   assert.deepEqual(parseNib(archive), [{ className: 'NSObject', values: [['x', 42]] }]);
@@ -267,6 +330,7 @@ export async function verifyUIKit(wasm) {
     assert.equal(result.value, 42);
 
     await verifyServices(guest, objc);
+    await verifyGameKitAndDispatch(guest, objc);
   } finally {
     guest.close();
   }

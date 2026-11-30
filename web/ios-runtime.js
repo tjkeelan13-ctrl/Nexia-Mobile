@@ -1,6 +1,11 @@
 import { openIosBundle } from './package.js';
 import { createGameAudio } from './game-audio.js';
 
+const playableBuilds = {
+  'cartoon-wars-1': { id: 'Cartoon-Wars', build: '1.1.4' },
+  'cartoon-wars-2': { id: 'CW2', build: '111' },
+};
+
 export function drawableScale(viewport, pixelRatio) {
   const density = Math.min(viewport.width / 480, viewport.height / 320) * pixelRatio;
   return Number.isFinite(density) ? Math.max(1, Math.min(3, Math.ceil(density))) : 1;
@@ -11,7 +16,8 @@ export async function isPlayableIpa(file) {
     const { parseBundlePlist } = await import('./engine/plist.mjs');
     const bundle = await openIosBundle(file);
     const info = parseBundlePlist(await bundle.read('Info.plist'));
-    return info.CFBundleIdentifier === 'Cartoon-Wars' && info.CFBundleVersion === '1.1.4' &&
+    const playable = playableBuilds[bundle.game];
+    return info.CFBundleIdentifier === playable?.id && String(info.CFBundleVersion) === playable?.build &&
       info.NSMainNibFile === 'MainWindow' && bundle.has('MainWindow.nib');
   } catch {
     return false;

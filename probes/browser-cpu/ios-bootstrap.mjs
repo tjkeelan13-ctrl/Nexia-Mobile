@@ -4,8 +4,10 @@ import { bindEagl } from './eagl.mjs';
 import { MissingGuestService } from './guest.mjs';
 import { bindIosAlerts } from './ios-alerts.mjs';
 import { bindIosAudio } from './ios-audio.mjs';
+import { bindIosBlocks } from './ios-blocks.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
+import { bindIosGameKit } from './ios-gamekit.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
 import { bindIosStoreKit } from './ios-storekit.mjs';
 import { bindIosText } from './ios-text.mjs';
@@ -33,6 +35,8 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   const graphics = bindEagl(guest, objc, host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
+  const blocks = bindIosBlocks(guest, objc);
+  const drainGameKit = bindIosGameKit(objc, blocks);
   const drainStoreKit = bindIosStoreKit(objc);
   const upgradeCheckpoint = autoUpgrade ? bindUpgradeCheckpoint(guest) : undefined;
   const canary = objc.allocate(4);
@@ -66,7 +70,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
           objc.release(previous);
         }
       });
-      return objc.resolve(name) ?? native(name) ?? files(name) ?? coreGraphics(name) ?? audio.resolve(name) ??
+      return objc.resolve(name) ?? blocks.resolve(name) ?? native(name) ?? files(name) ?? coreGraphics(name) ?? audio.resolve(name) ??
         graphics.resolve(name);
     },
     async launch() {
@@ -86,6 +90,10 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             }
             const store = await drainStoreKit();
             if (store) return store;
+            const gameKit = await drainGameKit();
+            if (gameKit) return gameKit;
+            const dispatch = await blocks.drain();
+            if (dispatch) return dispatch;
             const choice = await alerts.drain();
             if (choice) return choice;
             for (const event of (host.input?.() ?? []).slice(0, 32)) {

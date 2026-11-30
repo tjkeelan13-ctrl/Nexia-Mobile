@@ -11,7 +11,8 @@ const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'game-icon.js', 'in
   ...games.flatMap((number) => iconSizes.map((size) => `cartoon-wars-${number}-${size}.png`)),
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
 const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'cartoon-wars-save.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
-  'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs', 'ios-files.mjs', 'ios-native.mjs', 'ios-png.mjs',
+  'gsm-wave.mjs', 'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-blocks.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs',
+  'ios-files.mjs', 'ios-gamekit.mjs', 'ios-native.mjs', 'ios-png.mjs',
   'ios-run-loop.mjs', 'ios-storekit.mjs', 'ios-text.mjs',
   'ios-touches.mjs', 'ios-tree.mjs', 'mach-o.mjs', 'nib.mjs', 'objc.mjs',
   'plist.mjs', 'uikit-boot.mjs'];
@@ -30,6 +31,12 @@ if (process.env.NEXIA_ENGINE_WASM_FILE) {
   for (const name of engine) {
     if (!source.has('engine/' + name)) source.set('engine/' + name, await readFile(new URL(name, probe), 'utf8'));
   }
+  const codec = new URL('../node_modules/@audio/decode-gsm/', import.meta.url);
+  const decoder = await readFile(new URL('decode-gsm.js', codec), 'utf8');
+  const notice = await readFile(new URL('LICENSE', codec), 'utf8');
+  source.set('engine/decode-gsm.mjs', `/*\n${notice}\n*/\n` + decoder.replace('./src/gsm.wasm.js', './gsm-wasm.mjs'));
+  source.set('engine/gsm-wasm.mjs', await readFile(new URL('src/gsm.wasm.js', codec), 'utf8'));
+  source.set('engine/gsm-wave.mjs', source.get('engine/gsm-wave.mjs').replace('@audio/decode-gsm', './decode-gsm.mjs'));
   source.set('engine/runtime.wasm', runtime);
   source.set('index.html', source.get('index.html').replace('name="engine-probe" content="disabled"',
     'name="engine-probe" content="enabled"'));

@@ -2,13 +2,12 @@
 // capability check and deliver the original request failure callbacks.
 export function bindIosStoreKit(objc) {
   const queue = objc.newObject(objc.hostClass('SKPaymentQueue'), { immortal: true });
-  const error = objc.newObject(objc.hostClass('NSError'), { immortal: true });
+  const error = objc.newObject(objc.hostClass('NSError'), {
+    immortal: true, domain: 'SKErrorDomain', code: 4, description: 'Purchases are unavailable in this browser.',
+  });
   const pending = new Set();
   const observers = new Set();
   let restoring = false;
-  objc.on('NSError', '-localizedDescription', () => objc.stringObject('Purchases are unavailable in this browser.'));
-  objc.on('NSError', '-domain', () => objc.stringObject('SKErrorDomain'));
-  objc.on('NSError', '-code', () => 4); // SKErrorPaymentNotAllowed
 
   objc.on('SKPaymentQueue', '+defaultQueue', () => queue);
   objc.on('SKPaymentQueue', '+canMakePayments', () => 0);

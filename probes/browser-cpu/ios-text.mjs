@@ -169,6 +169,25 @@ export function bindIosText(guest, objc) {
   });
   objc.on('NSString', '-isEqualToString:', (receiver, other) =>
     Number(Boolean(other) && objc.readString(receiver) === objc.readString(other)));
+  objc.on('NSString', '-compare:options:', (receiver, other, options) => {
+    const caseInsensitive = 1, literal = 2, numeric = 64;
+    if (options & ~(caseInsensitive | literal | numeric)) throw new MissingGuestService('NSString comparison options');
+    let left = objc.readString(receiver);
+    let right = objc.readString(other);
+    if (options & numeric) {
+      return Math.sign(new Intl.Collator('en', { numeric: true, sensitivity: options & caseInsensitive ? 'accent' : 'variant' })
+        .compare(left, right));
+    }
+    if (options & caseInsensitive) {
+      left = left.toLowerCase();
+      right = right.toLowerCase();
+    }
+    if (!(options & literal)) {
+      left = left.normalize('NFC');
+      right = right.normalize('NFC');
+    }
+    return left < right ? -1 : Number(left > right);
+  });
   objc.on('NSString', '-stringByAddingPercentEscapesUsingEncoding:', (receiver, encoding) => {
     const original = objc.readString(receiver);
     if ((encoding === 1 && /[^\x00-\x7f]/.test(original)) || ![1, 4].includes(encoding)) return 0;

@@ -14,5 +14,8 @@
   },
   "devDependencies": {
     "playwright": "^1.65.1"
+  },
+  "dependencies": {
+    "@audio/decode-gsm": "0.1.0"
   }
 }
