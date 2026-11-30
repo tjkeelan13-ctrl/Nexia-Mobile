@@ -7,6 +7,7 @@ import { parseElf, runLinkedAndroid } from './elf32.mjs';
 import { createGuest } from './guest.mjs';
 import { bindIosBootstrap } from './ios-bootstrap.mjs';
 import { parseExecutable } from './mach-o.mjs';
+import { verifyUIKit } from './verify-uikit.mjs';
 
 function elfFixture() {
   const bytes = Buffer.alloc(1024);
@@ -42,6 +43,7 @@ function elfFixture() {
 }
 
 export async function verifyBoot(wasm) {
+  verifyUIKit(wasm);
   const image = parseExecutable(await readIosExecutable(new Blob([linkedIpaFixture()])));
   const ios = runLinkedIos(wasm, image, bindIosBootstrap);
   assert.equal(ios.bindings, 1);

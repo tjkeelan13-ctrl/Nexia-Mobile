@@ -6,11 +6,23 @@ const STACK_TOP = 0xfffffff0;
 const HOST_BASE = 0x70000000;
 const HOST_SIZE = 64 * 1024;
 const THUNK_SIZE = 8;
+const tailCall = Symbol('guest method');
+const registerResult = Symbol('guest result registers');
 
 export class MissingGuestService extends Error {
   constructor(service) {
     super(service);
   }
+}
+
+export function dispatchGuest(address, args = []) {
+  return { [tailCall]: address, args };
+}
+
+export function doubleResult(value) {
+  const words = new DataView(new ArrayBuffer(8));
+  words.setFloat64(0, value, true);
+  return { [registerResult]: [words.getUint32(0, true), words.getUint32(4, true)] };
 }
 
 export function createGuest(wasm, segments) {
@@ -92,15 +104,37 @@ export function createGuest(wasm, segments) {
       if (!svc.handler) return { stop: 'missing-service', service: svc.name, pc };
       try {
         const value = svc.handler([register(0), register(1), register(2), register(3)], register(13));
-        wasm.set_guest_register(0, value ?? 0);
+        cpsr = wasm.get_guest_cpsr();
+        if (value?.[tailCall]) {
+          const address = value[tailCall];
+          value.args.forEach((argument, index) => wasm.set_guest_register(index, argument));
+          wasm.set_guest_register(15, (address & 0xfffffffe) >>> 0);
+          cpsr = (cpsr & ~THUMB) | ((address & 1) ? THUMB : 0);
+        } else if (value?.[registerResult]) {
+          value[registerResult].forEach((word, i) => wasm.set_guest_register(i, word));
+        } else {
+          wasm.set_guest_register(0, value ?? 0);
+        }
       } catch (error) {
         if (!(error instanceof MissingGuestService)) throw error;
         return { stop: 'missing-service', service: error.message, pc };
       }
-      cpsr = wasm.get_guest_cpsr();
     }
     return { stop: 'execution-budget', pc: register(15) };
   }
 
-  return { map, bytes, string, readWord, writeWord, hostFunction, call, close: () => wasm.reset_guest() };
+  function callFromHost(entry, args, stack) {
+    if (!wasm.push_guest_frame()) throw new MissingGuestService('Guest callback depth');
+    try {
+      const registers = [];
+      registers[13] = stack;
+      const result = call(entry, args, 0x10, registers);
+      if (result.stop !== 'return') throw new MissingGuestService(result.service ?? 'Guest callback ' + result.stop);
+      return result.value;
+    } finally {
+      wasm.pop_guest_frame();
+    }
+  }
+
+  return { map, bytes, string, readWord, writeWord, hostFunction, call, callFromHost, close: () => wasm.reset_guest() };
 }

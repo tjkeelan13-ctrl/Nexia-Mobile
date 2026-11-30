@@ -241,11 +241,21 @@ async function checkedMember(file, zip, name, minimum = 1) {
   return contents;
 }
 
-export async function readIosExecutable(file) {
+export async function openIosBundle(file) {
   requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
   const zip = await directory(file);
   requireZip(zip.entries.has(IPA_APP + 'Info.plist'), 'unsupported-package');
-  return checkedMember(file, zip, IPA_APP + 'Cartoon-Wars', 28);
+  return {
+    read(name, minimum = 1) {
+      requireZip(typeof name === 'string' && name.split('/').every((part) =>
+        part && part !== '.' && part !== '..' && !part.includes('\\')), 'unsupported-package');
+      return checkedMember(file, zip, IPA_APP + name, minimum);
+    },
+  };
+}
+
+export async function readIosExecutable(file) {
+  return (await openIosBundle(file)).read('Cartoon-Wars', 28);
 }
 
 export async function readAndroidEngine(file) {

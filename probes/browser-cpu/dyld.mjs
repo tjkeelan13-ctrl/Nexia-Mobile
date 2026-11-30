@@ -118,7 +118,8 @@ export function runLinkedIos(wasm, image, bindServices = () => () => undefined) 
   if (!image.dyld) throw new Error('Mach-O image has no compressed dyld fixups');
   const guest = createGuest(wasm, image.segments);
   try {
-    const resolve = bindServices(guest, image);
+    const binding = bindServices(guest, image);
+    const resolve = binding.resolve ?? binding;
     // The executable is mapped at its preferred address, so the validated rebase slide is zero.
     const relocations = visitFixups(image.dyld.rebase, image.regions, 'rebase', () => {});
     let bindings = 0;
@@ -131,7 +132,8 @@ export function runLinkedIos(wasm, image, bindServices = () => () => undefined) 
       });
     }
     const boot = guest.call(image.registers[15], [], image.cpsr | 0x10, image.registers);
-    return { relocations, bindings, dependencies: image.libraries.length, boot };
+    const launch = boot.service === '_UIApplicationMain' ? binding.launch?.() : undefined;
+    return { relocations, bindings, dependencies: image.libraries.length, boot, ...(launch && { launch }) };
   } finally {
     guest.close();
   }

@@ -4,7 +4,7 @@ const EVENTS = new Set([
   'missing-zip-directory', 'truncated-ios-executable', 'unsupported-package', 'unsupported-engine',
   'package-store-failed', 'package-removed', 'offline-ready', 'offline-unavailable',
   'engine-unavailable', 'engine-started', 'engine-failed', 'save-failed',
-  'engine-ios-uikit', 'engine-ios-stopped', 'engine-android-jni-ready',
+  'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-stopped', 'engine-android-jni-ready',
   'engine-android-stopped', 'engine-probe-error',
 ]);
 

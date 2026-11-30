@@ -75,6 +75,14 @@ struct GuestProbe {
     supervisor_call: u32,
     cpu: Option<Box<Cpu>>,
     cpsr: u32,
+    frames: Vec<GuestFrame>,
+}
+
+struct GuestFrame {
+    registers: [u32; 16],
+    supervisor_call: u32,
+    cpu: Option<Box<Cpu>>,
+    cpsr: u32,
 }
 
 impl GuestMem for GuestProbe {
@@ -154,6 +162,34 @@ pub extern "C" fn get_supervisor_call() -> u32 {
 #[no_mangle]
 pub extern "C" fn get_guest_cpsr() -> u32 {
     GUEST.with_borrow(|guest| guest.cpsr)
+}
+
+#[no_mangle]
+pub extern "C" fn push_guest_frame() -> bool {
+    GUEST.with_borrow_mut(|guest| {
+        if guest.frames.len() >= 16 {
+            return false;
+        }
+        let frame = GuestFrame {
+            registers: guest.registers,
+            supervisor_call: guest.supervisor_call,
+            cpsr: guest.cpsr,
+            cpu: guest.cpu.take(),
+        };
+        guest.frames.push(frame);
+        true
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn pop_guest_frame() {
+    GUEST.with_borrow_mut(|guest| {
+        let frame = guest.frames.pop().expect("guest call frame");
+        guest.registers = frame.registers;
+        guest.supervisor_call = frame.supervisor_call;
+        guest.cpsr = frame.cpsr;
+        guest.cpu = frame.cpu;
+    });
 }
 
 #[no_mangle]

@@ -31,7 +31,9 @@ cargo build --release --locked
 
 [Hardware test 001](iphone-test-001.md) confirmed APK import and launcher diagnostics. [Hardware test 002](iphone-test-002.md) confirmed IPA import. Both reports recorded `engine-unavailable`.
 
-The [WebAssembly startup check](../probes/browser-cpu/README.md) runs the original iOS engine first. It maps the ARM32 Mach-O image at its preferred address and processes the rebases and eager, weak, and lazy bindings. The verified 1.1.4 executable advanced through 1,820 rebases, 395 bindings, and autorelease-pool creation to `UIApplicationMain`. UIKit lifecycle, application windows, rendering, audio, and input are still needed to reach the game menus.
+The [WebAssembly startup check](../probes/browser-cpu/README.md) runs the original iOS engine first. The 1.1.4 executable advanced through 1,820 rebases, 395 bindings, and autorelease-pool creation to `UIApplicationMain`. The compatibility layer reads the package's main UIKit archive, resolves its Objective-C classes, and dispatches into the original game view's initializer.
+
+Automated WebKit execution on the page created the original engine's EAGL context through WebGL and continued to `+[UIFont fontWithName:size:]`. The offline worker executed the game's view initializer and stopped before graphics was ready in that test environment. The browser still needs UIKit font and text services, drawing and presentation, the run loop, audio, and touch event delivery before gameplay. The first rendered frame and physical iPhone startup remain unverified for this build.
 
 The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF image. The first native initializer still faults. The JavaVM and JNI bootstrap, DEX class lookup, and a complete synthetic initializer pass automated checks. The original APK has yet to reach `JNI_OnLoad`.
 

@@ -30,6 +30,8 @@ let engineCheckStatus;
 
 const engineCheckMessages = {
   'engine-ios-uikit': 'Original iOS code reached UIKit startup. Gameplay is unavailable in this build.',
+  'engine-ios-nib': 'The original game started initializing its bundled UIKit view.',
+  'engine-ios-graphics': 'The original game created its OpenGL ES context. Gameplay is still in development.',
   'engine-ios-stopped': 'Original iOS code stopped before UIKit startup.',
   'engine-android-jni-ready': 'The original Android engine returned from JNI startup. Gameplay is unavailable in this build.',
   'engine-android-stopped': 'The original Android engine stopped during native startup.',

@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { verifyBoot } from './verify-boot.mjs';
-import { bindIosBootstrap } from './ios-bootstrap.mjs';
-import { runLinkedIos } from './dyld.mjs';
+import { runIosBundle } from './ios-bootstrap.mjs';
 import { bindAndroidBootstrap, dexHasClass } from './android-bootstrap.mjs';
 import { parseElf, runLinkedAndroid } from './elf32.mjs';
 
@@ -12,7 +11,7 @@ assert.equal(instance.exports.probe_arm(), 42);
 assert.equal(instance.exports.probe_thumb(), 42);
 console.log('ARM and Thumb arithmetic and supervisor-call handling passed in WebAssembly.');
 
-const { readAndroidEngine, readIosExecutable } = await import('../../web/package.js');
+const { openIosBundle, readAndroidEngine, readIosExecutable } = await import('../../web/package.js');
 const { makeZip } = await import('../../tests/fixtures.mjs');
 const { parseExecutable, probeImage } = await import('./mach-o.mjs');
 
@@ -75,14 +74,13 @@ await assert.rejects(() => readIosExecutable(new Blob([badArchive])), { code: 'i
 
 console.log('Mach-O mapping, ARM and Thumb entry, memory budget and archive validation passed.');
 await verifyBoot(instance.exports);
-console.log('Engine linking, guest dispatch and JNI bootstrap tests passed.');
+console.log('Engine linking, guest dispatch, UIKit archive and launch, and JNI bootstrap tests passed.');
 
 if (process.argv[2]) {
   assert.equal(process.argv.length, 4);
   const localFile = new Blob([await readFile(process.argv[3])]);
   if (process.argv[2] === '--ipa') {
-    const image = parseExecutable(await readIosExecutable(localFile));
-    const result = runLinkedIos(instance.exports, image, bindIosBootstrap);
+    const result = await runIosBundle(instance.exports, await openIosBundle(localFile));
     console.log(JSON.stringify(result));
   } else {
     assert.equal(process.argv[2], '--apk');

@@ -145,8 +145,16 @@ export function linkedIpaFixture() {
   binding.copy(bytes, 272);
   word(256, 0xe59fc000); // ldr ip, [pc]
   word(260, 0xe12fff1c); // bx ip
+  const info = Buffer.alloc(42);
+  info.write('bplist00');
+  info[8] = 0xd0; // Empty dictionary
+  info[9] = 8; // Object offset table
+  info[16] = 1;
+  info[17] = 1;
+  info.writeUInt32BE(1, 22);
+  info.writeUInt32BE(9, 38);
   return makeZip([
-    [iosRoot + 'Info.plist', Buffer.from('generated fixture')],
+    [iosRoot + 'Info.plist', info],
     [iosRoot + 'Cartoon-Wars', bytes],
   ]);
 }

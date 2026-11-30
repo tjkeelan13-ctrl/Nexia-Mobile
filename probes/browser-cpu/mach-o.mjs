@@ -42,6 +42,7 @@ export function parseExecutable(bytes) {
   const segments = [];
   const regions = [];
   const libraries = [];
+  let classList;
   let dyld;
   let registers;
   let cpsr;
@@ -69,6 +70,15 @@ export function parseExecutable(bytes) {
           address, length, writable: Boolean(permissions & 2), executable: Boolean(permissions & 4),
           contents: new Uint8Array(view.buffer, view.byteOffset + fileOffset, fileLength),
         });
+        for (let section = offset + 56; section < offset + size; section += 68) {
+          const name = new Uint8Array(view.buffer, view.byteOffset + section, 16);
+          if (utf8.decode(name.subarray(0, name.indexOf(0) < 0 ? 16 : name.indexOf(0))) !== '__objc_classlist') continue;
+          const from = word(section + 32);
+          const bytes = word(section + 36);
+          requireImage(!classList && bytes % 4 === 0 && bytes <= 16384 && from >= address &&
+            from + bytes <= address + fileLength, 'Invalid Objective-C class list');
+          classList = { address: from, count: bytes / 4 };
+        }
       }
     } else if (cmd === 5) {
       requireImage(size === 84 && word(offset + 8) === 1 && word(offset + 12) === 17 && !registers,
@@ -107,7 +117,7 @@ export function parseExecutable(bytes) {
   'ARM entry is outside its executable segment');
   if (registers[15] & 1) cpsr |= 32;
   registers[15] = entry;
-  return { segments, registers, cpsr, libraries, regions, dyld };
+  return { segments, registers, cpsr, libraries, regions, dyld, classList };
 }
 
 const STOP = ['budget', 'supervisor-call', 'memory-fault', 'undefined-instruction', 'breakpoint'];
