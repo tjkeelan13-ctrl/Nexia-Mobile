@@ -112,9 +112,11 @@ export function bindIosRunLoop(guest, objc, { frameClock } = {}) {
       let callbacks = 0;
       while (!signal?.aborted && (live || (callbacks < ticks && (timers.size || threads.length)))) {
         const event = await drainInput?.();
+        objc.drainAutoreleased();
         if (event) return { ...event, callbacks };
         if (signal?.aborted) break;
         const background = await drainThread();
+        objc.drainAutoreleased();
         if (background) return { ...background, callbacks };
         if (signal?.aborted) break;
         if (!timers.size || paused?.()) {
@@ -139,6 +141,7 @@ export function bindIosRunLoop(guest, objc, { frameClock } = {}) {
         }
         timer.lastFired = now;
         const result = await objc.invoke(timer.target, timer.selector, handle);
+        objc.drainAutoreleased();
         if (!timer.repeats) invalidate(handle);
         callbacks++;
         if (result.stop !== 'return') return { ...result, callbacks };

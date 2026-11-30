@@ -17,15 +17,17 @@ const PHASES = new Set(['entry', 'native-initializer', 'jni', 'uikit', 'nib-allo
 const STOPS = new Set(['return', 'missing-service', 'memory-fault', 'undefined-instruction',
   'breakpoint', 'guest-supervisor-call', 'execution-budget', 'graphics-failure', 'probe-error', 'host-error', 'cancelled']);
 const SERVICE = /^(?:Objective-C (?:structure )?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$:]*|(?:_+|pthread_|AAsset)[A-Za-z0-9_$]+|(?:UIKit|WebGL|OpenGL|EAGL|Core Graphics|NSString|Guest|iOS|Audio|Android|JNI|JavaVM) [A-Za-z0-9 -]+)$/;
+const SAFE_SERVICE_NAMES = new Set(['Objective-C object heap', 'Objective-C class metadata', 'Objective-C metadata table format']);
 const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
   'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices',
-  'relocations', 'initializers', 'completed', 'jniVersion', 'allocationBytes'];
+  'relocations', 'initializers', 'completed', 'jniVersion', 'allocationBytes', 'objcHeapBytes', 'objcLiveObjects'];
 
 function eventRecord(code, at, input) {
   const entry = { code, at };
   if (!ENGINE_EVENTS.has(code) || !input || !STOPS.has(input.stop) || !PHASES.has(input.phase)) return entry;
   const engine = { phase: input.phase, stop: input.stop };
-  if (typeof input.service === 'string' && input.service.length <= 128 && SERVICE.test(input.service)) {
+  if (typeof input.service === 'string' && input.service.length <= 128 &&
+      (SAFE_SERVICE_NAMES.has(input.service) || SERVICE.test(input.service))) {
     engine.service = input.service;
   }
   if (input.mode === 'arm' || input.mode === 'thumb') engine.mode = input.mode;

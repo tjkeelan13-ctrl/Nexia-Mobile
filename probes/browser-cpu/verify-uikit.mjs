@@ -270,6 +270,30 @@ async function verifyServices(guest, objc) {
     { receiver: rendererView, x: 80, y: 54, contacts: [1] },
     { receiver: rendererView, x: 83, y: 56, contacts: [3] },
   ]);
+
+  objc.drainAutoreleased();
+  const dateClass = objc.hostClass('NSDate');
+  const setClass = objc.hostClass('NSSet');
+  const makeDate = objc.cString('date');
+  const allObjects = objc.cString('allObjects');
+  const baseline = objc.objects.size;
+  const retained = guest.call(objc.message, [dateClass, makeDate]).value;
+  objc.retain(retained);
+  objc.drainAutoreleased();
+  assert.equal(objc.objects.get(retained).references, 1);
+  objc.release(retained);
+
+  const initialHeap = objc.heapBytes;
+  for (let index = 0; index < 70000; index++) {
+    const date = guest.call(objc.message, [dateClass, makeDate]).value;
+    const set = objc.newObject(setClass, { items: [date] });
+    const array = guest.call(objc.message, [set, allObjects]).value;
+    if (!array) assert.fail('The touch array could not be allocated');
+    objc.release(set);
+    objc.drainAutoreleased();
+  }
+  assert.equal(objc.objects.size, baseline);
+  assert.ok(objc.heapBytes - initialHeap <= 64, 'Transient UIKit objects should reuse the same heap slots');
 }
 
 async function verifyGameKitAndDispatch(guest, objc) {

@@ -36,6 +36,7 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   let next = HEAP;
   const objects = new Map();
   const reusable = new Map();
+  let autoreleased = [];
   const classes = new Map();
   const classNames = new Map();
   const selectors = new Map();
@@ -53,8 +54,11 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
 
   function allocate(bytes) {
     const address = next;
-    next += Math.max(8, Math.ceil(bytes / 8) * 8);
-    if (next > HEAP + HEAP_SIZE) throw new MissingGuestService('Objective-C object heap');
+    const length = Math.max(8, Math.ceil(bytes / 8) * 8);
+    if (next + length > HEAP + HEAP_SIZE) {
+      throw new MissingGuestService('Objective-C object heap', { allocationBytes: length });
+    }
+    next += length;
     return address;
   }
 
@@ -230,6 +234,21 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
     return 0;
   }
 
+  function autorelease(receiver) {
+    const object = objects.get(receiver);
+    if (object && !object.immortal) autoreleased.push([receiver, object]);
+    return receiver;
+  }
+
+  function drainAutoreleased() {
+    if (!autoreleased.length) return;
+    const pending = autoreleased;
+    autoreleased = [];
+    for (const [receiver, object] of pending) {
+      if (objects.get(receiver) === object) release(receiver);
+    }
+  }
+
   function send(args, stack, superMode) {
     let [receiver, selector, a, b] = args;
     let start;
@@ -365,9 +384,10 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
     if (property === 'NSLocaleCountryCode') return stringObject(locale.region ?? locale.maximize().region);
     return 0;
   });
-  on('NSDate', '+date', (receiver) => newObject(receiver, { unixSeconds: Date.now() / 1000 }));
-  on('NSDate', '+distantPast', (receiver) => newObject(receiver, { unixSeconds: -62135596800 }));
-  on('NSDate', '+distantFuture', (receiver) => newObject(receiver, { unixSeconds: 64092211200 }));
+  const date = (receiver, unixSeconds) => autorelease(newObject(receiver, { unixSeconds }));
+  on('NSDate', '+date', (receiver) => date(receiver, Date.now() / 1000));
+  on('NSDate', '+distantPast', (receiver) => date(receiver, -62135596800));
+  on('NSDate', '+distantFuture', (receiver) => date(receiver, 64092211200));
   on('NSDate', '-timeIntervalSince1970', (receiver) => doubleResult(objects.get(receiver).unixSeconds));
   on('NSDate', '-timeIntervalSinceReferenceDate', (receiver) =>
     doubleResult(objects.get(receiver).unixSeconds - 978307200 - referenceDateOffset()));
@@ -526,7 +546,8 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
 
   return {
     allocate, loadClasses, classAt, hostClass, classNames, newObject, objects, cString, stringObject, readString,
-    on, find, invoke, retain, release, message,
+    on, find, invoke, retain, release, autorelease, drainAutoreleased, message,
+    get heapBytes() { return next - HEAP; },
     hostMethod: (address) => hostImplementationOwners.get(address),
     onStructure(name, selector, fn) { structures.set(name + '-' + selector, fn); },
     resolve(name) {

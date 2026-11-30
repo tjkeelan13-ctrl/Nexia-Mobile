@@ -61,6 +61,8 @@ The game surface suppresses WebKit selection, context callouts and browser zoom 
 
 The iOS run loop delivers queued touches before the next timer callback and yields to WebKit when a callback runs long. Cartoon Wars 1 advances its simulation by the original timer interval when WebKit misses a frame during a pause or stall. In WebKit, resuming after a multi-second pause or a 600 ms browser stall advanced the engine clock by about 59 ms.
 
+The bridge releases temporary date objects and touch arrays at run-loop boundaries. Before the fix, both kinds of objects accumulated across frames and taps. An accelerated exhaustion test reproduced the missing-service stop from the long Cartoon Wars 1 session. A 70,000-cycle regression test now checks that the temporary objects reuse guest heap space. Diagnostic exports identify guest object heap exhaustion and include allocation size and object counts.
+
 The text bridge measures and draws the font requested by the original engine using shared line layout, alignment, and clipping. It preserves glyph coverage when transferring grayscale and alpha-only bitmaps. Existing artwork textures come from the imported package. The original Ranking request can hand off its link after a user confirmation. The Store menu uses the browser's unavailable-payment capability, with StoreKit failures delivered to the guest.
 
 ## Automated gameplay verification

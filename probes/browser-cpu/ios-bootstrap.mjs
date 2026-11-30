@@ -68,6 +68,12 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
     _UIApplicationWillTerminateNotification: 'UIApplicationWillTerminateNotification',
   };
   const unavailableKeychain = new Set(['_SecItemAdd', '_SecItemCopyMatching', '_SecItemUpdate', '_SecItemDelete']);
+  function report(result) {
+    return { ...result, graphics: graphics.ready, frames: graphics.frames, textures: graphics.textures,
+      drawCalls: graphics.drawCalls, framebufferStatus: graphics.framebufferStatus,
+      audioDecoded: audio.decoded, audioRequested: audio.requested,
+      objcHeapBytes: objc.heapBytes, objcLiveObjects: objc.objects.size };
+  }
   return {
     close: graphics.close,
     prepare: objc.loadClasses,
@@ -114,10 +120,12 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
     },
     async launch() {
       if (!startup) return undefined;
+      let phase = 'uikit';
       try {
         const ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify);
         let result = await ui.launch();
         if (result.stop === 'return' && result.phase === 'delegate') {
+          phase = 'run-loop';
           result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
             const upgrade = await upgradeCheckpoint?.();
             if (upgrade) return upgrade;
@@ -145,12 +153,10 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             }
           } }), phase: 'run-loop', initialized: result.initialized };
         }
-        return { ...result, graphics: graphics.ready, frames: graphics.frames, textures: graphics.textures,
-          drawCalls: graphics.drawCalls,
-          framebufferStatus: graphics.framebufferStatus, audioDecoded: audio.decoded, audioRequested: audio.requested };
+        return report(result);
       } catch (error) {
         if (!(error instanceof MissingGuestService)) throw error;
-        return { stop: 'missing-service', service: error.message, phase: 'uikit', ...error.details };
+        return report({ stop: 'missing-service', service: error.message, phase, ...error.details });
       }
     },
   };

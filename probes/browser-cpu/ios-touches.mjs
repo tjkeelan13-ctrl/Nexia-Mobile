@@ -23,8 +23,12 @@ export function bindIosTouches(guest, objc) {
     return objc.newObject(receiver, { items: Array.from(items) });
   });
   objc.on('NSSet', '-count', (set) => objects.get(set).items.length);
-  objc.on('NSSet', '-allObjects', (set) =>
-    objc.newObject(objc.hostClass('NSArray'), { items: objects.get(set).items }));
+  objc.on('NSSet', '-allObjects', (set) => {
+    const items = objects.get(set).items.map(objc.retain);
+    return objc.autorelease(objc.newObject(objc.hostClass('NSArray'), {
+      items, dispose: () => items.forEach((item) => objc.release(item)),
+    }));
+  });
   objc.on('UIEvent', '-allTouches', (event) => objects.get(event).touches);
   objc.on('UITouch', '-phase', (touch) => objects.get(touch).phase);
   objc.on('UITouch', '-view', (touch) => objects.get(touch).target);

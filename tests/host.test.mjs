@@ -26,6 +26,7 @@ test('processes queued input before a late iOS game tick and skips the stalled s
     newObject: () => 1,
     retain() {},
     release() {},
+    drainAutoreleased() {},
     invoke() {
       order.push('timer');
       if (++ticks === 1) {
@@ -187,6 +188,10 @@ test('keeps structured engine failures and removes guest data from diagnostics',
     phase: 'native-initializer', stop: 'undefined-instruction', mode: 'thumb',
     instructionWidth: 16, instruction: 0xde00, pc: 8192, service: '/PRIVATE',
   });
+  diagnostics.add('engine-failed', {
+    phase: 'run-loop', stop: 'missing-service', service: 'Objective-C object heap',
+    objcHeapBytes: 524288, objcLiveObjects: 64000, allocationBytes: 8,
+  });
   const { events } = diagnostics.export({ build: 'test' });
   assert.deepEqual(events[0].engine, {
     phase: 'nib-initialization', stop: 'missing-service', service: 'Objective-C NSString.initWithFormat:', pc: 4096,
@@ -194,6 +199,10 @@ test('keeps structured engine failures and removes guest data from diagnostics',
   assert.deepEqual(events[1].engine, {
     phase: 'native-initializer', stop: 'undefined-instruction', mode: 'thumb',
     instructionWidth: 16, pc: 8192, instruction: 0xde00,
+  });
+  assert.deepEqual(events[2].engine, {
+    phase: 'run-loop', stop: 'missing-service', service: 'Objective-C object heap',
+    objcHeapBytes: 524288, objcLiveObjects: 64000, allocationBytes: 8,
   });
   assert.ok(!JSON.stringify(events).includes('PRIVATE'));
 });
