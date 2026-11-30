@@ -94,8 +94,28 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
   });
 });
 
-test('uses each privately imported icon on a distinct cached Home Screen install page', async (t) => {
+test('provides per-game share and install icons before import and keeps private previews offline', async (t) => {
   await withLauncher(t, async ({ page, context, url }) => {
+    const artwork = [];
+    for (const number of [1, 2]) {
+      await page.getByRole('link', { name: `Cartoon Wars ${number} install page` }).click();
+      await page.getByRole('heading', { level: 1, name: `Cartoon Wars ${number}` }).waitFor();
+      assert.equal(await page.locator('#game-icon').isVisible(), false);
+      const icon = await page.locator('link[rel=apple-touch-icon]').getAttribute('href');
+      const share = await page.locator('meta[property="og:image"]').getAttribute('content');
+      assert.match(icon, /^https:\/\/is4-ssl\.mzstatic\.com\/.+\/180x180bb\.png$/);
+      assert.equal(share, icon.replace('180x180', '512x512'));
+      assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), icon);
+      assert.equal(await page.locator('meta[property="og:title"]').getAttribute('content'), `Cartoon Wars ${number}`);
+      const response = await page.request.get(page.url());
+      const html = await response.text();
+      assert.ok(html.includes(`<link rel="apple-touch-icon" sizes="180x180" href="${icon}">`));
+      assert.ok(html.includes(`<meta property="og:image" content="${share}">`));
+      artwork.push({ icon, share });
+      await page.getByRole('link', { name: 'All games' }).click();
+    }
+    assert.notEqual(artwork[0].icon, artwork[1].icon);
+
     async function icon(color) {
       const payload = await page.evaluate((color) => {
         const canvas = document.createElement('canvas');
@@ -132,14 +152,20 @@ test('uses each privately imported icon on a distinct cached Home Screen install
         return [img.naturalWidth, img.naturalHeight];
       }), [180, 180]);
       assert.equal(await page.locator('#game-icon').getAttribute('src'), data);
-      assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), data);
-      assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), data);
+      const { icon, share } = artwork[number - 1];
+      assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), icon);
+      assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), icon);
+      assert.equal(await page.locator('meta[property="og:image"]').getAttribute('content'), share);
       assert.equal(await page.getByRole('link', { name: 'Save game icon' }).getAttribute('download'), `${name}-icon.png`);
       const config = await page.evaluate(async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json());
       assert.equal(config.id, `./${name}.html`);
       assert.equal(config.start_url, config.id);
       assert.equal(config.name, `Cartoon Wars ${number}`);
       assert.equal(config.display, 'fullscreen');
+      assert.deepEqual(config.icons, [
+        { src: icon, sizes: '180x180', type: 'image/png' },
+        { src: share, sizes: '512x512', type: 'image/png' },
+      ]);
     }
     await setPackage(first);
     await page.getByText('Choose a Cartoon Wars 2 IPA for this Home Screen app.').waitFor();

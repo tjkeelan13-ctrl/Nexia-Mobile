@@ -28,7 +28,7 @@ if (installed) {
   playScreen.dataset.installed = '';
   element('install-help').textContent = 'Import your IPA once. Nexia will reopen it automatically.';
 } else if (profile) {
-  element('install-help').textContent = 'Import the IPA to show its original icon. In Safari, choose Add to Home Screen and enable Open as Web App.';
+  element('install-help').textContent = 'In Safari, choose Add to Home Screen and enable Open as Web App.';
 }
 
 const messages = {
@@ -95,16 +95,13 @@ async function updateGameIcon() {
   iconPackageId = id;
   const preview = element('game-icon');
   const download = element('save-game-icon');
-  const touchIcon = document.querySelector('link[rel=apple-touch-icon]');
-  const browserIcon = document.querySelector('link[rel=icon]');
   preview.hidden = download.hidden = true;
   preview.removeAttribute('src');
   download.removeAttribute('href');
-  touchIcon.href = browserIcon.href = './icon-180.png';
   if (selected?.metadata.kind !== 'ipa') return;
   const icon = await readGameIcon(selected.file).catch(() => undefined);
   if (!icon || iconPackageId !== id) return;
-  preview.src = download.href = touchIcon.href = browserIcon.href = icon;
+  preview.src = download.href = icon;
   download.download = `${selected.metadata.game ?? 'cartoon-wars-1'}-icon.png`;
   preview.hidden = download.hidden = false;
 }
