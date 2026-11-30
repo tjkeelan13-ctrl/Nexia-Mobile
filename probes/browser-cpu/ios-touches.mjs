@@ -11,6 +11,8 @@ export function bindIosTouches(guest, objc) {
   const mutation = objc.allocate(4);
   const objects = objc.objects;
 
+  objc.on('UIView', '-isMultipleTouchEnabled', (receiver) => Number(Boolean(objects.get(receiver).multitouch)));
+
   objc.on('NSSet', '+setWithObjects:', (receiver, first, second, stack) => {
     const items = new Set();
     for (let i = 0, item = first; item; i++) {
@@ -70,7 +72,13 @@ export function bindIosTouches(guest, objc) {
     if (phase === 'down') {
       if (touch || active.size >= 16) return undefined;
       const target = touchView(root);
-      if (!target || (active.size && !objects.get(target).multitouch)) return undefined;
+      if (!target) return undefined;
+      if ([...active.values()].some((contact) => objects.get(contact).target === target)) {
+        // A game view can override the getter even if it never calls UIView's setter.
+        const enabled = await objc.invoke(target, 'isMultipleTouchEnabled');
+        if (enabled.stop !== 'return') return enabled;
+        if (!enabled.value) return undefined;
+      }
       touch = objc.newObject(objc.hostClass('UITouch'), { target });
       active.set(id, touch);
     }
@@ -80,6 +88,9 @@ export function bindIosTouches(guest, objc) {
     Object.assign(state, { x, y, phase: code });
     const setClass = objc.hostClass('NSSet');
     const touches = objc.newObject(setClass, { items: [touch] });
+    for (const contact of active.values()) {
+      if (contact !== touch) objects.get(contact).phase = 2; // UITouchPhaseStationary
+    }
     const all = objc.newObject(setClass, { items: [...active.values()] });
     const event = objc.newObject(objc.hostClass('UIEvent'), { touches: all });
     try {

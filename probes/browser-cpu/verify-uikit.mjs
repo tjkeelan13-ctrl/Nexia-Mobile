@@ -213,25 +213,33 @@ async function verifyServices(guest, objc) {
   await alerts.drain();
   assert.deepEqual(selected, [alert, 1]);
 
-  const rendererView = objc.newObject(objc.hostClass('UIView'), { multitouch: true });
+  const rendererView = objc.newObject(objc.hostClass('UIWindow'));
   const touchDispatcher = bindIosTouches(guest, objc);
+  // The legacy game view overrides the UIKit getter without calling the setter.
+  objc.on('UIWindow', '-isMultipleTouchEnabled', () => 1);
   const received = [];
-  for (const selector of ['touchesBegan:withEvent:', 'touchesEnded:withEvent:']) {
+  for (const selector of ['touchesBegan:withEvent:', 'touchesMoved:withEvent:', 'touchesEnded:withEvent:']) {
     objc.on('UIView', '-' + selector, (receiver, set, event) => {
       const touch = objc.objects.get(set).items[0];
       const state = objc.objects.get(touch);
       const all = objc.objects.get(objc.objects.get(event).touches).items;
-      received.push({ receiver, x: state.x, y: state.y, phase: state.phase, contacts: all.length });
+      received.push({ receiver, x: state.x, y: state.y, contacts: all.map((contact) => objc.objects.get(contact).phase) });
     });
   }
   const root = objc.newObject(objc.hostClass('NSObject'), { children: [rendererView] });
   await touchDispatcher.deliver(root, { id: 1, phase: 'down', x: 21, y: 50 });
   await touchDispatcher.deliver(root, { id: 2, phase: 'down', x: 75, y: 50 });
+  await touchDispatcher.deliver(root, { id: 1, phase: 'move', x: 26, y: 52 });
   await touchDispatcher.deliver(root, { id: 1, phase: 'up', x: 28, y: 53 });
+  await touchDispatcher.deliver(root, { id: 2, phase: 'move', x: 80, y: 54 });
+  await touchDispatcher.deliver(root, { id: 2, phase: 'up', x: 83, y: 56 });
   assert.deepEqual(received, [
-    { receiver: rendererView, x: 21, y: 50, phase: 0, contacts: 1 },
-    { receiver: rendererView, x: 75, y: 50, phase: 0, contacts: 2 },
-    { receiver: rendererView, x: 28, y: 53, phase: 3, contacts: 2 },
+    { receiver: rendererView, x: 21, y: 50, contacts: [0] },
+    { receiver: rendererView, x: 75, y: 50, contacts: [2, 0] },
+    { receiver: rendererView, x: 26, y: 52, contacts: [1, 2] },
+    { receiver: rendererView, x: 28, y: 53, contacts: [3, 2] },
+    { receiver: rendererView, x: 80, y: 54, contacts: [1] },
+    { receiver: rendererView, x: 83, y: 56, contacts: [3] },
   ]);
 }
 
