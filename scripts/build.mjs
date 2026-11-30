@@ -8,7 +8,7 @@ const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'index.html', 'ios-
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
 const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
   'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs', 'ios-files.mjs', 'ios-native.mjs', 'ios-png.mjs',
-  'ios-run-loop.mjs', 'ios-text.mjs',
+  'ios-run-loop.mjs', 'ios-storekit.mjs', 'ios-text.mjs',
   'ios-touches.mjs', 'ios-tree.mjs', 'mach-o.mjs', 'nib.mjs', 'objc.mjs',
   'plist.mjs', 'uikit-boot.mjs'];
 const sourceFiles = await readdir(web, { withFileTypes: true });

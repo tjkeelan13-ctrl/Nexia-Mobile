@@ -1,6 +1,6 @@
 import { MissingGuestService } from './guest.mjs';
 import { decodeCgbi, describePng } from './ios-png.mjs';
-import { floatFromWord, wordFromFloat } from './ios-text.mjs';
+import { floatFromWord, layoutIosText, wordFromFloat } from './ios-text.mjs';
 
 const MAX_PIXELS = 2048 * 2048;
 const IDENTITY = [1, 0, 0, 1, 0, 0];
@@ -25,22 +25,23 @@ export function bindCoreGraphics(guest, objc, resources) {
   }
 
   function bitmap(address, width, height, bits, stride, colors, layout) {
-    const color = get(colors, 'color space').channels;
     const alpha = layout & 31;
+    const color = alpha === 7 ? 1 : get(colors, 'color space').channels;
     const byteOrder = layout & 0x7000;
-    const channels = color === 1 ? (alpha === 0 ? 1 : 2) : (alpha === 0 ? 3 : 4);
+    const channels = alpha === 7 ? 1 : color + Number(alpha !== 0);
     if (bits !== 8 || !width || !height || width * height > MAX_PIXELS || stride < width * channels ||
         stride * height > 16 * 1024 * 1024 || alpha > 7 || (byteOrder && (channels !== 4 || ![0x2000, 0x4000].includes(byteOrder)))) {
       throw new MissingGuestService('Core Graphics bitmap layout');
     }
     if (typeof OffscreenCanvas !== 'function') throw new MissingGuestService('Core Graphics bitmap canvas');
     const canvas = new OffscreenCanvas(width, height);
+    const opaque = alpha === 0 || alpha === 5 || alpha === 6;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new MissingGuestService('Core Graphics bitmap context');
     const dest = address ? guest.bytes(address, stride * height) : undefined;
     // Quartz's default user space has its origin at the lower-left corner.
     ctx.setTransform(1, 0, 0, -1, 0, height);
-    const result = { kind: 'bitmap context', ctx, address, width, height, stride, color, alpha, channels, byteOrder };
+    const result = { kind: 'bitmap context', ctx, address, width, height, stride, color, alpha, opaque, channels, byteOrder };
     if (dest?.some((value) => value !== 0)) {
       const pixels = ctx.createImageData(width, height);
       const [r, g, b, a] = offsets(result);
@@ -70,7 +71,7 @@ export function bindCoreGraphics(guest, objc, resources) {
   }
 
   function flush(context) {
-    const { ctx, address, width, height, stride, color, alpha, channels } = context;
+    const { ctx, address, width, height, stride, color, alpha, opaque, channels } = context;
     if (!address) return;
     const pixels = ctx.getImageData(0, 0, width, height).data;
     const dest = guest.bytes(address, stride * height);
@@ -80,7 +81,7 @@ export function bindCoreGraphics(guest, objc, resources) {
         const i = (y * width + x) * 4;
         const j = y * stride + x * channels;
         const opacity = pixels[i + 3];
-        const scale = (alpha === 1 || alpha === 2) ? opacity / 255 : 1;
+        const scale = (opaque || alpha === 1 || alpha === 2) ? opacity / 255 : 1;
         if (r >= 0) dest[j + r] = Math.round(pixels[i] * scale);
         if (color === 3 && g >= 0) {
           dest[j + g] = Math.round(pixels[i + 1] * scale);
@@ -142,22 +143,22 @@ export function bindCoreGraphics(guest, objc, resources) {
     const face = objc.objects.get(guest.readWord(stack + 12));
     if (!face?.font) throw new MissingGuestService('UIKit font drawing');
     const alignment = guest.readWord(stack + 20);
+    const mode = guest.readWord(stack + 16);
     const rect = [x, y, width, height].map(floatFromWord);
     const [left, top, w, h] = rect;
     const ctx = context.ctx;
     const text = objc.readString(receiver);
     ctx.save();
-    ctx.font = face.font;
-    ctx.textBaseline = 'top';
+    const layout = layoutIosText(ctx, face, text, { width: w, height: h, mode });
     ctx.textAlign = ['left', 'center', 'right'][alignment] ?? 'left';
     ctx.beginPath();
     ctx.rect(left, top, w, h);
     ctx.clip();
-    ctx.fillText(text, left + ([0, 0.5, 1][alignment] ?? 0) * w, top);
-    const measuredWidth = ctx.measureText(text).width;
+    const anchor = left + ([0, 0.5, 1][alignment] ?? 0) * w;
+    layout.lines.forEach((line, i) => ctx.fillText(line, anchor, top + layout.ascent + i * layout.lineHeight));
     ctx.restore();
     flush(context);
-    return [wordFromFloat(Math.min(w, Math.ceil(measuredWidth))), wordFromFloat(Math.min(h, face.pointSize))];
+    return [wordFromFloat(layout.width), wordFromFloat(layout.height)];
   });
 
   const calls = {

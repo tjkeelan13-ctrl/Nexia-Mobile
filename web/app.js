@@ -186,6 +186,15 @@ function presentAlert({ title, message, buttons, cancel }, select) {
   gameAlert.showModal();
 }
 
+function presentLink(href) {
+  if (gameAlert.open) return false;
+  presentAlert({ title: 'Original game link', message: new URL(href).hostname,
+    buttons: ['Cancel', 'Open link'], cancel: 0 }, (choice) => {
+    if (choice === 1) window.open(href, '_blank', 'noopener,noreferrer');
+  });
+  return true;
+}
+
 async function leaveGame() {
   const controller = gameController;
   controller?.abort();
@@ -201,7 +210,6 @@ async function leaveGame() {
   launcher.inert = false;
   render();
 }
-element('leave-game').addEventListener('click', () => { void leaveGame(); });
 
 play.addEventListener('click', async () => {
   const adapter = runtimeFor(active?.metadata.kind, playable);
@@ -223,6 +231,7 @@ play.addEventListener('click', async () => {
       canvas, file: active.file, save: storage.saveSlot(active.metadata.id), diagnostics,
       signal: controller.signal,
       presentAlert,
+      presentLink,
       onStop(engine) {
         failed = true;
         diagnostics.add('engine-failed', engine);

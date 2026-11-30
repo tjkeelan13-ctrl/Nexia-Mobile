@@ -41,6 +41,30 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
   });
 });
 
+test('fits the scene into the safe viewport without a reserved Exit gutter', async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    await page.setViewportSize({ width: 560, height: 380 });
+    assert.equal(await page.locator('#leave-game').count(), 0);
+    const rect = await page.evaluate(() => {
+      const screen = document.querySelector('#play-screen');
+      screen.hidden = false;
+      [['top', 12], ['right', 20], ['bottom', 18], ['left', 65]].forEach(([side, inset]) =>
+        screen.style.setProperty('--safe-' + side, inset + 'px'));
+      const box = () => document.querySelector('#game').getBoundingClientRect().toJSON();
+      const left = box();
+      screen.style.setProperty('--safe-left', '20px');
+      screen.style.setProperty('--safe-right', '65px');
+      return { left, right: box() };
+    });
+    for (const [box, x] of [[rect.left, 65], [rect.right, 20]]) {
+      assert.ok(Math.abs(box.x - x) < 0.5);
+      assert.ok(Math.abs(box.width - 475) < 0.5);
+      assert.ok(Math.abs(box.height * 1.5 - box.width) < 0.5);
+      assert.ok(box.y >= 12 && box.bottom <= 362);
+    }
+  }, { landscape: true });
+});
+
 test('cleans up a failed playable session and permits another launch',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
     await withLauncher(t, async ({ page }) => {
@@ -113,8 +137,8 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       const color = new Uint8Array(4);
       const objc = createObjc(guest, {});
       const bridge = bindEagl(guest, objc, {
-        canvas,
-        onFrame: () => gl.readPixels(2, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color),
+        canvas, scale: 3,
+        onFrame: () => gl.readPixels(6, 6, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color),
       });
       const contextClass = objc.hostClass('EAGLContext');
       const context = objc.newObject(contextClass);
@@ -145,6 +169,11 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       glCall('FramebufferRenderbufferOES', gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, renderbuffer);
       const status = glCall('CheckFramebufferStatusOES', gl.FRAMEBUFFER);
       glCall('Viewport', 0, 0, 4, 4);
+      glCall('GetRenderbufferParameterivOES', gl.RENDERBUFFER, gl.RENDERBUFFER_WIDTH, names);
+      const logicalWidth = guest.readWord(names);
+      glCall('GetIntegerv', gl.VIEWPORT, names);
+      const logicalViewport = [0, 4, 8, 12].map((offset) => guest.readWord(names + offset));
+      const physicalViewport = Array.from(gl.getParameter(gl.VIEWPORT));
       glCall('ClearColor', 0, 0, 0, wordFromFloat(1));
       glCall('Clear', gl.COLOR_BUFFER_BIT);
       glCall('GenTextures', 1, names);
@@ -170,12 +199,57 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       await objc.invoke(context, 'presentRenderbuffer:', gl.RENDERBUFFER);
       guest.close();
       return { rgba, alphaTexture: [...color], status, complete: gl.FRAMEBUFFER_COMPLETE, frames: bridge.frames,
-        draws: bridge.drawCalls, presented: presented.value };
+        draws: bridge.drawCalls, presented: presented.value, logicalWidth, logicalViewport, physicalViewport };
     });
     assert.deepEqual(frame, { rgba: [32, 144, 224, 255], alphaTexture: [255, 128, 0, 255],
-      status: frame.complete, complete: frame.complete, frames: 2, draws: 2, presented: 1 });
+      status: frame.complete, complete: frame.complete, frames: 2, draws: 2, presented: 1,
+      logicalWidth: 4, logicalViewport: [0, 0, 4, 4], physicalViewport: [0, 0, 12, 12] });
   });
 });
+
+test('preserves gray glyph coverage and centers text inside the guest bitmap',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const { bindCoreGraphics } = await import('./engine/core-graphics.mjs');
+        const { createGuest } = await import('./engine/guest.mjs');
+        const { bindIosText, wordFromFloat } = await import('./engine/ios-text.mjs');
+        const { createObjc } = await import('./engine/objc.mjs');
+        const wasm = await WebAssembly.instantiate(await (await fetch('./engine/runtime.wasm')).arrayBuffer());
+        const guest = createGuest(wasm.instance.exports, [{ address: 0x2000, length: 4096, writable: true }]);
+        const objc = createObjc(guest, {});
+        bindIosText(guest, objc);
+        const resolve = bindCoreGraphics(guest, objc);
+        const registers = [];
+        registers[13] = 0xffffff00;
+        function call(entry, ...args) {
+          args.slice(4).forEach((word, index) => guest.writeWord(registers[13] + 4 * index, word));
+          const result = guest.call(entry, args.slice(0, 4), 0x10, registers);
+          if (result.stop !== 'return') throw new Error(JSON.stringify(result));
+          return result.value;
+        }
+        const f = wordFromFloat;
+        const gray = call(resolve('_CGColorSpaceCreateDeviceGray'));
+        const context = call(resolve('_CGBitmapContextCreate'), 0x2000, 48, 24, 8, 48, gray, 0);
+        call(resolve('_CGContextTranslateCTM'), context, 0, f(24));
+        call(resolve('_CGContextScaleCTM'), context, f(1), f(-1));
+        call(resolve('_CGContextSetGrayFillColor'), context, f(1), f(0.75));
+        call(resolve('_UIGraphicsPushContext'), context);
+        const font = (await objc.invoke(objc.hostClass('UIFont'), 'fontWithName:size:', objc.stringObject('Arial'), f(16))).value;
+        call(objc.resolve('_objc_msgSend_stret'), 0x2800, objc.stringObject('Av'),
+          objc.cString('drawInRect:withFont:lineBreakMode:alignment:'), 0, 0, f(48), f(24), font, 2, 1);
+        const pixels = Array.from(guest.bytes(0x2000, 48 * 24));
+        const columns = pixels.flatMap((value, index) => value ? [index % 48] : []);
+        guest.close();
+        return { translucentEdge: pixels.some((value) => value > 0 && value < 255),
+          bright: Math.max(...pixels), left: Math.min(...columns), right: Math.max(...columns) };
+      });
+      assert.equal(result.translucentEdge, true, JSON.stringify(result));
+      assert.ok(result.bright >= 190 && result.bright <= 192);
+      assert.ok(result.left >= 10 && result.left < 24);
+      assert.ok(result.right > 24 && result.right <= 37);
+    });
+  });
 
 test('keeps the imported package available offline and exports private diagnostics', async (t) => {
   await withLauncher(t, async ({ context, page }) => {

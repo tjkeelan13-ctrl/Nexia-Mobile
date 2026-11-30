@@ -1,4 +1,5 @@
 import { wordFromFloat } from './ios-text.mjs';
+import { MissingGuestService } from './guest.mjs';
 
 const SELECTORS = new Map([
   ['down', ['touchesBegan:withEvent:', 0]], ['move', ['touchesMoved:withEvent:', 1]],
@@ -10,6 +11,15 @@ export function bindIosTouches(guest, objc) {
   const mutation = objc.allocate(4);
   const objects = objc.objects;
 
+  objc.on('NSSet', '+setWithObjects:', (receiver, first, second, stack) => {
+    const items = new Set();
+    for (let i = 0, item = first; item; i++) {
+      if (i >= 64) throw new MissingGuestService('UIKit set capacity');
+      items.add(item);
+      item = i === 0 ? second : guest.readWord(stack + 4 * (i - 1));
+    }
+    return objc.newObject(receiver, { items: Array.from(items) });
+  });
   objc.on('NSSet', '-count', (set) => objects.get(set).items.length);
   objc.on('NSSet', '-allObjects', (set) =>
     objc.newObject(objc.hostClass('NSArray'), { items: objects.get(set).items }));

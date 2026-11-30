@@ -11,13 +11,20 @@ function checkError(gl, service) {
   if (error !== gl.NO_ERROR) throw failure(service, { graphicsError: error });
 }
 
-export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
+export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {}) {
   let current = 0;
   const contexts = new Map();
   let frames = 0;
   let textures = 0;
   let drawCalls = 0;
   let framebufferStatus;
+
+  function updateViewport(context) {
+    const { gl, objects, bindings, viewport, drawableScale } = context;
+    const bound = bindings.get(gl.FRAMEBUFFER);
+    const factor = bound ? objects.get(bound)?.scale ?? 1 : drawableScale;
+    gl.viewport(...viewport.map((value) => value * factor));
+  }
 
   function getContext() {
     const context = contexts.get(current);
@@ -30,7 +37,8 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
     const canvas = output ?? (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1) : undefined);
     const gl = canvas?.getContext('webgl', { alpha: false, depth: true, stencil: false, antialias: false });
     if (!gl) throw failure('WebGL context for EAGL');
-    contexts.set(receiver, { gl, canvas, api, objects: new Map(), bindings: new Map(), next: 1,
+    contexts.set(receiver, { gl, canvas, api, objects: new Map(), bindings: new Map(), next: 1, drawableScale: 1,
+      viewport: [0, 0, canvas.width, canvas.height],
       fixed: createGles1(guest, gl) });
     return receiver;
   });
@@ -42,7 +50,8 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
   objc.on('EAGLContext', '+currentContext', () => current);
   objc.on('EAGLContext', '-API', (receiver) => contexts.get(receiver)?.api ?? 0);
   objc.on('EAGLContext', '-renderbufferStorage:fromDrawable:', (receiver, target, drawable) => {
-    const { gl, canvas, objects, bindings } = getContext();
+    const context = getContext();
+    const { gl, canvas, objects, bindings } = context;
     const layer = objc.objects.get(drawable);
     const bounds = objc.objects.get(layer?.view)?.bounds;
     const buffer = objects.get(bindings.get(gl.RENDERBUFFER));
@@ -52,8 +61,15 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
     const width = Math.round(float(bounds[2]));
     const height = Math.round(float(bounds[3]));
     if (!(width > 0 && height > 0 && width * height <= 2048 * 2048)) throw failure('EAGL drawable dimensions');
-    if (canvas.width !== width) canvas.width = width;
-    if (canvas.height !== height) canvas.height = height;
+    const [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+    const maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const factor = Math.max(1, Math.min(3, Math.floor(scale) || 1,
+      Math.floor(Math.min(maxWidth, maxTexture) / width), Math.floor(Math.min(maxHeight, maxTexture) / height),
+      Math.floor(Math.sqrt(2048 * 2048 / (width * height)))));
+    const rasterWidth = width * factor;
+    const rasterHeight = height * factor;
+    if (canvas.width !== rasterWidth) canvas.width = rasterWidth;
+    if (canvas.height !== rasterHeight) canvas.height = rasterHeight;
     const properties = objc.objects.get(layer.drawableProperties)?.values;
     const value = properties?.get('ColorFormat');
     const color = value ? objc.readString(value) : 'RGBA8';
@@ -68,11 +84,14 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, format, type, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, format, rasterWidth, rasterHeight, 0, format, type, null);
     gl.bindTexture(gl.TEXTURE_2D, previous);
     checkError(gl, 'WebGL drawable storage');
     buffer.width = width;
     buffer.height = height;
+    buffer.scale = factor;
+    context.drawableScale = factor;
+    updateViewport(context);
     return 1;
   });
   objc.on('EAGLContext', '-presentRenderbuffer:', (receiver, target) => {
@@ -89,7 +108,7 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
       fixed.present(rendered.texture);
       checkError(gl, 'WebGL presentation');
       frames++;
-      onFrame?.();
+      onFrame?.({ width: rendered.width, height: rendered.height, scale: rendered.scale });
       return 1;
     } finally {
       gl.bindFramebuffer(gl.FRAMEBUFFER, objects.get(bindings.get(gl.FRAMEBUFFER))?.object ?? null);
@@ -117,12 +136,14 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
 
   function bindObject(kind) {
     return ([target, id]) => {
-      const { gl, objects, bindings, fixed } = getContext();
+      const context = getContext();
+      const { gl, objects, bindings, fixed } = context;
       const value = objects.get(id);
       if (id && value?.kind !== kind) throw failure('OpenGL object ' + kind);
       gl['bind' + kind](target, value?.object ?? null);
       bindings.set(target, id);
       if (kind === 'Texture' && target === gl.TEXTURE_2D) fixed.textureFormat(value?.format);
+      if (kind === 'Framebuffer' && target === gl.FRAMEBUFFER) updateViewport(context);
     };
   }
 
@@ -182,12 +203,18 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
     _glBindRenderbufferOES: bindObject('Renderbuffer'),
     _glDeleteRenderbuffersOES: deleteObject('Renderbuffer'),
     _glFramebufferRenderbufferOES([target, attachment, renderbufferTarget, id]) {
-      const { gl, objects } = getContext();
+      const context = getContext();
+      const { gl, objects, bindings } = context;
       const buffer = objects.get(id);
       if (id && buffer?.kind !== 'Renderbuffer') throw failure('OpenGL framebuffer attachment');
       if (buffer?.texture) gl.framebufferTexture2D(target, attachment, gl.TEXTURE_2D, buffer.texture, 0);
       else gl.framebufferRenderbuffer(target, attachment, renderbufferTarget, buffer?.object ?? null);
       checkError(gl, 'WebGL framebuffer attachment');
+      const framebuffer = objects.get(bindings.get(gl.FRAMEBUFFER));
+      if (framebuffer && attachment === gl.COLOR_ATTACHMENT0) {
+        framebuffer.scale = buffer?.scale ?? 1;
+        updateViewport(context);
+      }
     },
     _glCheckFramebufferStatusOES([target]) {
       const { gl } = getContext();
@@ -204,18 +231,22 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
       guest.writeWord(dest, value);
     },
     _glGetIntegerv([property, dest]) {
-      const { gl, bindings, fixed } = getContext();
+      const { gl, bindings, fixed, viewport } = getContext();
       const targets = new Map([[gl.FRAMEBUFFER_BINDING, gl.FRAMEBUFFER], [gl.RENDERBUFFER_BINDING, gl.RENDERBUFFER],
         [gl.TEXTURE_BINDING_2D, gl.TEXTURE_2D]]);
       const value = targets.has(property) ? bindings.get(targets.get(property)) ?? 0
-        : property === gl.TEXTURE_2D ? Number(fixed.textured) : gl.getParameter(property);
-      if (ArrayBuffer.isView(value)) value.forEach((word, i) => guest.writeWord(dest + 4 * i, word));
+        : property === gl.VIEWPORT ? viewport : property === gl.TEXTURE_2D ? Number(fixed.textured) : gl.getParameter(property);
+      if (Array.isArray(value) || ArrayBuffer.isView(value)) value.forEach((word, i) => guest.writeWord(dest + 4 * i, word));
       else if (typeof value === 'number' || typeof value === 'boolean') guest.writeWord(dest, Number(value));
       else throw failure('OpenGL integer parameter');
     },
     _glTexImage2D: uploadTexture,
     _glTexParameteri: ([target, property, value]) => getContext().gl.texParameteri(target, property, value),
-    _glViewport: ([x, y, width, height]) => getContext().gl.viewport(x | 0, y | 0, width | 0, height | 0),
+    _glViewport(args) {
+      const context = getContext();
+      context.viewport = args.map((value) => value | 0);
+      updateViewport(context);
+    },
     _glClear: ([mask]) => getContext().gl.clear(mask),
     _glClearColor: (rgba) => getContext().gl.clearColor(...rgba.map(float)),
     _glClearDepthf: ([depth]) => getContext().gl.clearDepth(float(depth)),

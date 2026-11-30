@@ -25,7 +25,7 @@ function coordinates(value, count) {
   return Array.from({ length: count }, (_, i) => view.getUint32(1 + i * 4, true));
 }
 
-export function createUIKit(guest, objc, startup) {
+export function createUIKit(guest, objc, startup, presentLink) {
   const { archive } = startup;
   const handles = new Map();
   const application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
@@ -158,6 +158,19 @@ export function createUIKit(guest, objc, startup) {
     objc.objects.get(receiver).drawableProperties = properties;
   });
   objc.on('UIApplication', '+sharedApplication', () => application);
+  objc.on('NSURL', '+URLWithString:', (receiver, value) => {
+    if (!value) return 0;
+    try {
+      const href = new URL(objc.readString(value)).href;
+      return objc.newObject(receiver, { href });
+    } catch {
+      return 0;
+    }
+  });
+  objc.on('UIApplication', '-openURL:', (_receiver, url) => {
+    const href = objc.objects.get(url)?.href;
+    return Number(Boolean(href && /^https?:\/\//i.test(href) && presentLink?.(href)));
+  });
   objc.on('UIApplication', '-setStatusBarHidden:', (receiver, hidden) => {
     objc.objects.get(receiver).statusBarHidden = Boolean(hidden);
   });

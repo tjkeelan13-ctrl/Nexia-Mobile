@@ -6,6 +6,7 @@ import { bindIosAudio } from './ios-audio.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
+import { bindIosStoreKit } from './ios-storekit.mjs';
 import { bindIosText } from './ios-text.mjs';
 import { parseExecutable } from './mach-o.mjs';
 import { createObjc } from './objc.mjs';
@@ -29,6 +30,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
   const graphics = bindEagl(guest, objc, host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
+  const drainStoreKit = bindIosStoreKit(objc);
   const canary = objc.allocate(4);
   guest.writeWord(canary, crypto.getRandomValues(new Uint32Array(1))[0]);
   const constants = new Map();
@@ -67,10 +69,12 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
       if (!startup) return undefined;
       objc.loadClasses();
       try {
-        const ui = createUIKit(guest, objc, startup);
+        const ui = createUIKit(guest, objc, startup, host.presentLink);
         let result = await ui.launch();
         if (result.stop === 'return' && result.phase === 'delegate') {
           result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
+            const store = await drainStoreKit();
+            if (store) return store;
             const choice = await alerts.drain();
             if (choice) return choice;
             for (const event of (host.input?.() ?? []).slice(0, 32)) {

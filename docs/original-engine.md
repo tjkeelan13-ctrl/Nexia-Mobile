@@ -43,11 +43,15 @@ The build's **Check engine startup** button runs the local package in a WebAssem
 
 ## Browser host contract
 
-A runtime adapter provides an asynchronous `start` operation and returns a session with `touch(event)` and `close()`. The iOS adapter accepts the supported 1.1.4 IPA, reads it locally, renders to a safe-area landscape canvas, and routes native sound to Web Audio. The host namespaces opaque save bytes by package contents and acknowledges commits after IndexedDB transactions complete. Touch events map back to the guest framebuffer and retain distinct pointer IDs. The service worker caches the launcher and runtime for offline relaunch.
+A runtime adapter provides an asynchronous `start` operation and returns a session with `touch(event)` and `close()`. The iOS adapter accepts the supported 1.1.4 IPA, reads it locally, renders to a safe-area landscape canvas, and routes native sound to Web Audio. The landscape game retains its 480 × 320 proportions. The drawable scales to the available area and renders at up to 1440 × 960 while guest sizing and touch mapping use the original framebuffer coordinates. The host namespaces opaque save bytes by package contents and acknowledges commits after IndexedDB transactions complete. Page visibility and lifecycle events pause and resume the engine and audio, and the service worker caches the launcher and runtime for offline relaunch.
+
+The text bridge measures and draws the font requested by the original engine using shared line layout, alignment, and clipping. It preserves glyph coverage when transferring grayscale and alpha-only bitmaps. Existing artwork textures come from the imported package. The original Ranking request can hand off its link after a user confirmation. The Store menu uses the browser's unavailable-payment capability, with StoreKit failures delivered to the guest.
 
 ## Automated gameplay verification
 
 Tests using the original 1.1.4 IPA drove the same Play button and game surface as the iPhone PWA. They verified the original New Game confirmation, Stage 1 tutorial, combat with units and the castle bow, mana use, earned gold, and Stage 1 victory. Further input reached Stage 2 and purchased a Warrior upgrade with earned gold. The original Save Game confirmation, offline relaunch, and original Continue action restored Stage 2 and the upgraded Warrior from IndexedDB. Audio signal was measured in Web Audio during the session.
+
+The original-package visual review covered the title, settings, stage selection, upgrades, help and tutorial, battle HUD, pause, victory, defeat, and Store. The first battle reached defeat by letting the opponent win during normal play. Browser fixtures check asymmetric safe areas in both landscape directions, scaled touch alignment, glyph coverage, high-density drawable presentation, and game-session lifecycle events. Physical iPhone rendering and later stages remain pending verification.
 
 To run the gameplay suite locally after compiling the CPU module, supply the paths to the compiled module and a private original IPA:
 

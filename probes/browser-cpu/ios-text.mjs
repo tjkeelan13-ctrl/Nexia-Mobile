@@ -70,6 +70,85 @@ function formattedString(guest, objc, format, first, stack) {
   return text;
 }
 
+// Legacy UIKit lays out the string inside the guest's rectangle. Canvas supplies
+// glyph metrics and coverage for the same requested system font.
+export function layoutIosText(ctx, face, text, { width = Infinity, height = Infinity, mode = 2 } = {}) {
+  ctx.font = face.font;
+  ctx.textBaseline = 'alphabetic';
+  const metrics = ctx.measureText('Mg');
+  const ascent = metrics.fontBoundingBoxAscent ?? Math.ceil(face.pointSize * 0.8);
+  const descent = metrics.fontBoundingBoxDescent ?? Math.ceil(face.pointSize * 0.2);
+  const lineHeight = Math.max(1, Math.ceil(ascent + descent));
+  const measure = (line) => ctx.measureText(line).width;
+  const lines = [];
+  const maxLines = Math.max(0, Math.ceil(height / lineHeight));
+
+  function truncate(line) {
+    if (measure(line) <= width) return line;
+    const ellipsis = '…';
+    if (measure(ellipsis) > width) return '';
+    const characters = Array.from(line);
+    let first = 0;
+    let last = characters.length;
+    const result = () => characters.slice(0, first).join('') + ellipsis + characters.slice(last).join('');
+    while (first < last) {
+      const fromEnd = mode === 3 || (mode === 5 && first > characters.length - last);
+      if (fromEnd) last--;
+      else first++;
+      if (measure(result()) > width) {
+        if (fromEnd) last++;
+        else first--;
+        break;
+      }
+    }
+    return result();
+  }
+
+  function wrap(line) {
+    if (measure(line) <= width || mode === 2) {
+      lines.push(line);
+      return;
+    }
+    if (mode >= 3) {
+      lines.push(truncate(line));
+      return;
+    }
+    const characters = Array.from(line);
+    for (let start = 0; start < characters.length && lines.length < maxLines;) {
+      let end = start + 1;
+      let lastSpace = -1;
+      for (; end <= characters.length; end++) {
+        if (measure(characters.slice(start, end).join('')) > width) break;
+        if (mode === 0 && /\s/.test(characters[end - 1])) lastSpace = end;
+      }
+      if (end > characters.length) {
+        lines.push(characters.slice(start).join(''));
+        break;
+      }
+      if (lastSpace > start) end = lastSpace;
+      else end = Math.max(start + 1, end - 1);
+      const segment = characters.slice(start, end).join('');
+      lines.push(mode === 0 ? segment.trimEnd() : segment);
+      start = end;
+      if (mode === 0) while (start < characters.length && /\s/.test(characters[start])) start++;
+    }
+  }
+
+  if (text && width > 0) {
+    for (const paragraph of text.split(/\r\n|\r|\n/)) {
+      if (lines.length >= maxLines) break;
+      wrap(paragraph);
+    }
+  }
+  return {
+    lines,
+    ascent,
+    lineHeight,
+    width: Math.min(width, Math.ceil(lines.reduce((largest, line) => Math.max(largest, measure(line)), 0))),
+    height: Math.min(height, lines.length * lineHeight),
+  };
+}
+
 export function bindIosText(guest, objc) {
   function store(receiver, text) {
     objc.objects.get(receiver).text = text;
@@ -90,6 +169,16 @@ export function bindIosText(guest, objc) {
   });
   objc.on('NSString', '-isEqualToString:', (receiver, other) =>
     Number(Boolean(other) && objc.readString(receiver) === objc.readString(other)));
+  objc.on('NSString', '-stringByAddingPercentEscapesUsingEncoding:', (receiver, encoding) => {
+    const original = objc.readString(receiver);
+    if ((encoding === 1 && /[^\x00-\x7f]/.test(original)) || ![1, 4].includes(encoding)) return 0;
+    try {
+      const escaped = encodeURI(original).replace(/%25([\da-fA-F]{2})/g, '%$1');
+      return store(objc.newObject(objc.hostClass('NSString')), escaped);
+    } catch {
+      return 0;
+    }
+  });
 
   function font(receiver, name, pointSize) {
     const face = FACES.get(name);
@@ -113,9 +202,7 @@ export function bindIosText(guest, objc) {
     measuringContext ??= typeof OffscreenCanvas === 'function'
       ? new OffscreenCanvas(1, 1).getContext('2d') : null;
     if (!measuringContext) throw new MissingGuestService('UIKit font metrics');
-    measuringContext.font = face.font;
-    const metrics = measuringContext.measureText(objc.readString(receiver));
-    const height = metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent;
-    return [wordFromFloat(Math.ceil(metrics.width)), wordFromFloat(Math.ceil(height || face.pointSize))];
+    const { width, height } = layoutIosText(measuringContext, face, objc.readString(receiver));
+    return [wordFromFloat(width), wordFromFloat(height)];
   });
 }

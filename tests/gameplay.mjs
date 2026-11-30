@@ -31,13 +31,15 @@ function observeGame() {
     gl.drawArrays = (...params) => {
       draw(...params);
       if (framebuffer) return;
-      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      const scale = gl.drawingBufferWidth / 320;
+      const center = Math.floor(scale / 2);
+      gl.readPixels(center, center, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
       observation.corner = [pixel[0], pixel[1], pixel[2]].join(',');
       observation.frames++;
       if (observation.region) {
         const [x, y, width, height] = observation.region;
-        const bytes = new Uint8Array(width * height * 4);
-        gl.readPixels(x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        const bytes = new Uint8Array(width * height * scale ** 2 * 4);
+        gl.readPixels(x * scale, y * scale, width * scale, height * scale, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
         let signature = 2166136261;
         for (const byte of bytes) signature = Math.imul(signature ^ byte, 16777619);
         observation.signature = signature >>> 0;
@@ -74,7 +76,12 @@ function observeGame() {
 
 const options = { skip: !gameFile, timeout: 360000 };
 async function show(page, scene) {
-  await page.waitForFunction((value) => window.gameObservation.corner === value, scene, { timeout: 45000 });
+  await page.waitForFunction((expected) => expected.every((value, i) =>
+    Math.abs(Number(window.gameObservation.corner.split(',')[i]) - value) <= 3),
+  scene.split(',').map(Number), { timeout: 45000 });
+}
+function matchesScene(actual, expected) {
+  return expected.split(',').every((value, i) => Math.abs(Number(actual.split(',')[i]) - Number(value)) <= 3);
 }
 async function play(page) {
   await page.getByRole('button', { name: 'Play', exact: true }).click();
@@ -128,6 +135,14 @@ test('starts a normal new game, uses the native save prompt, and reloads offline
     await context.setOffline(true);
     await page.reload();
     await play(page);
+    assert.equal(await page.getByRole('button', { name: 'Exit game' }).count(), 0);
+    assert.deepEqual(await page.locator('#game').evaluate((canvas) => [canvas.width, canvas.height]), [960, 1440]);
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    const paused = await page.evaluate(() => window.gameObservation.frames);
+    await page.waitForTimeout(250);
+    assert.equal(await page.evaluate(() => window.gameObservation.frames), paused);
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    await page.waitForFunction((frames) => window.gameObservation.frames > frames, paused);
     await touch(page, 270, 163);
     const alert = page.getByRole('dialog');
     await alert.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -142,8 +157,6 @@ test('starts a normal new game, uses the native save prompt, and reloads offline
     const written = await savedBytes(page);
     assert.ok(written.length > 0);
 
-    await page.getByRole('button', { name: 'Exit game' }).click();
-    await page.getByRole('button', { name: 'Play', exact: true }).waitFor();
     await page.reload();
     assert.deepEqual(await savedBytes(page), written);
     await play(page);
@@ -171,13 +184,13 @@ test('wins the original first battle and continues the earned stage offline', op
     const deadline = Date.now() + 240000;
     for (let turn = 0; Date.now() < deadline; turn++) {
       const scene = await page.evaluate(() => window.gameObservation.corner);
-      if (scene === GAME.clear) break;
+      if (matchesScene(scene, GAME.clear)) break;
       assert.equal(await page.locator('#play-screen').isVisible(), true, 'Original engine stopped during combat');
       await tap(page, 25, 300, 50);
       if (turn % 4 === 0) await tap(page, 438, 298, 45);
       await page.waitForTimeout(310);
     }
-    assert.equal(await page.evaluate(() => window.gameObservation.corner), GAME.clear, 'Stage 1 was not cleared');
+    assert.ok(matchesScene(await page.evaluate(() => window.gameObservation.corner), GAME.clear), 'Stage 1 was not cleared');
     await tap(page, 240, 289);
     await show(page, GAME.stage);
     const earnedStage = await frameRegion(page);
@@ -201,8 +214,6 @@ test('wins the original first battle and continues the earned stage offline', op
     const alert = page.getByRole('dialog');
     await alert.getByText('Successfully Saved', { exact: true }).waitFor();
     await alert.getByRole('button', { name: 'OK', exact: true }).click();
-    await page.getByRole('button', { name: 'Exit game' }).click();
-    await page.getByRole('button', { name: 'Play', exact: true }).waitFor();
     await context.setOffline(true);
     await page.reload();
     await play(page);

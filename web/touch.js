@@ -9,18 +9,21 @@ export function toViewport(clientX, clientY, rect, width, height) {
 export function toGameViewport(clientX, clientY, rect, width, height, rotation) {
   if (rotation !== 'left') return toViewport(clientX, clientY, rect, width, height);
   const point = toViewport(clientX, clientY, rect, height, width);
-  return point && { x: width - point.y, y: point.x, inside: point.inside };
+  if (!point) return null;
+  const x = width - point.y;
+  return { x: point.inside ? Math.min(width - 1 / 1024, x) : x, y: point.x, inside: point.inside };
 }
 
-export function bindTouches(canvas, send, rotation) {
+export function bindTouches(canvas, send, rotation, dimensions = () => canvas) {
   const active = new Map();
   const listeners = new AbortController();
   const options = { signal: listeners.signal };
   function dispatch(phase, event) {
     const previous = active.get(event.pointerId);
     if (phase !== 'down' && !previous) return;
+    const { width, height } = dimensions();
     const point = phase === 'cancel' ? previous : toGameViewport(
-      event.clientX, event.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, rotation,
+      event.clientX, event.clientY, canvas.getBoundingClientRect(), width, height, rotation,
     );
     if (phase === 'down' && (!point?.inside || event.button !== 0)) return;
     if (phase === 'down') canvas.setPointerCapture(event.pointerId);
@@ -39,6 +42,7 @@ export function bindTouches(canvas, send, rotation) {
   canvas.ownerDocument.addEventListener('visibilitychange', () => {
     if (canvas.ownerDocument.hidden) cancelAll();
   }, options);
+  canvas.ownerDocument.defaultView?.addEventListener('pagehide', cancelAll, options);
   return () => {
     listeners.abort();
     cancelAll();

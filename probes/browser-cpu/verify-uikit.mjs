@@ -4,6 +4,7 @@ import { bindIosAlerts } from './ios-alerts.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
+import { bindIosStoreKit } from './ios-storekit.mjs';
 import { bindIosText } from './ios-text.mjs';
 import { bindIosTouches } from './ios-touches.mjs';
 import { parseNib } from './nib.mjs';
@@ -75,6 +76,43 @@ async function verifyServices(guest, objc) {
   const string = objc.newObject(stringClass);
   const formatted = await objc.invoke(string, 'initWithFormat:', objc.stringObject('%c'), 65);
   assert.equal(objc.readString(formatted.value), 'A');
+  const escaped = await objc.invoke(objc.stringObject('https://example.com/a b%20c'),
+    'stringByAddingPercentEscapesUsingEncoding:', 4);
+  assert.equal(objc.readString(escaped.value), 'https://example.com/a%20b%20c');
+  let link;
+  createUIKit(guest, objc, { archive: [] }, (href) => { link = href; return true; });
+  const app = (await objc.invoke(objc.hostClass('UIApplication'), 'sharedApplication')).value;
+  const urlClass = objc.hostClass('NSURL');
+  const webUrl = (await objc.invoke(urlClass, 'URLWithString:', escaped.value)).value;
+  assert.equal((await objc.invoke(app, 'openURL:', webUrl)).value, 1);
+  assert.equal(link, 'https://example.com/a%20b%20c');
+  const local = (await objc.invoke(urlClass, 'URLWithString:', objc.stringObject('file:///private'))).value;
+  assert.equal((await objc.invoke(app, 'openURL:', local)).value, 0);
+
+  const drainStore = bindIosStoreKit(objc);
+  const queueClass = objc.hostClass('SKPaymentQueue');
+  assert.equal((await objc.invoke(queueClass, 'canMakePayments')).value, 0);
+  const queue = (await objc.invoke(queueClass, 'defaultQueue')).value;
+  const storeDelegate = objc.newObject(objc.hostClass('NSObject'));
+  const storeFailures = [];
+  objc.on('NSObject', '-request:didFailWithError:', (_delegate, request, error) => {
+    storeFailures.push([request, error]);
+  });
+  objc.on('NSObject', '-paymentQueue:restoreCompletedTransactionsFailedWithError:', (_delegate, queue, error) => {
+    storeFailures.push([queue, error]);
+  });
+  const request = objc.newObject(objc.hostClass('SKProductsRequest'));
+  await objc.invoke(request, 'setDelegate:', storeDelegate);
+  await objc.invoke(request, 'start');
+  assert.deepEqual(storeFailures, []);
+  await drainStore();
+  const [[failedRequest, storeError]] = storeFailures;
+  assert.equal(failedRequest, request);
+  assert.equal((await objc.invoke(storeError, 'code')).value, 4);
+  await objc.invoke(queue, 'addTransactionObserver:', storeDelegate);
+  await objc.invoke(queue, 'restoreCompletedTransactions');
+  await drainStore();
+  assert.deepEqual(storeFailures, [[request, storeError], [queue, storeError]]);
 
   const native = bindIosNative(guest, objc.allocate);
   const cxx = 0x2600;

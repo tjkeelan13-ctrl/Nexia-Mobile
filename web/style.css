@@ -60,14 +60,13 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
 #play-screen {
   position: fixed;
   inset: 0;
-  display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 44px;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
-  background: #080808;
+  height: 100dvh;
+  padding: var(--safe-top, env(safe-area-inset-top)) var(--safe-right, env(safe-area-inset-right))
+    var(--safe-bottom, env(safe-area-inset-bottom)) var(--safe-left, env(safe-area-inset-left));
+  background: #000;
   overscroll-behavior: none;
 }
-#leave-game { align-self: center; justify-content: center; padding: 0.15rem; font-size: 0.8rem; }
-.game-viewport { position: relative; container-type: size; overflow: hidden; }
+.game-viewport { position: relative; height: 100%; container-type: size; overflow: hidden; }
 .game-surface {
   position: absolute;
   top: 50%;
@@ -86,7 +85,19 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   touch-action: none;
 }
 #game-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none; }
-#game-alert { max-width: min(28rem, 90vw); border: 1px solid #6b7384; border-radius: 0.65rem; background: #20242a; }
+#game-alert {
+  position: fixed;
+  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  margin: auto;
+  max-width: min(28rem, calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right) - 2rem));
+  max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 1rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  border: 1px solid #6b7384;
+  border-radius: 0.65rem;
+  background: #20242a;
+}
 #game-alert::backdrop { background: rgb(0 0 0 / 60%); }
 #game-alert-actions { justify-content: flex-end; }
 footer { font-size: 0.85rem; }

@@ -1,6 +1,11 @@
 import { openIosBundle } from './package.js';
 import { createGameAudio } from './game-audio.js';
 
+export function drawableScale(viewport, pixelRatio) {
+  const density = Math.min(viewport.width / 480, viewport.height / 320) * pixelRatio;
+  return Number.isFinite(density) ? Math.max(1, Math.min(3, Math.ceil(density))) : 1;
+}
+
 export async function isPlayableIpa(file) {
   try {
     const { parseBundlePlist } = await import('./engine/plist.mjs');
@@ -14,14 +19,17 @@ export async function isPlayableIpa(file) {
 }
 
 export const iosRuntime = {
-  async start({ canvas, packageFile, saves, presentAlert, onStop, onEnd, audioFailed, signal }) {
+  async start({ canvas, packageFile, saves, presentAlert, presentLink, onStop, onEnd, audioFailed, signal }) {
     const stop = new AbortController();
     const closeFromHost = () => stop.abort();
     signal?.addEventListener('abort', closeFromHost, { once: true });
     if (signal?.aborted) stop.abort();
 
     const document = canvas.ownerDocument;
+    const window = document.defaultView;
     const pending = [];
+    let pageSuspended = false;
+    let logicalSize;
     let gameAudio;
     try {
       gameAudio = createGameAudio(new AudioContext(), audioFailed);
@@ -30,10 +38,19 @@ export const iosRuntime = {
       audioFailed();
     }
     function onVisibility() {
-      if (document.hidden) gameAudio?.suspend();
+      if (document.hidden || pageSuspended) gameAudio?.suspend();
       else gameAudio?.resume();
     }
-    document.addEventListener('visibilitychange', onVisibility);
+    const events = { signal: stop.signal };
+    document.addEventListener('visibilitychange', onVisibility, events);
+    window.addEventListener('pagehide', () => {
+      pageSuspended = true;
+      onVisibility();
+    }, events);
+    window.addEventListener('pageshow', () => {
+      pageSuspended = false;
+      onVisibility();
+    }, events);
     canvas.addEventListener('pointerdown', () => gameAudio?.resume(), { signal: stop.signal });
 
     let ready = false;
@@ -63,13 +80,19 @@ export const iosRuntime = {
         ]);
         if (stop.signal.aborted) return;
         const report = await runIosBundle(wasm.instance.exports, bundle, {
-          saves, audio: gameAudio, signal: stop.signal, paused: () => document.hidden, presentAlert,
+          saves, audio: gameAudio, signal: stop.signal, paused: () => document.hidden || pageSuspended,
+          presentAlert, presentLink,
           input: () => pending.splice(0, 32),
-          graphics: { canvas, onFrame() {
-            if (ready) return;
-            ready = true;
-            resolveFrame();
-          } },
+          graphics: {
+            canvas,
+            scale: drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
+            onFrame(size) {
+              logicalSize = size;
+              if (ready) return;
+              ready = true;
+              resolveFrame();
+            },
+          },
         });
         if (!stop.signal.aborted) {
           onStop(report.launch ?? { phase: 'entry', ...report.boot });
@@ -84,7 +107,6 @@ export const iosRuntime = {
         }
       } finally {
         stop.abort();
-        document.removeEventListener('visibilitychange', onVisibility);
         signal?.removeEventListener('abort', closeFromHost);
         await gameAudio?.close().catch(audioFailed);
       }
@@ -103,6 +125,7 @@ export const iosRuntime = {
 
     return {
       rotation: 'left',
+      dimensions: () => logicalSize,
       touch(event) {
         if (stop.signal.aborted) return;
         const last = pending.at(-1);

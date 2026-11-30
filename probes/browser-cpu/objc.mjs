@@ -15,6 +15,8 @@ const parents = new Map([
   ['NSBundle', 'NSObject'], ['NSURL', 'NSObject'], ['UIImage', 'NSObject'], ['UIFont', 'NSObject'],
   ['AVAudioPlayer', 'NSObject'], ['NSSet', 'NSObject'], ['UIEvent', 'NSObject'], ['UITouch', 'NSObject'],
   ['UIAccelerometer', 'NSObject'], ['UIDevice', 'NSObject'], ['UIAlertView', 'NSObject'],
+  ['NSError', 'NSObject'], ['SKPaymentQueue', 'NSObject'], ['SKRequest', 'NSObject'],
+  ['SKProductsRequest', 'SKRequest'],
 ]);
 
 export function createObjc(guest, image) {

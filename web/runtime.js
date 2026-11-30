@@ -5,7 +5,7 @@ export function runtimeFor(kind, playable = false) {
   return kind === 'ipa' && playable ? iosRuntime : null;
 }
 
-export async function startRuntime(adapter, { canvas, file, save, diagnostics, presentAlert, onStop, signal }) {
+export async function startRuntime(adapter, { canvas, file, save, diagnostics, presentAlert, presentLink, onStop, signal }) {
   let session;
   let unbind;
   try {
@@ -13,6 +13,7 @@ export async function startRuntime(adapter, { canvas, file, save, diagnostics, p
       canvas,
       packageFile: file,
       presentAlert,
+      presentLink,
       onStop,
       onEnd: (engine) => diagnostics.add('engine-session-ended', engine),
       signal,
@@ -29,7 +30,7 @@ export async function startRuntime(adapter, { canvas, file, save, diagnostics, p
         },
       },
     });
-    unbind = bindTouches(canvas, (event) => session.touch(event), session.rotation);
+    unbind = bindTouches(canvas, (event) => session.touch(event), session.rotation, session.dimensions);
     diagnostics.add('engine-started');
     return async () => {
       unbind();

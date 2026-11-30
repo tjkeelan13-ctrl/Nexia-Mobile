@@ -7,6 +7,8 @@ import { createDiagnostics } from '../web/diagnostics.js';
 import { fingerprint, inspectPackage } from '../web/package.js';
 import { runtimeFor } from '../web/runtime.js';
 import { toGameViewport, toViewport } from '../web/touch.js';
+import { drawableScale } from '../web/ios-runtime.js';
+import { layoutIosText } from '../probes/browser-cpu/ios-text.mjs';
 import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
 
 test('recognizes the Android manifest and deflated ARM ELF despite a misleading filename', async () => {
@@ -43,6 +45,28 @@ test('maps landscape pointer coordinates back to the portrait guest framebuffer'
   const rect = { left: 70, top: 9, width: 720, height: 480 };
   assert.deepEqual(toGameViewport(670, 255, rect, 320, 480, 'left'), { x: 156, y: 400, inside: true });
   assert.equal(toGameViewport(69, 9, rect, 320, 480, 'left').inside, false);
+  assert.ok(toGameViewport(70, 9, rect, 320, 480, 'left').x < 320);
+});
+
+test('selects bounded Retina raster density independently of guest touch coordinates', () => {
+  assert.equal(drawableScale({ width: 480, height: 320 }, 3), 3);
+  assert.equal(drawableScale({ width: 360, height: 240 }, 2), 2);
+  assert.equal(drawableScale({ width: 960, height: 640 }, 3), 3);
+  assert.equal(drawableScale({ width: 0, height: 0 }, 3), 1);
+});
+
+test('lays out text at its original point size with wrapping, clipping, and ellipsis', () => {
+  const ctx = { measureText: (value) => ({ width: Array.from(value).length * 5,
+    fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2 }) };
+  const face = { font: '10px Arial', pointSize: 10 };
+  const options = { width: 21, height: 32 };
+  assert.deepEqual(layoutIosText(ctx, face, 'one two\nfour', { ...options, mode: 0 }),
+    { lines: ['one', 'two', 'four'], width: 20, height: 30, ascent: 8, lineHeight: 10 });
+  assert.deepEqual(layoutIosText(ctx, face, 'ab𝒞def', { ...options, mode: 1 }).lines, ['ab𝒞d', 'ef']);
+  assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 2 }).lines, ['abcdef']);
+  assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 3 }).lines, ['…def']);
+  assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 4 }).lines, ['abc…']);
+  assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 5 }).lines, ['ab…f']);
 });
 
 test('limits diagnostics and exports only known event codes and timestamps', () => {
