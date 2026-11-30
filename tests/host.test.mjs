@@ -5,6 +5,7 @@ import { crc32, deflateRawSync } from 'node:zlib';
 import { bindUpgradeCheckpoint } from '../probes/browser-cpu/cartoon-wars-save.mjs';
 import { decodeWave } from '../probes/browser-cpu/ios-audio.mjs';
 import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
+import { bindIosRunLoop } from '../probes/browser-cpu/ios-run-loop.mjs';
 import { createDiagnostics } from '../web/diagnostics.js';
 import { fingerprint, inspectPackage, openIosBundle } from '../web/package.js';
 import { runtimeFor } from '../web/runtime.js';
@@ -12,6 +13,48 @@ import { toGameViewport, toViewport } from '../web/touch.js';
 import { drawableScale } from '../web/ios-runtime.js';
 import { layoutIosText } from '../probes/browser-cpu/ios-text.mjs';
 import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
+
+test('processes queued input before a late iOS game tick and skips the stalled simulation time', async () => {
+  const controller = new AbortController();
+  const handlers = new Map();
+  const order = [];
+  let ready = false;
+  let ticks = 0;
+  let skipped = 0;
+  const runLoop = bindIosRunLoop({ readWord: () => 1, string: () => 'tick' }, {
+    on: (_type, selector, handler) => handlers.set(selector, handler),
+    newObject: () => 1,
+    retain() {},
+    release() {},
+    invoke() {
+      order.push('timer');
+      if (++ticks === 1) {
+        setTimeout(() => { ready = true; }, 0);
+        const busyUntil = performance.now() + 24;
+        while (performance.now() < busyUntil) {}
+      } else {
+        controller.abort();
+      }
+      return { stop: 'return' };
+    },
+  }, { frameClock: { selector: 'tick', skip(seconds) { skipped += seconds; } } });
+  const seconds = new DataView(new ArrayBuffer(8));
+  seconds.setFloat64(0, 0.008, true);
+  handlers.get('+scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:')(
+    1, seconds.getUint32(0, true), seconds.getUint32(4, true), 0,
+  );
+  await runLoop.run({
+    signal: controller.signal,
+    drainInput() {
+      if (ready) {
+        order.push('input');
+        ready = false;
+      }
+    },
+  });
+  assert.deepEqual(order, ['timer', 'input', 'timer']);
+  assert.ok(skipped > 0.008, 'The late callback should advance the frame clock by one timer interval');
+});
 
 test('recognizes the Android manifest and deflated ARM ELF despite a misleading filename', async () => {
   const input = new File([apkFixture()], 'other.zip');

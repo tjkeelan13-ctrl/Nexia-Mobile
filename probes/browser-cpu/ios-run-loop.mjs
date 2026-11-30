@@ -13,7 +13,7 @@ function waitForTimer(delay, signal) {
   });
 }
 
-export function bindIosRunLoop(guest, objc) {
+export function bindIosRunLoop(guest, objc, { frameClock } = {}) {
   const timers = new Map();
   const threads = [];
   let activeThread = 0;
@@ -30,7 +30,7 @@ export function bindIosRunLoop(guest, objc) {
     const interval = data.getFloat64(0, true) * 1000;
     if (!Number.isFinite(interval) || interval > 2147483647) throw new MissingGuestService('UIKit timer interval');
     const target = guest.readWord(stack);
-    const selector = guest.readWord(stack + 4);
+    const selector = guest.string(guest.readWord(stack + 4));
     const userInfo = guest.readWord(stack + 8);
     const repeats = Boolean(guest.readWord(stack + 12));
     const period = Math.max(1, interval);
@@ -38,7 +38,8 @@ export function bindIosRunLoop(guest, objc) {
     objc.retain(target);
     objc.retain(userInfo);
     objc.retain(handle);
-    timers.set(handle, { target, selector, period, repeats, due: performance.now() + period });
+    const now = performance.now();
+    timers.set(handle, { target, selector, period, repeats, due: now + period, lastFired: now });
     return handle;
   }
 
@@ -112,8 +113,10 @@ export function bindIosRunLoop(guest, objc) {
       while (!signal?.aborted && (live || (callbacks < ticks && (timers.size || threads.length)))) {
         const event = await drainInput?.();
         if (event) return { ...event, callbacks };
+        if (signal?.aborted) break;
         const background = await drainThread();
         if (background) return { ...background, callbacks };
+        if (signal?.aborted) break;
         if (!timers.size || paused?.()) {
           if (!live) break;
           await waitForTimer(32, signal);
@@ -121,16 +124,29 @@ export function bindIosRunLoop(guest, objc) {
         }
         const [handle, timer] = [...timers].reduce((first, next) => first[1].due <= next[1].due ? first : next);
         if (timer.due > deadline) break;
-        const wait = timer.due - performance.now();
-        if (wait > 0) await waitForTimer(Math.min(wait, live ? 32 : wait), signal);
-        if (signal?.aborted || paused?.() || !timers.has(handle) || timer.due - performance.now() > 1) continue;
-        const missed = Math.max(0, Math.floor((performance.now() - timer.due) / timer.period));
+        const now = performance.now();
+        const wait = timer.due - now;
+        if (wait > 1) {
+          // Pick a timer again after yielding so touches that arrived during the wait run first.
+          await waitForTimer(Math.min(wait, live ? 32 : wait), signal);
+          continue;
+        }
+        const missed = Math.max(0, Math.floor(-wait / timer.period));
         timer.due += (missed + 1) * timer.period;
-        const result = await objc.invoke(timer.target, guest.string(timer.selector), handle);
+        if (live && missed && timer.repeats && timer.selector === frameClock?.selector) {
+          // Resume simulation by one original interval when WebKit could not deliver earlier frames.
+          frameClock.skip(Math.max(0, now - timer.lastFired - timer.period) / 1000);
+        }
+        timer.lastFired = now;
+        const result = await objc.invoke(timer.target, timer.selector, handle);
         if (!timer.repeats) invalidate(handle);
         callbacks++;
         if (result.stop !== 'return') return { ...result, callbacks };
         if (!live && callbacks === 1) deadline = performance.now() + duration;
+        if (live && performance.now() >= timer.due) {
+          // A slow guest callback can leave the next tick overdue. Give WebKit a turn to dispatch input and paint.
+          await waitForTimer(0, signal);
+        }
       }
       return { stop: 'return', callbacks };
     },

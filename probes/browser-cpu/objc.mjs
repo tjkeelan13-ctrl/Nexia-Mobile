@@ -31,7 +31,7 @@ const parents = new Map([
   ['SKProductsRequest', 'SKRequest'],
 ]);
 
-export function createObjc(guest, image) {
+export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {}) {
   guest.map(HEAP, HEAP_SIZE, true);
   let next = HEAP;
   const objects = new Map();
@@ -370,7 +370,7 @@ export function createObjc(guest, image) {
   on('NSDate', '+distantFuture', (receiver) => newObject(receiver, { unixSeconds: 64092211200 }));
   on('NSDate', '-timeIntervalSince1970', (receiver) => doubleResult(objects.get(receiver).unixSeconds));
   on('NSDate', '-timeIntervalSinceReferenceDate', (receiver) =>
-    doubleResult(objects.get(receiver).unixSeconds - 978307200));
+    doubleResult(objects.get(receiver).unixSeconds - 978307200 - referenceDateOffset()));
   on('NSDate', '-timeIntervalSinceDate:', (receiver, other) =>
     doubleResult(objects.get(receiver).unixSeconds - objects.get(other).unixSeconds));
   on('NSDate', '-timeIntervalSinceNow', (receiver) =>

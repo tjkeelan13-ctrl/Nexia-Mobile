@@ -59,6 +59,8 @@ A runtime adapter provides an asynchronous `start` operation and returns a sessi
 
 The game surface suppresses WebKit selection, context callouts and browser zoom gestures while forwarding touch events to the engine. The scrolling battle tiles carry wrapped edge pixels in the unused texture padding, so linear filtering at a join samples the original artwork on both sides. This removes the vertical seam seen during automated WebKit camera scrolling.
 
+The iOS run loop delivers queued touches before the next timer callback and yields to WebKit when a callback runs long. Cartoon Wars 1 advances its simulation by the original timer interval when WebKit misses a frame during a pause or stall. In WebKit, resuming after a multi-second pause or a 600 ms browser stall advanced the engine clock by about 59 ms.
+
 The text bridge measures and draws the font requested by the original engine using shared line layout, alignment, and clipping. It preserves glyph coverage when transferring grayscale and alpha-only bitmaps. Existing artwork textures come from the imported package. The original Ranking request can hand off its link after a user confirmation. The Store menu uses the browser's unavailable-payment capability, with StoreKit failures delivered to the guest.
 
 ## Automated gameplay verification

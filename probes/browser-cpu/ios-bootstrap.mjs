@@ -27,11 +27,17 @@ export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
 }
 
 export function bindIosBootstrap(guest, image, startup, resources, host = {}, autoUpgrade = false) {
-  const objc = createObjc(guest, image);
+  let skippedSeconds = 0;
+  const objc = createObjc(guest, image, { referenceDateOffset: () => skippedSeconds });
   bindIosText(guest, objc);
   const coreGraphics = bindCoreGraphics(guest, objc, resources);
   const files = bindIosFiles(guest, objc, resources);
-  const runLoop = bindIosRunLoop(guest, objc);
+  // Cartoon Wars 1 uses NSDate's reference interval for animation and simulation deltas.
+  const frameClock = resources?.game === 'cartoon-wars-1' ? {
+    selector: 'mainLoop',
+    skip(seconds) { skippedSeconds += seconds; },
+  } : undefined;
+  const runLoop = bindIosRunLoop(guest, objc, { frameClock });
   const foundation = bindIosFoundation(guest, objc, runLoop.current);
   // Blade needs a contiguous 4 MiB texture scratch buffer after loading its base assets and sounds.
   const heapCapacity = resources?.game === 'cartoon-wars-blade' ? 8 * 1024 * 1024 : undefined;
