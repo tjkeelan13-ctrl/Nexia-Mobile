@@ -1,5 +1,6 @@
 import { createDiagnostics } from './diagnostics.js';
 import { fingerprint, inspectPackage } from './package.js';
+import { isPlayableIpa } from './ios-runtime.js';
 import { runtimeFor, startRuntime } from './runtime.js';
 import { openStorage } from './storage.js';
 
@@ -8,7 +9,10 @@ const picker = element('import-file');
 const remove = element('remove-package');
 const play = element('play');
 const checkEngine = element('check-engine');
-const canvas = element('game');
+const playScreen = element('play-screen');
+const gameAlert = element('game-alert');
+const launcher = document.querySelector('main');
+let canvas = element('game');
 const build = document.querySelector('meta[name=app-build]').content;
 const engineProbe = document.querySelector('meta[name=engine-probe]')?.content === 'enabled';
 
@@ -24,6 +28,8 @@ const messages = {
 let storage;
 let active;
 let closeRuntime;
+let gameController;
+let playable = false;
 let offlineReady = false;
 let busy = true;
 let engineCheckStatus;
@@ -51,13 +57,17 @@ const diagnostics = createDiagnostics(history, (events) => storage?.storeDiagnos
 diagnostics.add('host-opened');
 if (!storage) diagnostics.add('storage-unavailable');
 
+async function updatePlayable() {
+  playable = Boolean(engineProbe && active?.metadata.kind === 'ipa' && await isPlayableIpa(active.file));
+}
+
 function render() {
   picker.disabled = busy || !storage;
   element('import-label').setAttribute('aria-disabled', String(picker.disabled));
   remove.hidden = !active || Boolean(closeRuntime);
   remove.disabled = busy;
   const metadata = active?.metadata;
-  const adapter = runtimeFor(metadata?.kind);
+  const adapter = runtimeFor(metadata?.kind, playable);
   play.hidden = !adapter || Boolean(closeRuntime);
   play.disabled = busy;
   checkEngine.hidden = !engineProbe || !active || Boolean(adapter);
@@ -67,7 +77,8 @@ function render() {
       : 'Choose a game file to check compatibility.';
   if (metadata && !adapter) {
     element('engine-status').textContent = engineCheckStatus ??
-      'Package recognized. The original game runtime is unavailable in this build.';
+      (engineProbe ? 'Play requires the original Cartoon Wars 1 iOS 1.1.4 IPA.' :
+        'Package recognized. The original game runtime is unavailable in this build.');
   } else if (adapter && !closeRuntime) {
     element('engine-status').textContent = 'Ready to start the original engine.';
   } else if (!adapter) {
@@ -87,15 +98,11 @@ picker.addEventListener('change', async () => {
     const metadata = await inspectPackage(file);
     metadata.id = await fingerprint(file);
     await storage.importPackage(metadata, file);
-    if (closeRuntime) {
-      await closeRuntime().catch(() => diagnostics.add('engine-failed'));
-      closeRuntime = null;
-      canvas.hidden = true;
-    }
     active = { metadata, file };
+    await updatePlayable();
     engineCheckStatus = undefined;
     diagnostics.add('package-imported');
-    if (!runtimeFor(metadata.kind)) diagnostics.add('engine-unavailable');
+    if (!runtimeFor(metadata.kind, playable)) diagnostics.add('engine-unavailable');
   } catch (error) {
     diagnostics.add(messages[error.code] ? error.code : 'package-store-failed');
     feedback.textContent = messages[error.code] ?? 'The game file could not be saved to this device.';
@@ -114,6 +121,7 @@ remove.addEventListener('click', async () => {
   try {
     await storage.clearActivePackage();
     active = null;
+    playable = false;
     engineCheckStatus = undefined;
     diagnostics.add('package-removed');
   } catch {
@@ -154,23 +162,86 @@ checkEngine.addEventListener('click', async () => {
   render();
 });
 
+function presentAlert({ title, message, buttons, cancel }, select) {
+  element('game-alert-title').textContent = title;
+  element('game-alert-message').textContent = message;
+  const actions = element('game-alert-actions');
+  actions.replaceChildren();
+  function selectButton(index) {
+    if (!gameAlert.open) return;
+    gameAlert.close();
+    select(index);
+  }
+  gameAlert.oncancel = (event) => {
+    event.preventDefault();
+    if (cancel >= 0) selectButton(cancel);
+  };
+  buttons.forEach((text, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = text;
+    button.addEventListener('click', () => selectButton(index));
+    actions.append(button);
+  });
+  gameAlert.showModal();
+}
+
+async function leaveGame() {
+  const controller = gameController;
+  controller?.abort();
+  const close = closeRuntime;
+  closeRuntime = undefined;
+  if (gameAlert.open) gameAlert.close();
+  if (close) {
+    await close();
+    if (gameController === controller) gameController = undefined;
+  }
+  playScreen.hidden = true;
+  element('game-loading').hidden = true;
+  launcher.inert = false;
+  render();
+}
+element('leave-game').addEventListener('click', () => { void leaveGame(); });
+
 play.addEventListener('click', async () => {
-  const adapter = runtimeFor(active?.metadata.kind);
-  if (!adapter || busy || closeRuntime) return;
+  const adapter = runtimeFor(active?.metadata.kind, playable);
+  if (!adapter || busy || gameController) return;
+  const controller = new AbortController();
+  gameController = controller;
+  const fresh = canvas.cloneNode(false);
+  canvas.replaceWith(fresh);
+  canvas = fresh;
   busy = true;
   render();
-  canvas.hidden = false;
+  playScreen.hidden = false;
+  element('game-loading').hidden = false;
+  launcher.inert = true;
+  let failed = false;
+  const status = element('engine-status');
   try {
     closeRuntime = await startRuntime(adapter, {
       canvas, file: active.file, save: storage.saveSlot(active.metadata.id), diagnostics,
+      signal: controller.signal,
+      presentAlert,
+      onStop(engine) {
+        failed = true;
+        diagnostics.add('engine-failed', engine);
+        if (closeRuntime) void leaveGame().then(() => {
+          status.textContent = 'The original engine stopped. Export diagnostics to report the failure.';
+        });
+      },
     });
-    element('engine-status').textContent = 'Original engine running.';
+    if (controller.signal.aborted) await leaveGame();
+    status.textContent = 'Original engine running.';
   } catch {
-    canvas.hidden = true;
+    failed ||= !controller.signal.aborted;
+    await leaveGame();
   } finally {
+    element('game-loading').hidden = true;
     busy = false;
+    if (!closeRuntime) gameController = undefined;
     render();
-    if (!closeRuntime) element('engine-status').textContent = 'Engine startup failed. Export diagnostics to report the failure.';
+    if (failed && !closeRuntime) status.textContent = 'The original engine stopped. Export diagnostics to report the failure.';
   }
 });
 
@@ -217,5 +288,6 @@ prepareOffline().then(() => {
 });
 
 element('build-label').textContent = `Build ${build}`;
+await updatePlayable();
 busy = false;
 render();

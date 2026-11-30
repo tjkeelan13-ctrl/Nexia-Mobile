@@ -36,7 +36,6 @@
       <p id="engine-status" role="status">The game runtime is unavailable in this build.</p>
       <button type="button" id="check-engine" hidden>Check engine startup</button>
       <button type="button" id="play" hidden>Play</button>
-      <canvas id="game" hidden></canvas>
     </section>
     <section aria-labelledby="support-heading">
       <h2 id="support-heading">Troubleshooting</h2>
@@ -46,5 +45,19 @@
     </section>
     <footer id="build-label"></footer>
   </main>
+  <div id="play-screen" hidden>
+    <button type="button" id="leave-game" aria-label="Exit game">Exit</button>
+    <div class="game-viewport">
+      <div class="game-surface">
+        <canvas id="game" width="320" height="480" aria-label="Original game display"></canvas>
+        <p id="game-loading" role="status" hidden>Starting the original game…</p>
+      </div>
+    </div>
+    <dialog id="game-alert" aria-labelledby="game-alert-title" aria-describedby="game-alert-message">
+      <h2 id="game-alert-title"></h2>
+      <p id="game-alert-message"></p>
+      <div id="game-alert-actions" class="actions"></div>
+    </dialog>
+  </div>
 </body>
 </html>

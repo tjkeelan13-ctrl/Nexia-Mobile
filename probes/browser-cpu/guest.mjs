@@ -34,7 +34,7 @@ export function doubleResult(value) {
   return { [registerResult]: [words.getUint32(0, true), words.getUint32(4, true)] };
 }
 
-export function createGuest(wasm, segments) {
+export function createGuest(wasm, segments, signal) {
   const maps = [];
   const services = [];
   const names = new Map();
@@ -116,6 +116,7 @@ export function createGuest(wasm, segments) {
     let instructionSlices = 0;
     let hostCalls = 0;
     while (instructionSlices < 1024 && hostCalls < 524288) {
+      if (signal?.aborted) return { stop: 'cancelled' };
       const stop = STOPS[wasm.probe_guest(cpsr, 16384)];
       const pc = register(15);
       if (stop === 'budget') {
@@ -133,6 +134,7 @@ export function createGuest(wasm, segments) {
       try {
         let value = svc.handler([register(0), register(1), register(2), register(3)], register(13));
         if (typeof value?.then === 'function') value = yield value;
+        if (signal?.aborted) return { stop: 'cancelled' };
         cpsr = wasm.get_guest_cpsr();
         if (value?.[tailCall]) {
           const address = value[tailCall];

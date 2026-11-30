@@ -112,7 +112,29 @@ export function ipaFixture({ truncate = false, architecture = 12 } = {}) {
   return zip.subarray(0, secondHeader + 140);
 }
 
-export function linkedIpaFixture() {
+function stringPlist(properties) {
+  const entries = Object.entries(properties);
+  const strings = [...entries.map(([key]) => key), ...entries.map(([, value]) => value)];
+  const indices = strings.map((_, index) => index + 1);
+  const records = [Buffer.from([0xd0 + entries.length, ...indices])];
+  for (const text of strings) {
+    const header = text.length < 15 ? [0x50 + text.length] : [0x5f, 0x10, text.length];
+    records.push(Buffer.concat([Buffer.from(header), Buffer.from(text, 'ascii')]));
+  }
+  const offsets = [];
+  let at = 8;
+  for (const record of records) {
+    offsets.push(at);
+    at += record.length;
+  }
+  const trailer = Buffer.alloc(32);
+  trailer.set([1, 1], 6);
+  trailer.writeUInt32BE(records.length, 12);
+  trailer.writeUInt32BE(at, 28);
+  return Buffer.concat([Buffer.from('bplist00'), ...records, Buffer.from(offsets), trailer]);
+}
+
+export function linkedIpaFixture({ playable = false } = {}) {
   const bytes = Buffer.alloc(320);
   const word = (offset, value) => bytes.writeUInt32LE(value, offset);
   word(0, 0xfeedface);
@@ -145,16 +167,12 @@ export function linkedIpaFixture() {
   binding.copy(bytes, 272);
   word(256, 0xe59fc000); // ldr ip, [pc]
   word(260, 0xe12fff1c); // bx ip
-  const info = Buffer.alloc(42);
-  info.write('bplist00');
-  info[8] = 0xd0; // Empty dictionary
-  info[9] = 8; // Object offset table
-  info[16] = 1;
-  info[17] = 1;
-  info.writeUInt32BE(1, 22);
-  info.writeUInt32BE(9, 38);
-  return makeZip([
-    [iosRoot + 'Info.plist', info],
+  const files = [
+    [iosRoot + 'Info.plist', stringPlist(playable ? {
+      CFBundleIdentifier: 'Cartoon-Wars', CFBundleVersion: '1.1.4', NSMainNibFile: 'MainWindow',
+    } : {})],
     [iosRoot + 'Cartoon-Wars', bytes],
-  ]);
+  ];
+  if (playable) files.push([iosRoot + 'MainWindow.nib', Buffer.from('intentionally invalid')]);
+  return makeZip(files);
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createGuest } from './guest.mjs';
+import { bindIosAlerts } from './ios-alerts.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
@@ -122,6 +123,27 @@ async function verifyServices(guest, objc) {
   assert.equal(guest.call(objc.message, [timerClass, selector, 0, 0], 0x10, registers).stop, 'return');
   assert.deepEqual(await loop.run(), { stop: 'return', callbacks: 1 });
   assert.equal(ticks, 1);
+
+  let dialog;
+  let select;
+  const alerts = bindIosAlerts(guest, objc, (message, dismiss) => {
+    dialog = message;
+    select = dismiss;
+  });
+  let selected;
+  objc.on('NSObject', '-alertView:clickedButtonAtIndex:', (_receiver, handle, index) => {
+    selected = [handle, index];
+  });
+  const alert = objc.newObject(objc.hostClass('UIAlertView'));
+  const initAlert = objc.cString('initWithTitle:message:delegate:cancelButtonTitle:otherButtonTitles:');
+  [target, objc.stringObject('Cancel'), objc.stringObject('Confirm'), 0].forEach((word, index) =>
+    guest.writeWord(0xffffff00 + index * 4, word));
+  assert.equal(guest.call(objc.message, [alert, initAlert, objc.stringObject('Save'), 0], 0x10, registers).value, alert);
+  assert.equal((await objc.invoke(alert, 'show')).stop, 'return');
+  assert.deepEqual(dialog, { title: 'Save', message: '', buttons: ['Cancel', 'Confirm'], cancel: 0 });
+  select(1);
+  await alerts.drain();
+  assert.deepEqual(selected, [alert, 1]);
 
   const rendererView = objc.newObject(objc.hostClass('UIView'), { multitouch: true });
   const touchDispatcher = bindIosTouches(guest, objc);

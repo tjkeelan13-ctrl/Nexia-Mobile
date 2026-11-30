@@ -117,11 +117,12 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
 
   function bindObject(kind) {
     return ([target, id]) => {
-      const { gl, objects, bindings } = getContext();
+      const { gl, objects, bindings, fixed } = getContext();
       const value = objects.get(id);
       if (id && value?.kind !== kind) throw failure('OpenGL object ' + kind);
       gl['bind' + kind](target, value?.object ?? null);
       bindings.set(target, id);
+      if (kind === 'Texture' && target === gl.TEXTURE_2D) fixed.textureFormat(value?.format);
     };
   }
 
@@ -145,7 +146,7 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
   }
 
   function uploadTexture([target, level, internal, width], stack) {
-    const { gl } = getContext();
+    const { gl, bindings, objects, fixed } = getContext();
     const [height, border, format, type, address] = [0, 4, 8, 12, 16].map((offset) => guest.readWord(stack + offset));
     const channels = new Map([[gl.ALPHA, 1], [gl.LUMINANCE, 1], [gl.LUMINANCE_ALPHA, 2], [gl.RGB, 3], [gl.RGBA, 4]]);
     const packed = [gl.UNSIGNED_SHORT_4_4_4_4, gl.UNSIGNED_SHORT_5_5_5_1, gl.UNSIGNED_SHORT_5_6_5].includes(type);
@@ -162,6 +163,11 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
     }
     gl.texImage2D(target, level, internal, width, height, border, format, type, pixels);
     checkError(gl, 'WebGL texture upload');
+    if (target === gl.TEXTURE_2D && level === 0) {
+      const texture = objects.get(bindings.get(target));
+      if (texture) texture.format = internal;
+      fixed.textureFormat(internal);
+    }
     if (pixels) textures++;
   }
 
@@ -220,10 +226,9 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
     resolve(name) {
       if (Object.hasOwn(calls, name)) return guest.hostFunction(name, calls[name]);
       if (isFixedFunctionCall(name)) return guest.hostFunction(name, (args, stack) => {
-        const { gl, fixed } = getContext();
+        const { fixed } = getContext();
         const result = fixed.calls[name](args, stack);
         if (name === '_glDrawArrays' && args[2]) {
-          checkError(gl, 'WebGL guest draw');
           drawCalls++;
         }
         return result;
@@ -235,5 +240,15 @@ export function bindEagl(guest, objc, { canvas: output, onFrame } = {}) {
     get textures() { return textures; },
     get drawCalls() { return drawCalls; },
     get framebufferStatus() { return framebufferStatus; },
+    close() {
+      for (const { gl, objects, fixed } of contexts.values()) {
+        fixed.close();
+        for (const entry of objects.values()) {
+          gl['delete' + entry.kind](entry.object);
+          if (entry.texture) gl.deleteTexture(entry.texture);
+        }
+      }
+      contexts.clear();
+    },
   };
 }

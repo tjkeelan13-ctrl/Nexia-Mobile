@@ -14,7 +14,7 @@ const parents = new Map([
   ['NSMutableDictionary', 'NSDictionary'], ['NSTimer', 'NSObject'],
   ['NSBundle', 'NSObject'], ['NSURL', 'NSObject'], ['UIImage', 'NSObject'], ['UIFont', 'NSObject'],
   ['AVAudioPlayer', 'NSObject'], ['NSSet', 'NSObject'], ['UIEvent', 'NSObject'], ['UITouch', 'NSObject'],
-  ['UIAccelerometer', 'NSObject'], ['UIDevice', 'NSObject'],
+  ['UIAccelerometer', 'NSObject'], ['UIDevice', 'NSObject'], ['UIAlertView', 'NSObject'],
 ]);
 
 export function createObjc(guest, image) {

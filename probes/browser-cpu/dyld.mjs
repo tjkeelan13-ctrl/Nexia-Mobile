@@ -114,11 +114,12 @@ export function visitFixups(bytes, regions, mode, visit) {
   return count;
 }
 
-export async function runLinkedIos(wasm, image, bindServices = () => () => undefined) {
+export async function runLinkedIos(wasm, image, bindServices = () => () => undefined, signal) {
   if (!image.dyld) throw new Error('Mach-O image has no compressed dyld fixups');
-  const guest = createGuest(wasm, image.segments);
+  const guest = createGuest(wasm, image.segments, signal);
+  let binding;
   try {
-    const binding = bindServices(guest, image);
+    binding = bindServices(guest, image);
     const resolve = binding.resolve ?? binding;
     // The executable is mapped at its preferred address, so the validated rebase slide is zero.
     const relocations = visitFixups(image.dyld.rebase, image.regions, 'rebase', () => {});
@@ -147,6 +148,10 @@ export async function runLinkedIos(wasm, image, bindServices = () => () => undef
     const launch = boot.service === '_UIApplicationMain' ? await binding.launch?.() : undefined;
     return { ...report, boot, ...(launch && { launch }) };
   } finally {
-    guest.close();
+    try {
+      binding?.close?.();
+    } finally {
+      guest.close();
+    }
   }
 }

@@ -3,18 +3,19 @@ const EVENTS = new Set([
   'host-opened', 'storage-unavailable', 'package-imported', 'archive-size', 'invalid-archive',
   'missing-zip-directory', 'truncated-ios-executable', 'unsupported-package', 'unsupported-engine',
   'package-store-failed', 'package-removed', 'offline-ready', 'offline-unavailable',
-  'engine-unavailable', 'engine-started', 'engine-failed', 'save-failed',
+  'engine-unavailable', 'engine-started', 'engine-failed', 'engine-session-ended', 'save-failed', 'audio-failed',
   'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-frame', 'engine-ios-stopped', 'engine-android-jni-ready',
   'engine-android-stopped', 'engine-probe-error',
 ]);
 const ENGINE_EVENTS = new Set([
   'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-frame', 'engine-ios-stopped',
   'engine-android-jni-ready', 'engine-android-stopped', 'engine-probe-error',
+  'engine-failed', 'engine-session-ended',
 ]);
 const PHASES = new Set(['entry', 'native-initializer', 'jni', 'uikit', 'nib-allocation', 'nib-initialization',
   'outlets', 'awake-from-nib', 'delegate', 'layout', 'run-loop', 'draw']);
 const STOPS = new Set(['return', 'missing-service', 'memory-fault', 'undefined-instruction',
-  'breakpoint', 'guest-supervisor-call', 'execution-budget', 'graphics-failure', 'probe-error']);
+  'breakpoint', 'guest-supervisor-call', 'execution-budget', 'graphics-failure', 'probe-error', 'host-error', 'cancelled']);
 const SERVICE = /^(?:Objective-C (?:structure )?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$:]*|_+[A-Za-z0-9_$]+|(?:UIKit|WebGL|OpenGL|EAGL|Core Graphics|NSString|Guest|iOS|Audio) [A-Za-z0-9 -]+)$/;
 const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
   'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices'];

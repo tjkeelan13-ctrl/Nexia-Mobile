@@ -1,5 +1,18 @@
 import { MissingGuestService } from './guest.mjs';
 
+function waitForTimer(delay, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delay);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
 export function bindIosRunLoop(guest, objc) {
   const timers = new Map();
   const limit = 32;
@@ -39,24 +52,30 @@ export function bindIosRunLoop(guest, objc) {
   objc.on('NSTimer', '-userInfo', (handle) => objc.objects.get(handle).userInfo);
 
   return {
-    async run({ limit: ticks = 96, duration = 3500, drainInput } = {}) {
-      let deadline = performance.now() + duration;
+    async run({ limit: ticks = 96, duration = 3500, drainInput, signal, paused } = {}) {
+      const live = Boolean(signal);
+      let deadline = live ? Infinity : performance.now() + duration;
       let callbacks = 0;
-      while (callbacks < ticks && timers.size) {
+      while (!signal?.aborted && (live || (callbacks < ticks && timers.size))) {
+        const event = await drainInput?.();
+        if (event) return { ...event, callbacks };
+        if (!timers.size || paused?.()) {
+          if (!live) break;
+          await waitForTimer(32, signal);
+          continue;
+        }
         const [handle, timer] = [...timers].reduce((first, next) => first[1].due <= next[1].due ? first : next);
         if (timer.due > deadline) break;
         const wait = timer.due - performance.now();
-        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-        if (!timers.has(handle)) continue;
+        if (wait > 0) await waitForTimer(Math.min(wait, live ? 32 : wait), signal);
+        if (signal?.aborted || paused?.() || !timers.has(handle) || timer.due - performance.now() > 1) continue;
         const missed = Math.max(0, Math.floor((performance.now() - timer.due) / timer.period));
         timer.due += (missed + 1) * timer.period;
         const result = await objc.invoke(timer.target, guest.string(timer.selector), handle);
         if (!timer.repeats) invalidate(handle);
         callbacks++;
         if (result.stop !== 'return') return { ...result, callbacks };
-        if (callbacks === 1) deadline = performance.now() + duration;
-        const event = await drainInput?.();
-        if (event) return { ...event, callbacks };
+        if (!live && callbacks === 1) deadline = performance.now() + duration;
       }
       return { stop: 'return', callbacks };
     },

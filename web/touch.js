@@ -6,15 +6,21 @@ export function toViewport(clientX, clientY, rect, width, height) {
   return { x, y, inside: x >= 0 && x < width && y >= 0 && y < height };
 }
 
-export function bindTouches(canvas, send) {
+export function toGameViewport(clientX, clientY, rect, width, height, rotation) {
+  if (rotation !== 'left') return toViewport(clientX, clientY, rect, width, height);
+  const point = toViewport(clientX, clientY, rect, height, width);
+  return point && { x: width - point.y, y: point.x, inside: point.inside };
+}
+
+export function bindTouches(canvas, send, rotation) {
   const active = new Map();
   const listeners = new AbortController();
   const options = { signal: listeners.signal };
   function dispatch(phase, event) {
     const previous = active.get(event.pointerId);
     if (phase !== 'down' && !previous) return;
-    const point = phase === 'cancel' ? previous : toViewport(
-      event.clientX, event.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height,
+    const point = phase === 'cancel' ? previous : toGameViewport(
+      event.clientX, event.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, rotation,
     );
     if (phase === 'down' && (!point?.inside || event.button !== 0)) return;
     if (phase === 'down') canvas.setPointerCapture(event.pointerId);

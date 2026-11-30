@@ -35,15 +35,26 @@ The [WebAssembly startup check](../probes/browser-cpu/README.md) runs the origin
 
 Automated WebKit execution of the original iOS 1.1.4 IPA now completes all five Mach-O constructors and the original UIKit launch delegate, then enters the timer-driven game loop. Calling the original allocation method during UIKit archive loading connects the game view to its renderer. An extended automated run presented 421 frames and uploaded 193 textures. Pixel readback verified rendered game artwork. All 26 bundled WAV files decoded locally, including Microsoft ADPCM with a short final block. The startup check records audio requests while muted.
 
-Automated fixtures verify an actual textured draw and framebuffer presentation, ARM and Thumb fault reporting, UIKit touch dispatch with separate contact IDs, and native file writes through the save adapter. The offline WebKit worker in the desktop test environment stops before context creation. The current build still needs physical iPhone verification of the new milestones. The first playable release requires visible original menus, working in-game controls and audio output, and verified combat and progression saves.
+Automated fixtures verify textured drawing and framebuffer presentation, ARM and Thumb fault reporting, UIKit alerts and separate touch contacts, Web Audio mixing, and native file writes through the save adapter. In the automated WebKit build, Play drives a continuous original iOS game session with a landscape canvas and the original menu and confirmation actions. The startup worker remains available for packages outside the playable path.
 
 The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF image. The first native initializer still faults. The JavaVM and JNI bootstrap, DEX class lookup, and a complete synthetic initializer pass automated checks. The original APK has yet to reach `JNI_OnLoad`.
 
-The build's **Check engine startup** button runs the local package in a WebAssembly worker and adds the result to diagnostic exports. The report includes the engine phase, missing call, faulting instruction and address when available, and graphics and audio counters. Exports use a fixed set of fields and exclude original package contents, local file paths, raw exception text, and saves. The worker and CPU module are cached for offline execution. Play remains gated on meaningful gameplay.
+The build's **Check engine startup** button runs the local package in a WebAssembly worker and adds the result to diagnostic exports. A live session also records its runtime outcome. The report includes the engine phase, missing call, faulting instruction and address when available, and graphics and audio counters. Exports use a fixed set of fields and exclude original package contents, local file paths, raw exception text, and saves.
 
 ## Browser host contract
 
-A runtime adapter provides an asynchronous `start({ canvas, packageFile, saves })` operation and returns a session with `touch(event)` and `close()`. The adapter reads the immutable input file locally, owns its rendering dimensions and game lifecycle, and sends opaque native save data to the host through `saves.commit(Uint8Array)`. The host namespaces saves by package contents and acknowledges commits after the storage transaction completes. Touch events use intrinsic canvas coordinates and retain distinct pointer IDs. The browser cache contains the launcher; runtime resources must be offline-capable before the game is advertised as playable offline.
+A runtime adapter provides an asynchronous `start` operation and returns a session with `touch(event)` and `close()`. The iOS adapter accepts the supported 1.1.4 IPA, reads it locally, renders to a safe-area landscape canvas, and routes native sound to Web Audio. The host namespaces opaque save bytes by package contents and acknowledges commits after IndexedDB transactions complete. Touch events map back to the guest framebuffer and retain distinct pointer IDs. The service worker caches the launcher and runtime for offline relaunch.
+
+## Automated gameplay verification
+
+Tests using the original 1.1.4 IPA drove the same Play button and game surface as the iPhone PWA. They verified the original New Game confirmation, Stage 1 tutorial, combat with units and the castle bow, mana use, earned gold, and Stage 1 victory. Further input reached Stage 2 and purchased a Warrior upgrade with earned gold. The original Save Game confirmation, offline relaunch, and original Continue action restored Stage 2 and the upgraded Warrior from IndexedDB. Audio signal was measured in Web Audio during the session.
+
+To run the gameplay suite locally after compiling the CPU module, supply the paths to the compiled module and a private original IPA:
+
+```sh
+NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
+  NEXIA_TEST_IPA=/private/path/Cartoon-Wars.ipa npm run test:gameplay
+```
 
 ## Feature-complete release gate
 

@@ -1,19 +1,22 @@
 import { bindTouches } from './touch.js';
+import { iosRuntime } from './ios-runtime.js';
 
-// Register a verified compatibility backend here after it boots a supported package.
-const adapters = new Map();
-
-export function runtimeFor(kind) {
-  return adapters.get(kind) ?? null;
+export function runtimeFor(kind, playable = false) {
+  return kind === 'ipa' && playable ? iosRuntime : null;
 }
 
-export async function startRuntime(adapter, { canvas, file, save, diagnostics }) {
+export async function startRuntime(adapter, { canvas, file, save, diagnostics, presentAlert, onStop, signal }) {
   let session;
   let unbind;
   try {
     session = await adapter.start({
       canvas,
       packageFile: file,
+      presentAlert,
+      onStop,
+      onEnd: (engine) => diagnostics.add('engine-session-ended', engine),
+      signal,
+      audioFailed: () => diagnostics.add('audio-failed'),
       saves: {
         load: () => save.load(),
         async commit(bytes) {
@@ -26,14 +29,14 @@ export async function startRuntime(adapter, { canvas, file, save, diagnostics })
         },
       },
     });
-    unbind = bindTouches(canvas, (event) => session.touch(event));
+    unbind = bindTouches(canvas, (event) => session.touch(event), session.rotation);
     diagnostics.add('engine-started');
     return async () => {
       unbind();
       await session.close();
     };
   } catch (error) {
-    diagnostics.add('engine-failed');
+    if (!signal?.aborted) diagnostics.add('engine-failed');
     await session?.close();
     throw error;
   }

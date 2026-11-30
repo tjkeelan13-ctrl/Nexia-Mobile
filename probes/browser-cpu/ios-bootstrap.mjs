@@ -1,6 +1,7 @@
 import { runLinkedIos } from './dyld.mjs';
 import { bindEagl } from './eagl.mjs';
 import { MissingGuestService } from './guest.mjs';
+import { bindIosAlerts } from './ios-alerts.mjs';
 import { bindIosAudio } from './ios-audio.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
@@ -10,12 +11,12 @@ import { parseExecutable } from './mach-o.mjs';
 import { createObjc } from './objc.mjs';
 import { createUIKit, readUIKitStartup } from './uikit-boot.mjs';
 
-export async function runIosBundle(wasm, bundle, { saves, graphics, audio, input, timing } = {}) {
+export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
   const image = parseExecutable(await bundle.read('Cartoon-Wars', 28));
   const startup = await readUIKitStartup(bundle);
   const resources = iosResources(bundle, await saves?.load(), saves);
   return runLinkedIos(wasm, image, (guest, executable) =>
-    bindIosBootstrap(guest, executable, startup, resources, { graphics, audio, input, timing }));
+    bindIosBootstrap(guest, executable, startup, resources, host), host.signal);
 }
 
 export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
@@ -27,6 +28,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
   const native = bindIosNative(guest, objc.allocate);
   const graphics = bindEagl(guest, objc, host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
+  const alerts = bindIosAlerts(guest, objc, host.presentAlert);
   const canary = objc.allocate(4);
   guest.writeWord(canary, crypto.getRandomValues(new Uint32Array(1))[0]);
   const constants = new Map();
@@ -35,6 +37,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
     _kEAGLColorFormatRGBA8: 'RGBA8', _kEAGLColorFormatRGB565: 'RGB565',
   };
   return {
+    close: graphics.close,
     resolve(name) {
       if (name === '___stack_chk_guard') return canary;
       if (Object.hasOwn(constantValues, name)) {
@@ -67,12 +70,15 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}) {
         const ui = createUIKit(guest, objc, startup);
         let result = await ui.launch();
         if (result.stop === 'return' && result.phase === 'delegate') {
-          result = { ...await runLoop.run({ ...host.timing, drainInput: host.input && (async () => {
-            for (const event of (host.input() ?? []).slice(0, 32)) {
+          result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
+            const choice = await alerts.drain();
+            if (choice) return choice;
+            for (const event of (host.input?.() ?? []).slice(0, 32)) {
+              if (alerts.open && event.phase !== 'cancel' && event.phase !== 'up') continue;
               const delivered = await ui.touch(event);
               if (delivered && delivered.stop !== 'return') return delivered;
             }
-          }) }), phase: 'run-loop', initialized: result.initialized };
+          } }), phase: 'run-loop', initialized: result.initialized };
         }
         return { ...result, graphics: graphics.ready, frames: graphics.frames, textures: graphics.textures,
           drawCalls: graphics.drawCalls,

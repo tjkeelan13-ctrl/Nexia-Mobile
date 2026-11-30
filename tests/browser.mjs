@@ -1,48 +1,9 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { chromium, devices, webkit } from 'playwright';
 import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
 
-const mime = {
-  'html': 'text/html', 'js': 'text/javascript', 'mjs': 'text/javascript', 'css': 'text/css',
-  'webmanifest': 'application/manifest+json', 'wasm': 'application/wasm',
-};
-
-async function withLauncher(t, execute) {
-  const server = createServer(async (request, response) => {
-    const pathname = new URL(request.url, 'http://localhost').pathname;
-    const name = pathname.slice('/Nexia-Mobile/'.length) || 'index.html';
-    if (!pathname.startsWith('/Nexia-Mobile/') || !/^(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest)$/.test(name)) {
-      response.writeHead(404).end();
-      return;
-    }
-    try {
-      const bytes = await readFile(new URL('../dist/' + name, import.meta.url));
-      response.writeHead(200, { 'Content-Type': mime[name.split('.').at(-1)] }).end(bytes);
-    } catch {
-      response.writeHead(404).end();
-    }
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { server.close(); server.closeAllConnections(); });
-  const browserType = process.env.NEXIA_BROWSER === 'webkit' ? webkit : chromium;
-  const executablePath = browserType === chromium ? process.env.NEXIA_CHROMIUM_PATH : undefined;
-  const browser = await browserType.launch({ executablePath });
-  t.after(() => browser.close());
-  const context = await browser.newContext({ ...devices['iPhone 15'], defaultBrowserType: browserType.name() });
-  context.setDefaultTimeout(5000);
-  const page = await context.newPage();
-  const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(`http://127.0.0.1:${server.address().port}/Nexia-Mobile/`);
-  await page.getByText('Choose a game file to check compatibility.').waitFor();
-  await execute({ context, page });
-  assert.deepEqual(errors, []);
-}
+import { withLauncher } from './browser-harness.mjs';
 
 test('opens an unrestricted file picker and validates files after selection', async (t) => {
   await withLauncher(t, async ({ page }) => {
@@ -77,6 +38,38 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
     const manifest = await response.json();
     assert.equal(manifest.display, 'fullscreen');
     assert.equal(manifest.orientation, 'landscape');
+  });
+});
+
+test('cleans up a failed playable session and permits another launch',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      await page.locator('#import-file').setInputFiles({
+        name: 'engine.ipa', mimeType: 'application/octet-stream', buffer: linkedIpaFixture({ playable: true }),
+      });
+      const play = page.getByRole('button', { name: 'Play', exact: true });
+      for (let i = 0; i < 2; i++) {
+        await play.click();
+        await page.getByText(/original engine stopped/).waitFor();
+        assert.equal(await page.locator('#play-screen').isVisible(), false);
+        assert.equal(await page.locator('main').getAttribute('inert'), null);
+      }
+    });
+  });
+
+test('mixes guest PCM into the browser audio destination', async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { createGameAudio } = await import('./game-audio.js');
+      const context = new OfflineAudioContext(1, 256, 22050);
+      const failures = [];
+      const audio = createGameAudio(context, () => failures.push(true));
+      audio.play({ channels: 1, sampleRate: 22050, samples: new Int16Array(128).fill(16384) }, { volume: 0.5 });
+      await Promise.resolve();
+      const output = (await context.startRendering()).getChannelData(0);
+      return { level: output[20], silence: output[200], failures: failures.length };
+    });
+    assert.deepEqual(result, { level: 0.25, silence: 0, failures: 0 });
   });
 });
 
@@ -168,12 +161,19 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       glCall('VertexPointer', 2, gl.FLOAT, 0, 0x2040);
       glCall('DrawArrays', gl.TRIANGLE_STRIP, 0, 4);
       const presented = await objc.invoke(context, 'presentRenderbuffer:', gl.RENDERBUFFER);
+      const rgba = [...color];
+      guest.bytes(0x2010, 1)[0] = 127;
+      glCall('TexImage2D', gl.TEXTURE_2D, 0, gl.ALPHA, 1, 1, 0, gl.ALPHA, gl.UNSIGNED_BYTE, 0x2010);
+      glCall('TexEnvi', 0x2300, 0x2200, 0x2100); // GL_MODULATE
+      glCall('Color4f', wordFromFloat(1), wordFromFloat(0.5), 0, wordFromFloat(1));
+      glCall('DrawArrays', gl.TRIANGLE_STRIP, 0, 4);
+      await objc.invoke(context, 'presentRenderbuffer:', gl.RENDERBUFFER);
       guest.close();
-      return { color: [...color], status, complete: gl.FRAMEBUFFER_COMPLETE, frames: bridge.frames,
+      return { rgba, alphaTexture: [...color], status, complete: gl.FRAMEBUFFER_COMPLETE, frames: bridge.frames,
         draws: bridge.drawCalls, presented: presented.value };
     });
-    assert.deepEqual(frame, { color: [32, 144, 224, 255], status: frame.complete, complete: frame.complete,
-      frames: 1, draws: 1, presented: 1 });
+    assert.deepEqual(frame, { rgba: [32, 144, 224, 255], alphaTexture: [255, 128, 0, 255],
+      status: frame.complete, complete: frame.complete, frames: 2, draws: 2, presented: 1 });
   });
 });
 

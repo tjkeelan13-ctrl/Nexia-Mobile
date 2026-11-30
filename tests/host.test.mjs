@@ -6,7 +6,7 @@ import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
 import { createDiagnostics } from '../web/diagnostics.js';
 import { fingerprint, inspectPackage } from '../web/package.js';
 import { runtimeFor } from '../web/runtime.js';
-import { toViewport } from '../web/touch.js';
+import { toGameViewport, toViewport } from '../web/touch.js';
 import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
 
 test('recognizes the Android manifest and deflated ARM ELF despite a misleading filename', async () => {
@@ -37,6 +37,12 @@ test('maps viewport coordinates without stretching and excludes letterbox touch 
   assert.equal(toViewport(200, 100, bounds, 800, 400).inside, false);
   assert.equal(toViewport(420, 240, bounds, 800, 400).inside, false);
   assert.equal(toViewport(0, 0, { ...bounds, width: 0 }, 800, 400), null);
+});
+
+test('maps landscape pointer coordinates back to the portrait guest framebuffer', () => {
+  const rect = { left: 70, top: 9, width: 720, height: 480 };
+  assert.deepEqual(toGameViewport(670, 255, rect, 320, 480, 'left'), { x: 156, y: 400, inside: true });
+  assert.equal(toGameViewport(69, 9, rect, 320, 480, 'left').inside, false);
 });
 
 test('limits diagnostics and exports only known event codes and timestamps', () => {

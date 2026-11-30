@@ -1,0 +1,118 @@
+import { openIosBundle } from './package.js';
+import { createGameAudio } from './game-audio.js';
+
+export async function isPlayableIpa(file) {
+  try {
+    const { parseBundlePlist } = await import('./engine/plist.mjs');
+    const bundle = await openIosBundle(file);
+    const info = parseBundlePlist(await bundle.read('Info.plist'));
+    return info.CFBundleIdentifier === 'Cartoon-Wars' && info.CFBundleVersion === '1.1.4' &&
+      info.NSMainNibFile === 'MainWindow' && bundle.has('MainWindow.nib');
+  } catch {
+    return false;
+  }
+}
+
+export const iosRuntime = {
+  async start({ canvas, packageFile, saves, presentAlert, onStop, onEnd, audioFailed, signal }) {
+    const stop = new AbortController();
+    const closeFromHost = () => stop.abort();
+    signal?.addEventListener('abort', closeFromHost, { once: true });
+    if (signal?.aborted) stop.abort();
+
+    const document = canvas.ownerDocument;
+    const pending = [];
+    let gameAudio;
+    try {
+      gameAudio = createGameAudio(new AudioContext(), audioFailed);
+      gameAudio.resume();
+    } catch {
+      audioFailed();
+    }
+    function onVisibility() {
+      if (document.hidden) gameAudio?.suspend();
+      else gameAudio?.resume();
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    canvas.addEventListener('pointerdown', () => gameAudio?.resume(), { signal: stop.signal });
+
+    let ready = false;
+    let resolveFrame;
+    let rejectFrame;
+    const firstFrame = new Promise((resolve, reject) => {
+      resolveFrame = resolve;
+      rejectFrame = reject;
+    });
+    const onAbort = () => rejectFrame(new Error('Game closed'));
+    stop.signal.addEventListener('abort', onAbort, { once: true });
+    if (stop.signal.aborted) onAbort();
+    const timeout = setTimeout(() => {
+      rejectFrame(new Error('Game startup timed out'));
+      stop.abort();
+    }, 30000);
+
+    const execution = (async () => {
+      try {
+        const [{ runIosBundle }, bundle, wasm] = await Promise.all([
+          import('./engine/ios-bootstrap.mjs'),
+          openIosBundle(packageFile),
+          fetch(new URL('./engine/runtime.wasm', import.meta.url)).then((response) => {
+            if (!response.ok) throw new Error('Engine module unavailable');
+            return response.arrayBuffer();
+          }).then((bytes) => WebAssembly.instantiate(bytes)),
+        ]);
+        if (stop.signal.aborted) return;
+        const report = await runIosBundle(wasm.instance.exports, bundle, {
+          saves, audio: gameAudio, signal: stop.signal, paused: () => document.hidden, presentAlert,
+          input: () => pending.splice(0, 32),
+          graphics: { canvas, onFrame() {
+            if (ready) return;
+            ready = true;
+            resolveFrame();
+          } },
+        });
+        if (!stop.signal.aborted) {
+          onStop(report.launch ?? { phase: 'entry', ...report.boot });
+          rejectFrame(new Error('Original game stopped during startup'));
+        } else if (ready && report.launch) {
+          onEnd(report.launch);
+        }
+      } catch {
+        if (!stop.signal.aborted) {
+          onStop({ phase: 'run-loop', stop: 'host-error' });
+          rejectFrame(new Error('Original game stopped'));
+        }
+      } finally {
+        stop.abort();
+        document.removeEventListener('visibilitychange', onVisibility);
+        signal?.removeEventListener('abort', closeFromHost);
+        await gameAudio?.close().catch(audioFailed);
+      }
+    })();
+
+    try {
+      await firstFrame;
+    } catch (error) {
+      stop.abort();
+      await execution;
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      stop.signal.removeEventListener('abort', onAbort);
+    }
+
+    return {
+      rotation: 'left',
+      touch(event) {
+        if (stop.signal.aborted) return;
+        const last = pending.at(-1);
+        if (event.phase === 'move' && last?.phase === 'move' && last.id === event.id) pending[pending.length - 1] = event;
+        else if (event.phase !== 'move' || pending.length < 64) pending.push(event);
+      },
+      async close() {
+        stop.abort();
+        await execution;
+      },
+    };
+  },
+};

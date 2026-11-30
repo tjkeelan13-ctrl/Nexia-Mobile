@@ -141,12 +141,17 @@ export function bindIosAudio(guest, objc, resources, output) {
   }
   objc.on('AVAudioPlayer', '-stop', stop);
   objc.on('AVAudioPlayer', '-pause', stop);
-  objc.on('AVAudioPlayer', '-isPlaying', (receiver) => Number(objc.objects.get(receiver).playing));
+  objc.on('AVAudioPlayer', '-isPlaying', (receiver) =>
+    Number(output?.isPlaying?.(receiver) ?? objc.objects.get(receiver).playing));
   objc.on('AVAudioPlayer', '-setNumberOfLoops:', (receiver, loops) => { objc.objects.get(receiver).loops = loops | 0; });
   objc.on('AVAudioPlayer', '-setVolume:', (receiver, volume) => {
     const value = new DataView(new ArrayBuffer(4));
     value.setUint32(0, volume, true);
-    objc.objects.get(receiver).volume = Math.max(0, Math.min(1, value.getFloat32(0, true)));
+    const level = Math.max(0, Math.min(1, value.getFloat32(0, true)));
+    if (Number.isFinite(level)) {
+      objc.objects.get(receiver).volume = level;
+      output?.setVolume?.(receiver, level);
+    }
   });
 
   const services = {

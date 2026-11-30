@@ -17,6 +17,10 @@ const TEXTURE_MODES = [0x2100, 0x1e01, 0x2101, 0x0104, 0x0be2, 0x8570];
 const COMBINE_MODES = [0x2100, 0x1e01, 0x0104, 0x8574, 0x8575, 0x84e7, 0x86ae, 0x86af];
 const COMBINE_SOURCES = [0x1702, 0x8576, 0x8577, 0x8578];
 const COMBINE_OPERANDS = [0x0300, 0x0301, 0x0302, 0x0303];
+const PRESENT_POSITION = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+const PRESENT_UV = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
+const WHITE = [1, 1, 1, 1];
+const ORIGIN = [0, 0, 0, 1];
 
 export function isFixedFunctionCall(name) {
   return ['_glEnable', '_glDisable', '_glEnableClientState', '_glDisableClientState',
@@ -77,6 +81,8 @@ const FRAGMENT = `
 precision mediump float;
 uniform bool textured;
 uniform int environment;
+uniform bool alphaOnly;
+uniform bool colorOnly;
 uniform sampler2D image;
 uniform ivec2 combineMode;
 uniform ivec3 rgbSource;
@@ -123,13 +129,16 @@ vec4 combineTexture(vec4 texel) {
 }
 void main() {
   vec4 texel = textured ? texture2D(image, vUV) : vec4(1.);
+  vec3 rgb = alphaOnly ? vColor.rgb : texel.rgb;
+  float alpha = colorOnly ? vColor.a : texel.a;
+  float multipliedAlpha = colorOnly ? vColor.a : vColor.a * texel.a;
   if (!textured) gl_FragColor = vColor;
-  else if (environment == 1) gl_FragColor = texel;
+  else if (environment == 1) gl_FragColor = vec4(rgb, alpha);
   else if (environment == 2) gl_FragColor = vec4(mix(vColor.rgb, texel.rgb, texel.a), vColor.a);
-  else if (environment == 3) gl_FragColor = vec4(vColor.rgb + texel.rgb, vColor.a * texel.a);
-  else if (environment == 4) gl_FragColor = vec4(vColor.rgb * (vec3(1.) - texel.rgb), vColor.a * texel.a);
+  else if (environment == 3) gl_FragColor = vec4(vColor.rgb + texel.rgb, multipliedAlpha);
+  else if (environment == 4) gl_FragColor = vec4(vColor.rgb * (vec3(1.) - texel.rgb), multipliedAlpha);
   else if (environment == 5) gl_FragColor = combineTexture(texel);
-  else gl_FragColor = vColor * texel;
+  else gl_FragColor = vec4(alphaOnly ? vColor.rgb : vColor.rgb * texel.rgb, multipliedAlpha);
 }
 `;
 
@@ -159,11 +168,13 @@ function makeProgram(gl) {
     gl.deleteProgram(program);
     throw new MissingGuestService('WebGL shader linking', { stop: 'graphics-failure' });
   }
-  const names = ['viewProjection', 'textureMatrix', 'textured', 'environment', 'image', 'combineMode',
+  const names = ['viewProjection', 'textureMatrix', 'textured', 'environment', 'alphaOnly', 'colorOnly', 'image', 'combineMode',
     'rgbSource', 'alphaSource', 'rgbOperand', 'alphaOperand', 'combineScale'];
   const uniforms = Object.fromEntries(names.map((name) => [name, gl.getUniformLocation(program, name)]));
   const attributes = Object.fromEntries(ARRAYS.map(({ attr }) =>
-    [attr, { location: gl.getAttribLocation(program, attr), buffer: gl.createBuffer() }]));
+    [attr, { location: gl.getAttribLocation(program, attr), buffer: gl.createBuffer(), capacity: 0 }]));
+  gl.useProgram(program);
+  gl.uniform1i(uniforms.image, 0);
   return { program, uniforms, attributes };
 }
 
@@ -174,61 +185,83 @@ export function createGles1(guest, gl) {
   const pointers = new Map();
   let textured = false;
   let environment = 0;
+  let format = gl.RGBA;
   const combineMode = [0, 0];
   const combineScale = [1, 1];
   const rgbSource = [0, 3, 1];
   const alphaSource = [0, 3, 1];
   const rgbOperand = [0, 0, 2];
   const alphaOperand = [2, 2, 2];
-  let currentColor = [1, 1, 1, 1];
+  let currentColor = WHITE;
   let pipeline;
-  const apply = (matrix) => transforms.set(mode, multiply(transforms.get(mode), matrix));
+  let combined;
+  let combinerVersion = 0;
+  const uploaded = {};
+  function setTransform(matrix) {
+    transforms.set(mode, matrix);
+    if (mode !== MODES[2]) combined = undefined;
+  }
+  const apply = (matrix) => setTransform(multiply(transforms.get(mode), matrix));
 
   function sendArray(attr, values, width, constant) {
-    const { location, buffer } = pipeline.attributes[attr];
+    const state = pipeline.attributes[attr];
+    const { location, buffer } = state;
     if (!values) {
-      gl.disableVertexAttribArray(location);
-      gl.vertexAttrib4f(location, ...constant);
+      if (state.active !== false) gl.disableVertexAttribArray(location);
+      if (state.constant !== constant) gl.vertexAttrib4f(location, ...constant);
+      state.active = false;
+      state.constant = constant;
       return;
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, values, gl.STREAM_DRAW);
-    gl.vertexAttribPointer(location, width, gl.FLOAT, false, 0, 0);
-    gl.enableVertexAttribArray(location);
+    if (state.capacity < values.byteLength) {
+      state.capacity = Math.max(64, values.byteLength);
+      gl.bufferData(gl.ARRAY_BUFFER, state.capacity, gl.STREAM_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, values);
+    if (state.width !== width) gl.vertexAttribPointer(location, width, gl.FLOAT, false, 0, 0);
+    if (!state.active) gl.enableVertexAttribArray(location);
+    state.width = width;
+    state.active = true;
   }
 
-  function useProgram(projection, texture, sample, combine) {
+  function useProgram(projection, texture, sample, combine, pixelFormat) {
     pipeline ??= makeProgram(gl);
-    const { program, uniforms } = pipeline;
-    gl.useProgram(program);
-    gl.uniformMatrix4fv(uniforms.viewProjection, false, projection);
-    gl.uniformMatrix4fv(uniforms.textureMatrix, false, texture);
-    gl.uniform1i(uniforms.textured, Number(sample));
-    gl.uniform1i(uniforms.environment, combine);
-    gl.uniform1i(uniforms.image, 0);
-    if (combine === 5) {
+    const { uniforms } = pipeline;
+    if (uploaded.projection !== projection) gl.uniformMatrix4fv(uniforms.viewProjection, false, projection);
+    if (uploaded.texture !== texture) gl.uniformMatrix4fv(uniforms.textureMatrix, false, texture);
+    if (uploaded.sample !== sample) gl.uniform1i(uniforms.textured, Number(sample));
+    if (uploaded.combine !== combine) gl.uniform1i(uniforms.environment, combine);
+    if (uploaded.pixelFormat !== pixelFormat) {
+      gl.uniform1i(uniforms.alphaOnly, Number(pixelFormat === gl.ALPHA));
+      gl.uniform1i(uniforms.colorOnly, Number(pixelFormat === gl.RGB || pixelFormat === gl.LUMINANCE));
+    }
+    Object.assign(uploaded, { projection, texture, sample, combine, pixelFormat });
+    if (combine === 5 && uploaded.combinerVersion !== combinerVersion) {
       gl.uniform2iv(uniforms.combineMode, combineMode);
       gl.uniform2fv(uniforms.combineScale, combineScale);
       gl.uniform3iv(uniforms.rgbSource, rgbSource);
       gl.uniform3iv(uniforms.alphaSource, alphaSource);
       gl.uniform3iv(uniforms.rgbOperand, rgbOperand);
       gl.uniform3iv(uniforms.alphaOperand, alphaOperand);
+      uploaded.combinerVersion = combinerVersion;
     }
   }
 
-  function loadArray(kind, width, first, count) {
-    if (!enabled.has(kind)) return undefined;
+  function loadArray(kind, first, count) {
     const pointer = pointers.get(kind);
     if (!pointer) throw new MissingGuestService('OpenGL client array pointer');
     const { address, size, type, stride } = pointer;
     const [step, getter, norm] = ARRAY_TYPES.get(type);
     const bytes = guest.bytes(address + first * stride, (count - 1) * stride + size * step);
+    if (type === gl.FLOAT && stride === size * 4 && bytes.byteOffset % 4 === 0) {
+      return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+    }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const values = new Float32Array(count * width);
+    const values = new Float32Array(count * size);
     const normalizer = kind === 0x8076 || type === 0x140c ? norm : 1;
     for (let j = 0; j < count; j++) {
-      for (let i = 0; i < size; i++) values[j * width + i] = view[getter](j * stride + i * step, true) / normalizer;
-      if (size < width && width === 4) values[j * width + 3] = 1;
+      for (let i = 0; i < size; i++) values[j * size + i] = view[getter](j * stride + i * step, true) / normalizer;
     }
     return values;
   }
@@ -247,10 +280,11 @@ export function createGles1(guest, gl) {
     if (first > 0x7fffffff || count > 65536 || !enabled.has(0x8074)) {
       throw new MissingGuestService('OpenGL vertex array bounds');
     }
-    useProgram(multiply(transforms.get(MODES[1]), transforms.get(MODES[0])), transforms.get(MODES[2]), textured, environment);
+    combined ??= multiply(transforms.get(MODES[1]), transforms.get(MODES[0]));
+    useProgram(combined, transforms.get(MODES[2]), textured, environment, format);
     for (const { id, width, attr } of ARRAYS) {
-      const values = loadArray(id, width, first, count);
-      sendArray(attr, values, width, id === 0x8076 ? currentColor : [0, 0, 0, 1]);
+      if (enabled.has(id)) sendArray(attr, loadArray(id, first, count), pointers.get(id).size);
+      else sendArray(attr, undefined, width, id === 0x8076 ? currentColor : ORIGIN);
     }
     gl.drawArrays(primitive, 0, count);
   }
@@ -273,16 +307,23 @@ export function createGles1(guest, gl) {
     else if (property >= 0x8598 && property <= 0x859a) {
       alphaOperand[property - 0x8598] = enumIndex(COMBINE_OPERANDS);
     } else throw new MissingGuestService('OpenGL texture environment parameter');
+    combinerVersion++;
   }
 
   return {
     get textured() { return textured; },
+    textureFormat(value) { format = value ?? gl.RGBA; },
+    close() {
+      if (!pipeline) return;
+      for (const { buffer } of Object.values(pipeline.attributes)) gl.deleteBuffer(buffer);
+      gl.deleteProgram(pipeline.program);
+    },
     present(texture) {
-      useProgram(IDENTITY, IDENTITY, true, 1);
+      useProgram(IDENTITY, IDENTITY, true, 1, gl.RGBA);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      sendArray('position', new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), 2, []);
-      sendArray('texCoord', new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), 2, []);
-      sendArray('color', undefined, 4, [1, 1, 1, 1]);
+      sendArray('position', PRESENT_POSITION, 2);
+      sendArray('texCoord', PRESENT_UV, 2);
+      sendArray('color', undefined, 4, WHITE);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     },
     calls: {
@@ -310,7 +351,7 @@ export function createGles1(guest, gl) {
         if (!transforms.has(value)) throw new MissingGuestService('OpenGL matrix mode');
         mode = value;
       },
-      _glLoadIdentity: () => { transforms.set(mode, new Float32Array(IDENTITY)); },
+      _glLoadIdentity: () => setTransform(IDENTITY),
       _glOrthof: (args, stack) => apply(ortho(...[...args, guest.readWord(stack), guest.readWord(stack + 4)].map(floatFromWord))),
       _glScalef([x, y, z]) {
         apply([floatFromWord(x), 0, 0, 0, 0, floatFromWord(y), 0, 0, 0, 0, floatFromWord(z), 0, 0, 0, 0, 1]);
