@@ -38,20 +38,20 @@ const site = 'https://tjkeelan13-ctrl.github.io/Nexia-Mobile/';
 for (const number of games) {
   const game = 'cartoon-wars-' + number;
   const title = 'Cartoon Wars ' + number;
-  const url = `./${game}.html`;
+  const home = `home-${game}`;
+  const install = `install-${game}`;
   const manifest = JSON.parse(source.get('manifest.webmanifest'));
   const icons = iconSizes.map((size) => ({
     src: `./${game}-${size}.png`, sizes: `${size}x${size}`, type: 'image/png',
   }));
-  const config = JSON.stringify({
-    ...manifest, id: url, start_url: url, name: title, short_name: title, icons,
+  const config = (start) => JSON.stringify({
+    ...manifest, id: `./${start}.html`, start_url: `./${start}.html`, name: title, short_name: title, icons,
   });
-  const install = `install-${game}`;
-  source.set(`${game}.webmanifest`, config);
-  source.set(`${install}.webmanifest`, config);
+  source.set(`${game}.webmanifest`, config(game));
+  source.set(`${install}.webmanifest`, config(game));
+  source.set(`${home}.webmanifest`, config(home));
   const html = source.get('index.html')
     .replace('<title>Nexia Mobile</title>', `<meta name="game-profile" content="${game}">\n  <title>${title}</title>`)
-    .replace('./manifest.webmanifest', `./${install}.webmanifest`)
     .replaceAll('./icon-180.png', icons[0].src)
     // A previously installed worker only matches the unversioned script URL.
     .replace('./app.js', './app.js?install-icons=2')
@@ -59,14 +59,17 @@ for (const number of games) {
       `id="game-icon" width="56" height="56" alt="" src="${icons[0].src}" data-default-src="${icons[0].src}"`)
     .replace('  <link rel="manifest"', [
       `  <meta property="og:title" content="${title}">`,
+      `  <meta name="apple-mobile-web-app-title" content="${title}">`,
       `  <meta property="og:image" content="${new URL(icons[1].src, site).href}">`,
       '  <meta property="og:image:type" content="image/png">',
       '  <meta property="og:image:width" content="512">',
       '  <meta property="og:image:height" content="512">',
       '  <link rel="manifest"',
     ].join('\n'));
-  source.set(`${game}.html`, html);
-  source.set(`${install}.html`, html);
+  // iOS stores the icon at installation. Give the corrected installation its own identity.
+  for (const [page, manifestName] of [[game, install], [install, install], [home, home]]) {
+    source.set(`${page}.html`, html.replace('./manifest.webmanifest', `./${manifestName}.webmanifest`));
+  }
 }
 const hash = createHash('sha256');
 for (const [name, contents] of source) hash.update(name).update(contents);

@@ -29,6 +29,12 @@ if (installed) {
   element('install-help').textContent = 'Import your IPA once. Nexia will reopen it automatically.';
 } else if (profile) {
   element('install-help').textContent = 'In Safari, choose Add to Home Screen and enable Open as Web App.';
+  const newInstall = `home-${profile}.html`;
+  if (location.pathname.split('/').at(-1) !== newInstall) {
+    const link = element('new-home-install');
+    link.href = './' + newInstall;
+    link.hidden = false;
+  }
 }
 
 const messages = {

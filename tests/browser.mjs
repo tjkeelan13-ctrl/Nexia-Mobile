@@ -94,14 +94,15 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
   });
 });
 
-test('serves same-origin game icons on fresh install URLs and keeps them available offline', async (t) => {
+test('serves local icons on independent Home Screen app identities and keeps them available offline', async (t) => {
   await withLauncher(t, async ({ page, context, url }) => {
     const artwork = [];
     for (const number of [1, 2]) {
       const game = `cartoon-wars-${number}`;
       await page.getByRole('link', { name: `Cartoon Wars ${number} install page` }).click();
       await page.getByRole('heading', { level: 1, name: `Cartoon Wars ${number}` }).waitFor();
-      assert.equal(page.url(), new URL(`install-${game}.html`, url).href);
+      const home = `home-${game}`;
+      assert.equal(page.url(), new URL(`${home}.html`, url).href);
       const icon = await page.locator('link[rel=apple-touch-icon]').getAttribute('href');
       const share = await page.locator('meta[property="og:image"]').getAttribute('content');
       assert.equal(icon, `./${game}-180.png`);
@@ -110,7 +111,8 @@ test('serves same-origin game icons on fresh install URLs and keeps them availab
       assert.ok(await page.locator('#game-icon').isVisible());
       assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), icon);
       assert.equal(await page.locator('meta[property="og:title"]').getAttribute('content'), `Cartoon Wars ${number}`);
-      assert.equal(await page.locator('link[rel=manifest]').getAttribute('href'), `./install-${game}.webmanifest`);
+      assert.equal(await page.locator('meta[name="apple-mobile-web-app-title"]').getAttribute('content'), `Cartoon Wars ${number}`);
+      assert.equal(await page.locator('link[rel=manifest]').getAttribute('href'), `./${home}.webmanifest`);
       const response = await page.request.get(page.url());
       const html = await response.text();
       assert.ok(html.includes(`<link rel="apple-touch-icon" sizes="180x180" href="${icon}">`));
@@ -127,6 +129,19 @@ test('serves same-origin game icons on fresh install URLs and keeps them availab
         binary.push(png);
       }
       artwork.push({ icon, share, image, binary });
+
+      for (const alias of [game, `install-${game}`]) {
+        const manifest = await page.request.get(new URL(`${alias}.webmanifest`, url).href);
+        const previous = await manifest.json();
+        assert.equal(previous.id, `./${game}.html`);
+        assert.equal(previous.start_url, previous.id);
+      }
+      await page.goto(new URL(`install-${game}.html`, url).href);
+      const replacement = page.getByRole('link', { name: 'Open the new Home Screen install page' });
+      assert.equal(await replacement.getAttribute('href'), `./${home}.html`);
+      await replacement.click();
+      assert.equal(page.url(), new URL(`${home}.html`, url).href);
+      assert.equal(await replacement.count(), 0);
       await page.getByRole('link', { name: 'All games' }).click();
     }
     assert.notDeepEqual(artwork[0].binary, artwork[1].binary);
@@ -160,7 +175,7 @@ test('serves same-origin game icons on fresh install URLs and keeps them availab
     await context.setOffline(true);
     for (const [number, data] of [[1, firstIcon], [2, secondIcon]]) {
       const name = `cartoon-wars-${number}`;
-      await page.goto(new URL(`install-${name}.html?install=1`, url).href);
+      await page.goto(new URL(`home-${name}.html?install=1`, url).href);
       await page.locator('#game-icon[src^="data:"]').waitFor();
       assert.deepEqual(await page.locator('#game-icon').evaluate(async (img) => {
         await img.decode();
@@ -173,7 +188,7 @@ test('serves same-origin game icons on fresh install URLs and keeps them availab
       assert.equal(await page.locator('meta[property="og:image"]').getAttribute('content'), share);
       assert.equal(await page.getByRole('link', { name: 'Save game icon' }).getAttribute('download'), `${name}-icon.png`);
       const config = await page.evaluate(async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json());
-      assert.equal(config.id, `./${name}.html`);
+      assert.equal(config.id, `./home-${name}.html`);
       assert.equal(config.start_url, config.id);
       assert.equal(config.name, `Cartoon Wars ${number}`);
       assert.equal(config.display, 'fullscreen');
