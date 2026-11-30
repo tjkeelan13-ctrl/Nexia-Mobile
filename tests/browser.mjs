@@ -94,27 +94,42 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
   });
 });
 
-test('provides per-game share and install icons before import and keeps private previews offline', async (t) => {
+test('serves same-origin game icons on fresh install URLs and keeps them available offline', async (t) => {
   await withLauncher(t, async ({ page, context, url }) => {
     const artwork = [];
     for (const number of [1, 2]) {
+      const game = `cartoon-wars-${number}`;
       await page.getByRole('link', { name: `Cartoon Wars ${number} install page` }).click();
       await page.getByRole('heading', { level: 1, name: `Cartoon Wars ${number}` }).waitFor();
-      assert.equal(await page.locator('#game-icon').isVisible(), false);
+      assert.equal(page.url(), new URL(`install-${game}.html`, url).href);
       const icon = await page.locator('link[rel=apple-touch-icon]').getAttribute('href');
       const share = await page.locator('meta[property="og:image"]').getAttribute('content');
-      assert.match(icon, /^https:\/\/is4-ssl\.mzstatic\.com\/.+\/180x180bb\.png$/);
-      assert.equal(share, icon.replace('180x180', '512x512'));
+      assert.equal(icon, `./${game}-180.png`);
+      assert.equal(share, `https://tjkeelan13-ctrl.github.io/Nexia-Mobile/${game}-512.png`);
+      assert.equal(await page.locator('#game-icon').getAttribute('src'), icon);
+      assert.ok(await page.locator('#game-icon').isVisible());
       assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), icon);
       assert.equal(await page.locator('meta[property="og:title"]').getAttribute('content'), `Cartoon Wars ${number}`);
+      assert.equal(await page.locator('link[rel=manifest]').getAttribute('href'), `./install-${game}.webmanifest`);
       const response = await page.request.get(page.url());
       const html = await response.text();
       assert.ok(html.includes(`<link rel="apple-touch-icon" sizes="180x180" href="${icon}">`));
       assert.ok(html.includes(`<meta property="og:image" content="${share}">`));
-      artwork.push({ icon, share });
+      const image = `./${game}-512.png`;
+      const binary = [];
+      for (const [path, size] of [[icon, 180], [image, 512]]) {
+        const asset = await page.request.get(new URL(path, url).href);
+        assert.equal(asset.status(), 200);
+        assert.equal(asset.headers()['content-type'], 'image/png');
+        const png = await asset.body();
+        assert.equal(png.readUInt32BE(16), size);
+        assert.equal(png.readUInt32BE(20), size);
+        binary.push(png);
+      }
+      artwork.push({ icon, share, image, binary });
       await page.getByRole('link', { name: 'All games' }).click();
     }
-    assert.notEqual(artwork[0].icon, artwork[1].icon);
+    assert.notDeepEqual(artwork[0].binary, artwork[1].binary);
 
     async function icon(color) {
       const payload = await page.evaluate((color) => {
@@ -145,14 +160,14 @@ test('provides per-game share and install icons before import and keeps private 
     await context.setOffline(true);
     for (const [number, data] of [[1, firstIcon], [2, secondIcon]]) {
       const name = `cartoon-wars-${number}`;
-      await page.goto(new URL(`${name}.html?install=1`, url).href);
-      await page.locator('#game-icon').waitFor();
+      await page.goto(new URL(`install-${name}.html?install=1`, url).href);
+      await page.locator('#game-icon[src^="data:"]').waitFor();
       assert.deepEqual(await page.locator('#game-icon').evaluate(async (img) => {
         await img.decode();
         return [img.naturalWidth, img.naturalHeight];
       }), [180, 180]);
       assert.equal(await page.locator('#game-icon').getAttribute('src'), data);
-      const { icon, share } = artwork[number - 1];
+      const { icon, share, image } = artwork[number - 1];
       assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), icon);
       assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), icon);
       assert.equal(await page.locator('meta[property="og:image"]').getAttribute('content'), share);
@@ -164,16 +179,20 @@ test('provides per-game share and install icons before import and keeps private 
       assert.equal(config.display, 'fullscreen');
       assert.deepEqual(config.icons, [
         { src: icon, sizes: '180x180', type: 'image/png' },
-        { src: share, sizes: '512x512', type: 'image/png' },
+        { src: image, sizes: '512x512', type: 'image/png' },
       ]);
+      assert.deepEqual(await page.evaluate(async (icons) => Promise.all(icons.map(async ({ src }) => {
+        const resource = await fetch(src);
+        return [resource.ok, resource.headers.get('content-type')];
+      })), config.icons), [[true, 'image/png'], [true, 'image/png']]);
     }
     await setPackage(first);
     await page.getByText('Choose a Cartoon Wars 2 IPA for this Home Screen app.').waitFor();
     assert.equal(await page.locator('#game-icon').getAttribute('src'), secondIcon);
     await page.getByRole('button', { name: 'Remove file' }).click();
-    await page.locator('#game-icon').waitFor({ state: 'hidden' });
+    await page.locator('#game-icon[src="./cartoon-wars-2-180.png"]').waitFor();
     await page.goto(new URL('cartoon-wars-1.html', url).href);
-    await page.locator('#game-icon').waitFor();
+    await page.locator('#game-icon[src^="data:"]').waitFor();
     assert.equal(await page.locator('#game-icon').getAttribute('src'), firstIcon);
   });
 });

@@ -4,8 +4,11 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 const web = new URL('../web/', import.meta.url);
 const dist = new URL('../dist/', import.meta.url);
 const probe = new URL('../probes/browser-cpu/', import.meta.url);
+const games = [1, 2];
+const iconSizes = [180, 512];
 const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'game-icon.js', 'index.html', 'ios-runtime.js', 'manifest.webmanifest', 'package.js',
   'icon-180.png', 'icon-192.png', 'icon-512.png',
+  ...games.flatMap((number) => iconSizes.map((size) => `cartoon-wars-${number}-${size}.png`)),
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
 const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'cartoon-wars-save.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
   'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs', 'ios-files.mjs', 'ios-native.mjs', 'ios-png.mjs',
@@ -31,38 +34,39 @@ if (process.env.NEXIA_ENGINE_WASM_FILE) {
   source.set('index.html', source.get('index.html').replace('name="engine-probe" content="disabled"',
     'name="engine-probe" content="enabled"'));
 }
-const artworkOrigin = 'https://is4-ssl.mzstatic.com';
-// Link to the public App Store artwork. The imported game bundles stay on the device.
-const artworkPaths = [
-  '19/51/51/1951517d-525e-6aec-9ab9-2fa6c3478d73/mzm.pdnmlfzo.png',
-  '9a/2d/19/9a2d1962-8bcb-15a2-3a37-a78dff56ba11/mzm.wxltuqiy.png',
-];
-for (const [index, path] of artworkPaths.entries()) {
-  const number = index + 1;
+const site = 'https://tjkeelan13-ctrl.github.io/Nexia-Mobile/';
+for (const number of games) {
   const game = 'cartoon-wars-' + number;
   const title = 'Cartoon Wars ' + number;
   const url = `./${game}.html`;
   const manifest = JSON.parse(source.get('manifest.webmanifest'));
-  const artwork = `${artworkOrigin}/image/thumb/Purple/v4/${path}`;
-  const icons = [180, 512].map((size) => ({
-    src: `${artwork}/${size}x${size}bb.png`, sizes: `${size}x${size}`, type: 'image/png',
+  const icons = iconSizes.map((size) => ({
+    src: `./${game}-${size}.png`, sizes: `${size}x${size}`, type: 'image/png',
   }));
-  source.set(`${game}.webmanifest`, JSON.stringify({
+  const config = JSON.stringify({
     ...manifest, id: url, start_url: url, name: title, short_name: title, icons,
-  }));
-  source.set(`${game}.html`, source.get('index.html')
+  });
+  const install = `install-${game}`;
+  source.set(`${game}.webmanifest`, config);
+  source.set(`${install}.webmanifest`, config);
+  const html = source.get('index.html')
     .replace('<title>Nexia Mobile</title>', `<meta name="game-profile" content="${game}">\n  <title>${title}</title>`)
-    .replace('./manifest.webmanifest', `./${game}.webmanifest`)
+    .replace('./manifest.webmanifest', `./${install}.webmanifest`)
     .replaceAll('./icon-180.png', icons[0].src)
-    .replace("img-src 'self' data:", `img-src 'self' data: ${artworkOrigin}`)
+    // A previously installed worker only matches the unversioned script URL.
+    .replace('./app.js', './app.js?install-icons=2')
+    .replace('id="game-icon" width="56" height="56" alt="" hidden',
+      `id="game-icon" width="56" height="56" alt="" src="${icons[0].src}" data-default-src="${icons[0].src}"`)
     .replace('  <link rel="manifest"', [
       `  <meta property="og:title" content="${title}">`,
-      `  <meta property="og:image" content="${icons[1].src}">`,
+      `  <meta property="og:image" content="${new URL(icons[1].src, site).href}">`,
       '  <meta property="og:image:type" content="image/png">',
       '  <meta property="og:image:width" content="512">',
       '  <meta property="og:image:height" content="512">',
       '  <link rel="manifest"',
-    ].join('\n')));
+    ].join('\n'));
+  source.set(`${game}.html`, html);
+  source.set(`${install}.html`, html);
 }
 const hash = createHash('sha256');
 for (const [name, contents] of source) hash.update(name).update(contents);

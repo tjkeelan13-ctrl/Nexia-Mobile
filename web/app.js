@@ -95,8 +95,11 @@ async function updateGameIcon() {
   iconPackageId = id;
   const preview = element('game-icon');
   const download = element('save-game-icon');
-  preview.hidden = download.hidden = true;
-  preview.removeAttribute('src');
+  const defaultIcon = preview.dataset.defaultSrc;
+  preview.hidden = !defaultIcon;
+  if (defaultIcon) preview.src = defaultIcon;
+  else preview.removeAttribute('src');
+  download.hidden = true;
   download.removeAttribute('href');
   if (selected?.metadata.kind !== 'ipa') return;
   const icon = await readGameIcon(selected.file).catch(() => undefined);
