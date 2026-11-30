@@ -6,6 +6,8 @@ Provide an installable Home Screen PWA with an appropriate icon, stable manifest
 
 Standalone detection uses the installed display mode and `navigator.standalone`. The app opens the locally stored IPA at the original title, including offline. It shows game setup when a supported game is unavailable or startup fails. The install manifest retains the existing scope, start URL and ID, and includes a dedicated Nexia icon with an Apple touch icon. The game uses its existing safe-area landscape presentation and requests landscape where WebKit permits it. Portrait mode offers a rotate hint and the first game touch can activate audio.
 
+The combined Nexia launcher retains its existing Home Screen identity. Each game also has an optional install page with its own title, manifest ID and start URL. It shows and exports the original icon extracted locally from a selected IPA and sets that icon as its Apple touch icon. The published app uses Nexia artwork as its fallback and has no packaged Cartoon Wars icons. WebKit tests verify the local icon and install metadata across offline reloads. iPhone SpringBoard icon capture remains unverified.
+
 Tapping the blank margin opens Device options without occupying the original scene. Backup and diagnostics operations are available there, along with a deliberate return to game setup. The incoming service worker waits for the current app page to close before switching builds, so a live game session keeps its matching cached runtime.
 
 The Home Screen display mode, storage isolation and relaunch are simulated in automated WebKit tests. Fullscreen chrome, rotation, audio activation and Home Screen storage behavior need verification on the physical target device.

@@ -99,7 +99,7 @@ export function apkFixture({ id = 'com.gamevil.cartoonwars.one.global', cpu = 40
   ], { descriptor: true });
 }
 
-export function ipaFixture({ truncate = false, architecture = 12, app = 'Cartoon-Wars', encrypted = false } = {}) {
+export function ipaFixture({ truncate = false, architecture = 12, app = 'Cartoon-Wars', encrypted = false, icon } = {}) {
   const exe = Buffer.alloc(4096);
   exe.writeUInt32LE(0xfeedface);
   exe.writeUInt32LE(architecture, 4);
@@ -114,6 +114,7 @@ export function ipaFixture({ truncate = false, architecture = 12, app = 'Cartoon
   const zip = makeZip([
     [root + 'Info.plist', Buffer.from('synthetic fixture')],
     [root + app, exe],
+    ...(icon ? [[root + 'Icon@2x.png', icon]] : []),
   ], { compress: false });
   if (!truncate) return zip;
   const secondHeader = zip.indexOf(Buffer.from('504b0304', 'hex'), 4);

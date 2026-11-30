@@ -31,6 +31,7 @@ async function launchFixture(guest) {
   const data = 0x2200;
   const metaData = 0x2240;
   const methods = 0x2300;
+  const ivars = 0x2350;
   const init = 0x2400;
   const launch = 0x2420;
   const objc = createObjc(guest, { classList: { address: 0x2000, count: 1 } });
@@ -38,10 +39,11 @@ async function launchFixture(guest) {
     [0x2000, cls], [cls, meta], [cls + 4, objc.hostClass('UIView')], [cls + 16, data],
     [meta + 4, objc.hostClass('UIView')], [meta + 16, metaData],
     [metaData + 8, 8], [metaData + 16, objc.cString('FixtureView')],
-    [data + 8, 8], [data + 16, objc.cString('FixtureView')], [data + 20, methods],
+    [data + 8, 8], [data + 16, objc.cString('FixtureView')], [data + 20, methods], [data + 28, ivars],
     [methods, 12], [methods + 4, 2],
     [methods + 8, objc.cString('initWithCoder:')], [methods + 16, init],
     [methods + 20, objc.cString('applicationDidFinishLaunching:')], [methods + 28, launch],
+    [ivars, 20], [ivars + 4, 1], [ivars + 8, 0x2380], [ivars + 12, objc.cString('fixtureFlag')], [0x2380, 4],
     [init, 0xe3a0102a], [init + 4, 0xe5801004], [init + 8, 0xe12fff1e],
     [launch, 0xe5900004], [launch + 4, 0xe12fff1e],
   ];
@@ -78,6 +80,14 @@ async function verifyServices(guest, objc) {
   assert.equal(guest.call(resolveClass, [objc.stringObject('UnknownFixtureClass')]).value, 0);
   assert.equal(guest.call(objc.resolve('_class_getSuperclass'), [view]).value, objc.hostClass('UIView'));
   assert.equal(guest.call(objc.resolve('_class_getInstanceSize'), [view]).value, 8);
+  const instance = objc.newObject(view);
+  assert.equal(guest.call(objc.resolve('_object_getClass'), [instance]).value, view);
+  const ivar = guest.call(objc.resolve('_class_getInstanceVariable'), [view, objc.cString('fixtureFlag')]).value;
+  assert.equal(guest.string(guest.call(objc.resolve('_ivar_getName'), [ivar]).value), 'fixtureFlag');
+  assert.equal(guest.call(objc.resolve('_ivar_getOffset'), [ivar]).value, 4);
+  assert.equal(guest.call(objc.resolve('_class_getIvarLayout'), [view]).value, 0);
+  const method = guest.call(objc.resolve('_class_getInstanceMethod'), [view, objc.cString('initWithCoder:')]).value;
+  assert.equal(guest.readWord(method + 8), 0x2400);
   const stringClass = objc.hostClass('NSString');
   const string = objc.newObject(stringClass);
   const formatted = await objc.invoke(string, 'initWithFormat:', objc.stringObject('%c'), 65);

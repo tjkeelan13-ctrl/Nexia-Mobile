@@ -22,11 +22,11 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET' || !event.request.url.startsWith(self.registration.scope)) return;
   const url = new URL(event.request.url);
   const fallback = new URL('./index.html', self.registration.scope).href;
-  const isHome = url.pathname === new URL(self.registration.scope).pathname || url.href === fallback;
-  if (event.request.mode === 'navigate' && isHome) {
+  const page = url.pathname === new URL(self.registration.scope).pathname ? fallback : url.origin + url.pathname;
+  if (event.request.mode === 'navigate' && page.endsWith('.html') && urls.has(page)) {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
-      return (await cache.match(fallback)) ?? fetch(event.request);
+      return (await cache.match(page)) ?? fetch(event.request);
     })());
   } else if (urls.has(url.href)) {
     event.respondWith((async () => {

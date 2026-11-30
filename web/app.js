@@ -1,4 +1,5 @@
 import { createDiagnostics } from './diagnostics.js';
+import { readGameIcon } from './game-icon.js';
 import { fingerprint, gameName, inspectPackage } from './package.js';
 import { isPlayableIpa } from './ios-runtime.js';
 import { runtimeFor, startRuntime } from './runtime.js';
@@ -18,10 +19,16 @@ const launcher = document.querySelector('main');
 let canvas = element('game');
 const build = document.querySelector('meta[name=app-build]').content;
 const engineProbe = document.querySelector('meta[name=engine-probe]')?.content === 'enabled';
+const profile = document.querySelector('meta[name=game-profile]')?.content;
+const fitsProfile = (entry) => !profile || (entry?.kind === 'ipa' && (entry.game ?? 'cartoon-wars-1') === profile);
 const installed = navigator.standalone === true || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
+element('install-pages').hidden = Boolean(profile || installed);
+element('all-games').hidden = !profile || installed;
 if (installed) {
   playScreen.dataset.installed = '';
   element('install-help').textContent = 'Import your IPA once. Nexia will reopen it automatically.';
+} else if (profile) {
+  element('install-help').textContent = 'Import the IPA to show its original icon. In Safari, choose Add to Home Screen and enable Open as Web App.';
 }
 
 const messages = {
@@ -31,6 +38,7 @@ const messages = {
   'truncated-ios-executable': 'This IPA cuts off inside the iOS executable. A complete copy is required.',
   'unsupported-package': 'This file does not match the supported Cartoon Wars package layouts.',
   'unsupported-engine': 'The file contains an unexpected executable format.',
+  'wrong-game-profile': profile ? `Choose a ${gameName(profile)} IPA for this Home Screen app.` : '',
 };
 
 let storage;
@@ -43,6 +51,7 @@ let playable = false;
 let offlineReady = false;
 let busy = true;
 let engineCheckStatus;
+let iconPackageId;
 
 const engineCheckMessages = {
   'engine-ios-uikit': 'Original iOS code reached UIKit startup. Gameplay is unavailable in this build.',
@@ -55,10 +64,16 @@ const engineCheckMessages = {
   'engine-probe-error': 'The engine startup check could not finish. Export diagnostics to report it.',
 };
 
+async function readStoredGames() {
+  const last = await storage.activePackage();
+  roster = (await storage.listPackages(last?.metadata)).filter(fitsProfile);
+  active = fitsProfile(last?.metadata) ? last : undefined;
+  if (!active && roster.length) active = await storage.storedPackage(roster.at(-1).id);
+}
+
 try {
   storage = await openStorage();
-  active = await storage.activePackage();
-  roster = await storage.listPackages(active?.metadata);
+  await readStoredGames();
 } catch {
   storage = null;
 }
@@ -73,13 +88,35 @@ async function updatePlayable() {
     active.metadata.game !== 'cartoon-wars-2' && await isPlayableIpa(active.file));
 }
 
+async function updateGameIcon() {
+  const selected = active;
+  const id = selected?.metadata.id;
+  if (iconPackageId === id) return;
+  iconPackageId = id;
+  const preview = element('game-icon');
+  const download = element('save-game-icon');
+  const touchIcon = document.querySelector('link[rel=apple-touch-icon]');
+  const browserIcon = document.querySelector('link[rel=icon]');
+  preview.hidden = download.hidden = true;
+  preview.removeAttribute('src');
+  download.removeAttribute('href');
+  touchIcon.href = browserIcon.href = './icon-180.png';
+  if (selected?.metadata.kind !== 'ipa') return;
+  const icon = await readGameIcon(selected.file).catch(() => undefined);
+  if (!icon || iconPackageId !== id) return;
+  preview.src = download.href = touchIcon.href = browserIcon.href = icon;
+  download.download = `${selected.metadata.game ?? 'cartoon-wars-1'}-icon.png`;
+  preview.hidden = download.hidden = false;
+}
+
 function render() {
   picker.disabled = busy || !storage;
   element('import-label').setAttribute('aria-disabled', String(picker.disabled));
   remove.hidden = !active || Boolean(session);
   remove.disabled = busy;
   const metadata = active?.metadata;
-  element('game-title').textContent = metadata ? gameName(metadata.game) : 'Cartoon Wars';
+  element('game-title').textContent = metadata || profile ? gameName(metadata?.game ?? profile) : 'Cartoon Wars';
+  void updateGameIcon();
   element('stored-games').hidden = roster.length < 2;
   packagePicker.disabled = busy || Boolean(session);
   packagePicker.replaceChildren(...roster.map((item) => new Option(`${gameName(item.game)} · ${item.kind.toUpperCase()}`, item.id)));
@@ -130,11 +167,15 @@ picker.addEventListener('change', async () => {
   feedback.textContent = '';
   try {
     const metadata = await inspectPackage(file);
+    if (!fitsProfile(metadata)) {
+      feedback.textContent = messages['wrong-game-profile'];
+      return;
+    }
     metadata.id = await fingerprint(file);
     if (active?.metadata.id !== metadata.id) {
       await storage.importPackage(metadata, file);
       active = { metadata, file };
-      roster = await storage.listPackages(active.metadata);
+      roster = (await storage.listPackages(active.metadata)).filter(fitsProfile);
       diagnostics.add('package-imported');
       if (metadata.encrypted) diagnostics.add('encrypted-ios-executable');
     }
@@ -175,15 +216,14 @@ packagePicker.addEventListener('change', async () => {
 });
 
 remove.addEventListener('click', async () => {
-  if (busy || !storage) return;
+  if (busy || !storage || !active) return;
   busy = true;
   render();
   const feedback = element('import-error');
   feedback.textContent = '';
   try {
-    await storage.clearActivePackage();
-    active = await storage.activePackage();
-    roster = await storage.listPackages(active?.metadata);
+    await storage.removePackage(active.metadata.id);
+    await readStoredGames();
     await updatePlayable();
     engineCheckStatus = undefined;
     diagnostics.add('package-removed');
@@ -288,7 +328,6 @@ async function startGame() {
   }
   const controller = new AbortController();
   gameController = controller;
-  bindGameGestures(playScreen.querySelector('.game-viewport'), controller.signal);
   busy = true;
   render();
   launcher.hidden = true;
@@ -298,6 +337,7 @@ async function startGame() {
   const fresh = canvas.cloneNode(false);
   canvas.replaceWith(fresh);
   canvas = fresh;
+  bindGameGestures(playScreen.querySelector('.game-viewport'), canvas, controller.signal);
   let failure;
   const stopped = 'The original engine stopped. Export diagnostics to report the failure.';
   const status = element('engine-status');
@@ -342,7 +382,7 @@ play.addEventListener('click', startGame);
 
 function exportDiagnostics(status) {
   const data = diagnostics.export({
-    build, target: gameName(active?.metadata.game), kind: active?.metadata.kind, version: active?.metadata.version, offlineReady,
+    build, target: gameName(active?.metadata.game ?? profile), kind: active?.metadata.kind, version: active?.metadata.version, offlineReady,
   });
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
   const link = document.createElement('a');

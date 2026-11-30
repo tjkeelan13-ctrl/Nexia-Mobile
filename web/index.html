@@ -8,10 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="app-build" content="development">
   <meta name="engine-probe" content="disabled">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Nexia Mobile</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png">
+  <link rel="icon" type="image/png" href="./icon-180.png">
   <link rel="stylesheet" href="./style.css">
   <script type="module" src="./app.js"></script>
 </head>
@@ -19,9 +20,18 @@
   <main hidden>
     <header>
       <p class="brand">Nexia Mobile</p>
-      <h1 id="game-title">Cartoon Wars</h1>
+      <div class="game-heading">
+        <img id="game-icon" width="56" height="56" alt="" hidden>
+        <h1 id="game-title">Cartoon Wars</h1>
+      </div>
       <p class="intro">Import an original game file from the Files app. The file stays on this device.</p>
       <p id="install-help" class="intro">For direct startup, add Nexia to your iPhone Home Screen and import your game there once.</p>
+      <nav id="install-pages" class="actions" aria-label="Home Screen install pages" hidden>
+        <a href="./cartoon-wars-1.html">Cartoon Wars 1 install page</a>
+        <a href="./cartoon-wars-2.html">Cartoon Wars 2 install page</a>
+      </nav>
+      <a id="all-games" href="./" hidden>All games</a>
+      <a id="save-game-icon" hidden download>Save game icon</a>
     </header>
     <section aria-labelledby="package-heading">
       <h2 id="package-heading">Game file</h2>

@@ -178,6 +178,9 @@ export async function openStorage() {
     async listPackages(legacyMetadata) {
       return (await get('settings', 'package-list')) ?? (legacyMetadata ? [legacyMetadata] : []);
     },
+    async storedPackage(id) {
+      return materialize(await get('packages', id));
+    },
     async selectPackage(id) {
       const record = await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
         const entry = tx.objectStore('packages').get(id);
@@ -188,12 +191,13 @@ export async function openStorage() {
       });
       return materialize(record);
     },
-    async clearActivePackage() {
+    async removePackage(id) {
       await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
         withPackageList(tx, (packages, settings, roster, active) => {
-          if (active) packages.delete(active);
-          const remaining = roster.filter((entry) => entry.id !== active);
+          packages.delete(id);
+          const remaining = roster.filter((entry) => entry.id !== id);
           settings.put(remaining, 'package-list');
+          if (active !== id) return;
           const next = remaining.at(-1);
           if (next) settings.put(next.id, 'active-package');
           else settings.delete('active-package');

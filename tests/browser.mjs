@@ -94,6 +94,64 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
   });
 });
 
+test('uses each privately imported icon on a distinct cached Home Screen install page', async (t) => {
+  await withLauncher(t, async ({ page, context, url }) => {
+    async function icon(color) {
+      const payload = await page.evaluate((color) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 12;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 12, 12);
+        return canvas.toDataURL().split(',')[1];
+      }, color);
+      return Buffer.from(payload, 'base64');
+    }
+    const first = ipaFixture({ icon: await icon('red') });
+    const second = ipaFixture({ app: 'CW2', encrypted: true, icon: await icon('blue') });
+    async function setPackage(buffer) {
+      await page.locator('#import-file').setInputFiles({ name: 'game.ipa', mimeType: 'application/octet-stream', buffer });
+    }
+    await setPackage(first);
+    await page.locator('#game-icon').waitFor();
+    const firstIcon = await page.locator('#game-icon').getAttribute('src');
+    await setPackage(second);
+    await page.getByRole('heading', { level: 1, name: 'Cartoon Wars 2' }).waitFor();
+    await page.locator('#game-icon').waitFor();
+    const secondIcon = await page.locator('#game-icon').getAttribute('src');
+    assert.match(firstIcon, /^data:image\/png;base64,/);
+    assert.notEqual(firstIcon, secondIcon);
+    await page.getByText('The Nexia launcher is available offline.').waitFor();
+    await context.setOffline(true);
+    for (const [number, data] of [[1, firstIcon], [2, secondIcon]]) {
+      const name = `cartoon-wars-${number}`;
+      await page.goto(new URL(`${name}.html?install=1`, url).href);
+      await page.locator('#game-icon').waitFor();
+      assert.deepEqual(await page.locator('#game-icon').evaluate(async (img) => {
+        await img.decode();
+        return [img.naturalWidth, img.naturalHeight];
+      }), [180, 180]);
+      assert.equal(await page.locator('#game-icon').getAttribute('src'), data);
+      assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), data);
+      assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), data);
+      assert.equal(await page.getByRole('link', { name: 'Save game icon' }).getAttribute('download'), `${name}-icon.png`);
+      const config = await page.evaluate(async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json());
+      assert.equal(config.id, `./${name}.html`);
+      assert.equal(config.start_url, config.id);
+      assert.equal(config.name, `Cartoon Wars ${number}`);
+      assert.equal(config.display, 'fullscreen');
+    }
+    await setPackage(first);
+    await page.getByText('Choose a Cartoon Wars 2 IPA for this Home Screen app.').waitFor();
+    assert.equal(await page.locator('#game-icon').getAttribute('src'), secondIcon);
+    await page.getByRole('button', { name: 'Remove file' }).click();
+    await page.locator('#game-icon').waitFor({ state: 'hidden' });
+    await page.goto(new URL('cartoon-wars-1.html', url).href);
+    await page.locator('#game-icon').waitFor();
+    assert.equal(await page.locator('#game-icon').getAttribute('src'), firstIcon);
+  });
+});
+
 test('fits the scene into the safe viewport without a reserved Exit gutter', async (t) => {
   await withLauncher(t, async ({ page }) => {
     await page.setViewportSize({ width: 560, height: 380 });
@@ -130,7 +188,7 @@ test('suppresses WebKit selection and zoom gestures while preserving game taps',
       const viewport = document.querySelector('.game-viewport');
       const canvas = document.querySelector('#game');
       viewport.parentElement.hidden = false;
-      bindGameGestures(viewport, controller.signal);
+      bindGameGestures(viewport, canvas, controller.signal);
       const received = [];
       const unbind = bindTouches(canvas, (input) => received.push(input.phase), 'left');
       canvas.setPointerCapture = () => {};
@@ -147,10 +205,11 @@ test('suppresses WebKit selection and zoom gestures while preserving game taps',
         target.dispatchEvent(event);
         return event.defaultPrevented;
       }
-      const blocked = ['selectstart', 'contextmenu', 'dblclick', 'dragstart', 'gesturestart', 'gesturechange'].map((name) =>
+      const blocked = ['touchstart', 'selectstart', 'contextmenu', 'dblclick', 'dragstart', 'gesturestart', 'gesturechange'].map((name) =>
         prevented(canvas, name));
       const zoom = [prevented(canvas, 'touchmove', 1), prevented(canvas, 'touchmove', 2), prevented(document, 'gesturestart')];
-      const outside = [prevented(status, 'selectstart'), prevented(status, 'gesturestart')];
+      const outside = [prevented(status, 'selectstart'), prevented(status, 'gesturestart'),
+        prevented(document.querySelector('#play-options'), 'touchstart')];
       const css = getComputedStyle(viewport);
       const result = { blocked, zoom, outside, received, select: css.userSelect, touchAction: css.touchAction,
         viewport: document.querySelector('meta[name=viewport]').content, remainingSelection: document.getSelection().toString() };
@@ -158,9 +217,9 @@ test('suppresses WebKit selection and zoom gestures while preserving game taps',
       unbind();
       return { ...result, afterGame: prevented(canvas, 'gesturestart') };
     });
-    assert.deepEqual(input.blocked, Array(6).fill(true));
+    assert.deepEqual(input.blocked, Array(7).fill(true));
     assert.deepEqual(input.zoom, [false, true, true]);
-    assert.deepEqual(input.outside, [false, false]);
+    assert.deepEqual(input.outside, [false, false, false]);
     assert.deepEqual(input.received, Array.from({ length: 24 }, (_, i) => i % 2 ? 'up' : 'down'));
     assert.equal(input.select, 'none');
     assert.equal(input.touchAction, 'none');

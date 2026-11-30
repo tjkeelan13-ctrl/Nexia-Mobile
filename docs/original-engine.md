@@ -45,6 +45,8 @@ The uploaded iOS archive uses the `CW2` bundle, build `111`, with ARMv7 and ARMv
 
 The original UIKit startup archive parses independently of the executable. Its ARMv7 rebase and binding streams end at the length declared by Mach-O. Nexia now accepts that legacy form while still rejecting incomplete operands and encrypted execution. The iOS bridge also supplies native class lookup, superclass and instance-size queries, and the imported `atanf` and `memset_pattern16` functions. These checks cover package metadata and individual services. The original Cartoon Wars 2 engine has yet to run.
 
+The Objective-C bridge can also read method and instance-variable metadata through the runtime queries imported by Cartoon Wars 2. Synthetic ARM32 classes exercise lookup, ivar names and offsets, and object class lookup. Running the original startup path still requires an unencrypted iOS executable.
+
 The uploaded Android 1.1.2 archive supplies an ARM32 `libgameDSO.so`. The WebAssembly compatibility check applied 39,693 relocations, ran all 74 native initializers, and received JNI 1.4 from `JNI_OnLoad`. The original app still needs its Java-side initialization, Android asset services and graphics context before gameplay can be verified. The startup check stops at JNI and does not enable Play.
 
 Game setup holds one local package per title and format, so importing the second game keeps the first game's IPA and save slot. The active selection survives offline reloads. Each save and backup remains tied to the exact package fingerprint. Neither uploaded archive is included in deployments.

@@ -14,11 +14,14 @@ export function toGameViewport(clientX, clientY, rect, width, height, rotation) 
   return { x: point.inside ? Math.min(width - 1 / 1024, x) : x, y: point.x, inside: point.inside };
 }
 
-export function bindGameGestures(viewport, signal) {
+export function bindGameGestures(viewport, canvas, signal) {
   const document = viewport.ownerDocument;
   const window = document.defaultView;
   const prevent = (event) => event.preventDefault();
   const options = { signal, passive: false };
+  // Cancel the native long-press recognizer before the iOS loupe starts.
+  // The game reads Pointer Events directly and needs no synthesized clicks.
+  canvas.addEventListener('touchstart', prevent, options);
   for (const type of ['selectstart', 'contextmenu', 'dragstart', 'dblclick']) {
     viewport.addEventListener(type, prevent, options);
   }

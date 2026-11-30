@@ -87,16 +87,25 @@ export function createObjc(guest, image) {
     return classAt(address);
   }
 
-  function method(cls, name) {
+  function metadataRecord(cls, name, listOffset, stride) {
     if (cls.host) return 0;
-    const methods = guest.readWord(cls.data + 20);
-    if (!methods) return 0;
-    const stride = guest.readWord(methods) & 0xffff;
-    const count = guest.readWord(methods + 4);
-    if (stride !== 12 || count > 4096) throw new MissingGuestService('Objective-C method table format');
+    const list = guest.readWord(cls.data + listOffset);
+    if (!list) return 0;
+    const entrySize = guest.readWord(list) & 0xffff;
+    const count = guest.readWord(list + 4);
+    if (entrySize !== stride || count > 4096) throw new MissingGuestService('Objective-C metadata table format');
+    const nameOffset = listOffset === 20 ? 0 : 4;
     for (let i = 0; i < count; i++) {
-      const offset = methods + 8 + i * stride;
-      if (guest.string(guest.readWord(offset)) === name) return guest.readWord(offset + 8);
+      const entry = list + 8 + i * stride;
+      if (guest.string(guest.readWord(entry + nameOffset)) === name) return entry;
+    }
+    return 0;
+  }
+
+  function inheritedRecord(cls, name, offset, stride) {
+    for (let depth = 0; cls && depth < 64; depth++, cls = superclass(cls)) {
+      const entry = metadataRecord(cls, name, offset, stride);
+      if (entry) return entry;
     }
     return 0;
   }
@@ -107,7 +116,8 @@ export function createObjc(guest, image) {
     while (cls) {
       if (visited.has(cls.address) || visited.size >= 64) throw new Error('Invalid Objective-C superclass chain');
       visited.add(cls.address);
-      const address = method(cls, name);
+      const entry = metadataRecord(cls, name, 20, 12);
+      const address = entry ? guest.readWord(entry + 8) : 0;
       if (address) return { address };
       const fn = handlers.get(cls.name + (isClass ? '+' : '-') + name);
       if (fn) return { fn };
@@ -306,6 +316,18 @@ export function createObjc(guest, image) {
       });
       if (name === '_class_getInstanceSize') return guest.hostFunction(name, ([value]) => classAt(value)?.size ?? 0);
       if (name === '_class_getSuperclass') return guest.hostFunction(name, ([value]) => superclass(classAt(value))?.address ?? 0);
+      if (name === '_class_getInstanceMethod') return guest.hostFunction(name, ([value, selector]) =>
+        value && selector ? inheritedRecord(classAt(value), guest.string(selector), 20, 12) : 0);
+      if (name === '_class_getInstanceVariable') return guest.hostFunction(name, ([value, ivar]) =>
+        value && ivar ? inheritedRecord(classAt(value), guest.string(ivar), 28, 20) : 0);
+      if (name === '_ivar_getName') return guest.hostFunction(name, ([record]) => record ? guest.readWord(record + 4) : 0);
+      if (name === '_ivar_getOffset') return guest.hostFunction(name, ([record]) => record ? guest.readWord(guest.readWord(record)) : 0);
+      if (name === '_class_getIvarLayout') return guest.hostFunction(name, ([value]) => {
+        const cls = classAt(value);
+        return cls && !cls.host ? guest.readWord(cls.data + 12) : 0;
+      });
+      if (name === '_object_getClass') return guest.hostFunction(name, ([value]) =>
+        value ? (classes.get(value)?.host ? value : guest.readWord(value)) : 0);
       if (name === '_objc_msgSendSuper2' || name === '_objc_msgSendSuper') {
         return guest.hostFunction(name, (args, stack) => send(args, stack, name.endsWith('2') ? 2 : 1));
       }

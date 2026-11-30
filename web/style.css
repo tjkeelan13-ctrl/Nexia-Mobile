@@ -22,6 +22,9 @@ main {
 header { margin-bottom: 1.6rem; }
 .brand { margin: 0; color: #d5eb9b; font-weight: 700; letter-spacing: 0.05em; }
 h1 { margin: 0.1rem 0; font-size: clamp(2rem, 8vw, 3.4rem); line-height: 1.1; }
+.game-heading { display: flex; align-items: center; gap: 0.75rem; }
+#game-icon { flex: none; border-radius: 0.75rem; }
+header a { color: #d5eb9b; }
 h2 { margin: 0; font-size: 1.1rem; }
 
 section {
@@ -97,6 +100,7 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   height: 150%;
   transform: translate(-50%, -50%) rotate(-90deg);
   touch-action: none;
+  -webkit-user-drag: none;
 }
 #game-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none; }
 #play-options {
