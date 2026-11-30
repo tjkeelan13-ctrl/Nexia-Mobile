@@ -28,7 +28,7 @@ if (installed) {
 } else if (profile) {
   element('install-help').textContent = 'In Safari, choose Add to Home Screen and enable Open as Web App.';
   const newInstall = `home-${profile}.html`;
-  if (!['', 'index.html', newInstall].includes(location.pathname.split('/').at(-1))) {
+  if (!['', 'index.html', 'refresh.html', newInstall].includes(location.pathname.split('/').at(-1))) {
     const link = element('new-home-install');
     link.href = './' + newInstall;
     link.hidden = false;
@@ -546,8 +546,11 @@ restorePrevious.addEventListener('click', () => void applyRecovery());
 const offlineStatus = element('offline-status');
 async function prepareOffline() {
   if (!('serviceWorker' in navigator)) throw new Error('Service workers unavailable');
-  const registration = await navigator.serviceWorker.register('./sw.js');
-  if (registration.active) return;
+  const registration = await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' });
+  if (registration.active) {
+    if (location.pathname.endsWith('/refresh.html')) void registration.update().catch(() => {});
+    return;
+  }
   const worker = registration.installing ?? registration.waiting;
   if (worker && worker.state !== 'activated') {
     await new Promise((resolve, reject) => {

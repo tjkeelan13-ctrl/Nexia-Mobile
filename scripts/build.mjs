@@ -89,6 +89,8 @@ for (const [game, title] of games) {
   }
   if (game === homeGame) {
     source.set('index.html', html);
+    // This URL also opens the current release under older cache-first workers.
+    source.set('refresh.html', html);
     source.set('manifest.webmanifest', JSON.stringify({ ...manifest, name: title, short_name: title, icons }));
   }
 }

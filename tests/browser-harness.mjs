@@ -9,6 +9,26 @@ const mime = {
   'webmanifest': 'application/manifest+json', 'wasm': 'application/wasm', 'png': 'image/png',
 };
 
+function oldLauncherWorker(source) {
+  const files = JSON.parse(source.match(/const FILES = (\[.*\]);/)[1]).filter((file) =>
+    file !== 'refresh.html' && !file.includes('cartoon-wars-blade') && !file.startsWith('release-'));
+  return `
+    const CACHE = 'nexia-mobile-before-blade';
+    const scope = new URL(self.registration.scope);
+    const files = new Set(${JSON.stringify(files)}.map((file) => new URL(file, scope).href));
+    self.addEventListener('install', (event) =>
+      event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll([...files]))));
+    self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+    self.addEventListener('fetch', (event) => {
+      const url = new URL(event.request.url);
+      const file = url.pathname === scope.pathname ? new URL('index.html', scope).href : url.origin + url.pathname;
+      if (event.request.method === 'GET' && files.has(file)) {
+        event.respondWith(caches.open(CACHE).then(async (cache) => (await cache.match(file)) ?? fetch(event.request)));
+      }
+    });
+  `;
+}
+
 export async function withLauncher(t, execute, { landscape = false, standalone = false, observe, previousBladeBuild = false } = {}) {
   let newBuild = false;
   const server = createServer(async (request, response) => {
@@ -21,12 +41,7 @@ export async function withLauncher(t, execute, { landscape = false, standalone =
     try {
       let bytes = await readFile(new URL('../dist/' + name, import.meta.url));
       if (previousBladeBuild && !newBuild) {
-        if (name === 'sw.js') {
-          bytes = bytes.toString().replace("const CACHE = 'nexia-mobile-", "const CACHE = 'nexia-mobile-before-blade-")
-            .replace(/const FILES = (\[.*\]);/, (_, files) =>
-              `const FILES = ${JSON.stringify(JSON.parse(files).filter((file) =>
-                !file.includes('cartoon-wars-blade') && !file.startsWith('release-')))};`);
-        }
+        if (name === 'sw.js') bytes = oldLauncherWorker(bytes.toString());
         if (name === 'index.html') bytes = bytes.toString()
           .replace(/^.*home-cartoon-wars-blade\.html.*\n/m, '').replaceAll(/\.\/release-[a-f0-9]{12}\//g, './');
         if (name === 'package.js') bytes = bytes.toString().replace(/^.*app: 'CW_Blade'.*\n/m, '');
@@ -62,4 +77,14 @@ export async function withLauncher(t, execute, { landscape = false, standalone =
   await page.getByText('Choose a game file to check compatibility.').waitFor();
   await execute({ context, page, url, openContext, publishUpdate: () => { newBuild = true; } });
   assert.deepEqual(errors, []);
+}
+
+export async function waitForUpdatedWorker(page) {
+  await page.waitForFunction(async () => {
+    const registration = await navigator.serviceWorker.ready;
+    const keys = await caches.keys();
+    return registration.active === navigator.serviceWorker.controller &&
+      registration.active?.state === 'activated' && !registration.installing && !registration.waiting &&
+      keys.some((key) => key.startsWith('nexia-mobile-update-'));
+  });
 }

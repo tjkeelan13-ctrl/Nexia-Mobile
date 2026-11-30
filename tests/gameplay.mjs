@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { withLauncher } from './browser-harness.mjs';
+import { waitForUpdatedWorker, withLauncher } from './browser-harness.mjs';
 
 const gameFile = process.env.NEXIA_TEST_IPA;
 const gameFile2 = process.env.NEXIA_TEST_CW2_IPA;
@@ -312,7 +312,7 @@ test('opens the original title from the Home Screen and keeps a native save thro
     await context.setOffline(false);
     publishUpdate();
     await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
-    await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.ready).waiting));
+    await waitForUpdatedWorker(page);
     const metadata = await page.locator('meta[name=app-build]').getAttribute('content');
     assert.equal(metadata.startsWith('update-'), false);
     await page.close();

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
 
-import { withLauncher } from './browser-harness.mjs';
+import { waitForUpdatedWorker, withLauncher } from './browser-harness.mjs';
 
 test('opens an unrestricted file picker and validates files after selection', async (t) => {
   await withLauncher(t, async ({ page }) => {
@@ -30,7 +30,7 @@ test('opens an unrestricted file picker and validates files after selection', as
   });
 });
 
-test('opens the Blade install page and imports a Blade IPA while an old launcher worker is active', async (t) => {
+test('updates a cached pre-Blade launcher without closing its tabs or losing the stored IPA', async (t) => {
   await withLauncher(t, async ({ page, context, url, publishUpdate }) => {
     const picker = page.locator('#import-file');
     const blade = { name: 'Blade.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture({ app: 'CW_Blade' }) };
@@ -40,10 +40,24 @@ test('opens the Blade install page and imports a Blade IPA while an old launcher
     await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
     await picker.setInputFiles(blade);
     await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars package layouts/).waitFor();
+    await picker.setInputFiles({ name: 'one.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture() });
+    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
 
     publishUpdate();
+    const fresh = await context.newPage();
+    await fresh.goto(new URL('refresh.html', url).href);
+    await fresh.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+    await fresh.locator('#all-games summary').click();
+    await fresh.getByRole('link', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
+
+    await waitForUpdatedWorker(fresh);
+    assert.equal(await page.getByRole('link', { name: 'Cartoon Wars Blade', exact: true }).count(), 0);
+    await page.reload();
+    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+    await page.locator('#all-games summary').click();
+    await link.click();
     const bladePage = new URL('home-cartoon-wars-blade.html', url).href;
-    await page.goto(bladePage);
+    assert.equal(page.url(), bladePage);
     await page.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
     const manifestURL = await page.locator('link[rel=manifest]').getAttribute('href');
     const manifest = await (await page.request.get(new URL(manifestURL, bladePage).href)).json();
@@ -53,25 +67,32 @@ test('opens the Blade install page and imports a Blade IPA while an old launcher
     assert.equal(manifest.orientation, 'landscape');
     await picker.setInputFiles(blade);
     await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
-
-    await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
-    await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.ready).waiting));
-    await page.close();
-    const reopened = await context.newPage();
-    await reopened.goto(new URL('/outside-app', url).href);
-    await reopened.waitForFunction(async (scope) => {
-      const registration = await navigator.serviceWorker.getRegistration(scope);
-      return registration?.active?.state === 'activated' && !registration.waiting;
-    }, url);
-    await reopened.goto(url);
-    await reopened.locator('#all-games summary').click();
-    const installedLink = reopened.getByRole('link', { name: 'Cartoon Wars Blade', exact: true });
-    await installedLink.waitFor();
+    assert.equal(fresh.isClosed(), false);
     await context.setOffline(true);
-    await installedLink.click();
-    await reopened.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
-    await reopened.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+    await page.reload();
+    await page.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
+    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
   }, { previousBladeBuild: true });
+});
+
+test('loads the current homepage online and falls back to the cached page offline', async (t) => {
+  await withLauncher(t, async ({ page, context, url }) => {
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    const label = page.locator('#build-label');
+    const current = await label.textContent();
+    await page.evaluate(async (homepage) => {
+      const keys = await caches.keys();
+      const cache = await caches.open(keys.find((key) => key.startsWith('nexia-mobile-')));
+      const entry = await cache.match(homepage);
+      const stale = (await entry.text()).replace(/(<meta name="app-build" content=")[^"]+/, '$1cached-example');
+      await cache.put(homepage, new Response(stale, { headers: { 'Content-Type': 'text/html' } }));
+    }, new URL('index.html', url).href);
+    await page.reload();
+    await label.getByText(current, { exact: true }).waitFor();
+    await context.setOffline(true);
+    await page.reload();
+    await page.getByText('Build cached-example', { exact: true }).waitFor();
+  });
 });
 
 test('uses Cartoon Wars 1 as the homepage and discloses only the other games on each page', async (t) => {
