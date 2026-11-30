@@ -79,12 +79,36 @@ export async function verifyBoot(wasm) {
   assert.equal(hasClass('example/Foo'), true);
   assert.equal(hasClass('example/Missing'), false);
 
-  const guest = createGuest(wasm, []);
+  const guest = createGuest(wasm, [], undefined, 0xfffefff0);
   try {
     const scratch = 0x30000000;
     guest.map(scratch, 128, true);
     guest.bytes(scratch + 16, 12).set(new TextEncoder().encode('example/Foo\0'));
-    const { vm } = bindAndroidBootstrap(guest, hasClass);
+    const { vm, resolve } = bindAndroidBootstrap(guest, hasClass);
+    guest.writeWord(scratch + 32, 4);
+    assert.equal(guest.call(0xffff0fc0, [4, 9, scratch + 32]).value, 0);
+    assert.equal(guest.call(0xffff0fc0, [4, 12, scratch + 32]).value, 1);
+    assert.equal(guest.readWord(scratch + 32), 9);
+    const native = (name) => resolve({ name, type: 2, weak: false });
+    const onceControl = scratch + 36;
+    let calls = 0;
+    const initialize = guest.hostFunction('fixture-pthread-once', () => { calls++; });
+    assert.equal(guest.call(native('pthread_once'), [onceControl, initialize]).value, 0);
+    assert.equal(guest.call(native('pthread_once'), [onceControl, initialize]).value, 0);
+    assert.equal(calls, 1);
+    const keyOut = scratch + 40;
+    assert.equal(guest.call(native('pthread_key_create'), [keyOut, 0]).value, 0);
+    const key = guest.readWord(keyOut);
+    assert.equal(guest.call(native('pthread_setspecific'), [key, 42]).value, 0);
+    assert.equal(guest.call(native('pthread_getspecific'), [key]).value, 42);
+    assert.equal(guest.call(native('pthread_key_delete'), [key]).value, 0);
+    assert.equal(guest.call(native('pthread_getspecific'), [key]).value, 0);
+    const mutex = scratch + 44;
+    assert.equal(guest.call(native('pthread_mutex_lock'), [mutex]).value, 0);
+    assert.equal(guest.call(native('pthread_mutex_destroy'), [mutex]).value, 16);
+    assert.equal(guest.call(native('pthread_mutex_unlock'), [mutex]).value, 0);
+    const ctype = guest.readWord(resolve({ name: '_ctype_', type: 1, weak: false }));
+    assert.equal(guest.bytes(ctype + 1 + 65, 1)[0], 0x41);
     const getEnv = guest.readWord(guest.readWord(vm) + 6 * 4);
     assert.equal(guest.call(getEnv, [vm, scratch, 0x10004]).value, 0);
     const env = guest.readWord(scratch);

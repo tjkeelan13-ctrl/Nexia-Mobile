@@ -20,13 +20,55 @@ test('opens an unrestricted file picker and validates files after selection', as
       mimeType: 'application/octet-stream',
       buffer: makeZip([['notes.txt', Buffer.from('unrelated file')]]),
     });
-    await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars 1 package layouts/).waitFor();
+    await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars package layouts/).waitFor();
     await page.getByText('Choose a game file to check compatibility.').waitFor();
 
     await picker.setInputFiles({ name: 'game.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture() });
     await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
     await picker.setInputFiles({ name: 'game.apk', mimeType: 'application/octet-stream', buffer: apkFixture() });
     await page.getByText('APK 1.1.7 · ARM32 · Stored on this device', { exact: true }).waitFor();
+  });
+});
+
+test('keeps both titles and their formats selectable after an offline reload', async (t) => {
+  await withLauncher(t, async ({ page, context }) => {
+    const picker = page.locator('#import-file');
+    const importFile = (name, buffer) => picker.setInputFiles({ name, mimeType: 'application/octet-stream', buffer });
+    const heading = (name) => page.getByRole('heading', { level: 1, name, exact: true });
+    const games = page.getByLabel('Stored games');
+    await importFile('one.ipa', ipaFixture());
+    await heading('Cartoon Wars 1').waitFor();
+    // Existing installations only had an active record. Reproduce that model before adding another game.
+    await page.evaluate(async () => {
+      await new Promise((resolve, reject) => {
+        const open = indexedDB.open('nexia-mobile');
+        open.onerror = reject;
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('settings', 'readwrite');
+          tx.objectStore('settings').delete('package-list');
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onabort = reject;
+        };
+      });
+    });
+    await importFile('two.ipa', ipaFixture({ app: 'CW2', encrypted: true }));
+    await heading('Cartoon Wars 2').waitFor();
+    await page.getByText(/contains an encrypted executable/).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Check engine startup' }).count(), 0);
+    await importFile('two.apk', apkFixture({ id: 'com.gamevil.cartoonwars.two.global', version: '1.1.2' }));
+    await page.getByText('APK 1.1.2 · ARM32 · Stored on this device').waitFor();
+    await page.getByText('The Nexia launcher is available offline.').waitFor();
+    await context.setOffline(true);
+    await page.reload();
+    await heading('Cartoon Wars 2').waitFor();
+    await games.selectOption({ label: 'Cartoon Wars 1 · IPA' });
+    await heading('Cartoon Wars 1').waitFor();
+    await games.selectOption({ label: 'Cartoon Wars 2 · IPA' });
+    await page.getByText(/contains an encrypted executable/).waitFor();
+    await page.getByRole('button', { name: 'Remove file' }).click();
+    await page.getByText('APK 1.1.2 · ARM32 · Stored on this device').waitFor();
+    assert.deepEqual(await games.locator('option').allTextContents(), ['Cartoon Wars 1 · IPA', 'Cartoon Wars 2 · APK']);
   });
 });
 

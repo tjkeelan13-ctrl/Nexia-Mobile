@@ -14,7 +14,7 @@ import { createObjc } from './objc.mjs';
 import { createUIKit, readUIKitStartup } from './uikit-boot.mjs';
 
 export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
-  const executable = await bundle.read('Cartoon-Wars', 28);
+  const executable = await bundle.read(bundle.executable, 28);
   const image = parseExecutable(executable);
   const autoUpgrade = Boolean(saves && await matchesUpgradeCheckpoint(executable));
   const startup = await readUIKitStartup(bundle);

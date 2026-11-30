@@ -4,7 +4,7 @@ Nexia Mobile runs original mobile games locally on Apple ARM64 iPhones. The sole
 
 ## Current build
 
-Nexia runs the original Cartoon Wars 1 iOS 1.1.4 engine through its WebAssembly runtime. Android 1.1.7 APKs and other legacy iOS packages can be imported for compatibility checks.
+Nexia runs the original Cartoon Wars 1 iOS 1.1.4 engine through WebAssembly. Game setup can also retain Cartoon Wars 2 IPA and APK files alongside it. Cartoon Wars 2's Android 1.1.2 engine reaches JNI startup through the compatibility check. Its iOS executable is encrypted in the tested upload, and Cartoon Wars 2 gameplay is pending.
 
 1. Open the site in Safari and choose **Add to Home Screen** with **Open as Web App** enabled.
 2. Open Nexia from its icon and import the original IPA once in that app. Later launches reuse the local IPA and open the original title. Use the original **Continue** button to resume saved progression.

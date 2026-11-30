@@ -30,19 +30,40 @@ export async function openStorage() {
   const put = (name, key, value) => run(db, [name], 'readwrite', (tx) => tx.objectStore(name).put(value, key));
   let useByteStorage = false;
 
+  function withPackageList(tx, change) {
+    const packages = tx.objectStore('packages');
+    const settings = tx.objectStore('settings');
+    const active = settings.get('active-package');
+    const list = settings.get('package-list');
+    list.onsuccess = () => {
+      if (list.result || !active.result) {
+        change(packages, settings, list.result ?? [], active.result);
+        return;
+      }
+      const legacy = packages.get(active.result);
+      legacy.onsuccess = () => change(packages, settings, legacy.result ? [legacy.result.metadata] : [], active.result);
+    };
+  }
+
+  const packageSlot = ({ game = 'cartoon-wars-1', kind }) => `${game}:${kind}`;
+
+  function materialize(record) {
+    if (!record) return undefined;
+    useByteStorage ||= !record.file;
+    return { metadata: record.metadata, file: record.file ?? new Blob([record.bytes]) };
+  }
+
   function putActivePackage(record) {
     const id = record.metadata.id;
     return run(db, ['packages', 'settings'], 'readwrite', (tx) => {
-      const packages = tx.objectStore('packages');
-      const settings = tx.objectStore('settings');
-      const previous = settings.get('active-package');
-      previous.onsuccess = () => {
-        const write = packages.put(record, id);
-        write.onsuccess = () => {
-          if (previous.result && previous.result !== id) packages.delete(previous.result);
-          settings.put(id, 'active-package');
-        };
-      };
+      withPackageList(tx, (packages, settings, roster) => {
+        const slot = packageSlot(record.metadata);
+        const previous = roster.find((entry) => packageSlot(entry) === slot);
+        if (previous && previous.id !== id) packages.delete(previous.id);
+        packages.put(record, id);
+        settings.put([...roster.filter((entry) => packageSlot(entry) !== slot), record.metadata], 'package-list');
+        settings.put(id, 'active-package');
+      });
     });
   }
 
@@ -152,18 +173,31 @@ export async function openStorage() {
         };
         return result;
       });
-      if (!record) return undefined;
-      useByteStorage ||= !record.file;
-      return { metadata: record.metadata, file: record.file ?? new Blob([record.bytes]) };
+      return materialize(record);
+    },
+    async listPackages(legacyMetadata) {
+      return (await get('settings', 'package-list')) ?? (legacyMetadata ? [legacyMetadata] : []);
+    },
+    async selectPackage(id) {
+      const record = await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
+        const entry = tx.objectStore('packages').get(id);
+        entry.onsuccess = () => {
+          if (entry.result) tx.objectStore('settings').put(id, 'active-package');
+        };
+        return entry;
+      });
+      return materialize(record);
     },
     async clearActivePackage() {
       await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
-        const settings = tx.objectStore('settings');
-        const active = settings.get('active-package');
-        active.onsuccess = () => {
-          if (active.result) tx.objectStore('packages').delete(active.result);
-          settings.delete('active-package');
-        };
+        withPackageList(tx, (packages, settings, roster, active) => {
+          if (active) packages.delete(active);
+          const remaining = roster.filter((entry) => entry.id !== active);
+          settings.put(remaining, 'package-list');
+          const next = remaining.at(-1);
+          if (next) settings.put(next.id, 'active-package');
+          else settings.delete('active-package');
+        });
       });
     },
     saveSlot,

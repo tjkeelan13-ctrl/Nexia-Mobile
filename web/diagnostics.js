@@ -1,7 +1,7 @@
 const LIMIT = 100;
 const EVENTS = new Set([
   'host-opened', 'storage-unavailable', 'package-imported', 'archive-size', 'invalid-archive',
-  'missing-zip-directory', 'truncated-ios-executable', 'unsupported-package', 'unsupported-engine',
+  'missing-zip-directory', 'truncated-ios-executable', 'unsupported-package', 'unsupported-engine', 'encrypted-ios-executable',
   'package-store-failed', 'package-removed', 'offline-ready', 'offline-unavailable',
   'engine-unavailable', 'engine-started', 'engine-failed', 'engine-session-ended', 'save-failed', 'save-restored', 'audio-failed',
   'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-frame', 'engine-ios-stopped', 'engine-android-jni-ready',
@@ -16,9 +16,10 @@ const PHASES = new Set(['entry', 'native-initializer', 'jni', 'uikit', 'nib-allo
   'outlets', 'awake-from-nib', 'delegate', 'layout', 'run-loop', 'draw']);
 const STOPS = new Set(['return', 'missing-service', 'memory-fault', 'undefined-instruction',
   'breakpoint', 'guest-supervisor-call', 'execution-budget', 'graphics-failure', 'probe-error', 'host-error', 'cancelled']);
-const SERVICE = /^(?:Objective-C (?:structure )?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$:]*|_+[A-Za-z0-9_$]+|(?:UIKit|WebGL|OpenGL|EAGL|Core Graphics|NSString|Guest|iOS|Audio) [A-Za-z0-9 -]+)$/;
+const SERVICE = /^(?:Objective-C (?:structure )?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$:]*|(?:_+|pthread_|AAsset)[A-Za-z0-9_$]+|(?:UIKit|WebGL|OpenGL|EAGL|Core Graphics|NSString|Guest|iOS|Audio|Android|JNI|JavaVM) [A-Za-z0-9 -]+)$/;
 const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
-  'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices'];
+  'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices',
+  'relocations', 'initializers', 'completed', 'jniVersion'];
 
 function eventRecord(code, at, input) {
   const entry = { code, at };
@@ -47,9 +48,9 @@ export function createDiagnostics(history = [], persist = async () => {}) {
       const snapshot = events.slice();
       writes = writes.then(() => persist(snapshot)).catch(() => {});
     },
-    export({ build, kind, version, offlineReady }) {
+    export({ build, target = 'Cartoon Wars 1', kind, version, offlineReady }) {
       return {
-        schema: 1, build, target: 'Cartoon Wars 1', packageType: kind ?? null,
+        schema: 1, build, target, packageType: kind ?? null,
         packageVersion: version ?? null, offlineShellReady: offlineReady === true,
         events: events.slice(),
       };

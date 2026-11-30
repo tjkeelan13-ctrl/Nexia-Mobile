@@ -26,7 +26,9 @@ self.onmessage = async ({ data: { kind, file } }) => {
       const ready = result.completed === result.initializers && result.boot.stop === 'return' &&
         [0x10001, 0x10002, 0x10004, 0x10006].includes(result.boot.value);
       self.postMessage({ code: ready ? 'engine-android-jni-ready' : 'engine-android-stopped',
-        engine: { phase: result.completed < result.initializers ? 'native-initializer' : 'jni', ...result.boot } });
+        engine: { phase: result.completed < result.initializers ? 'native-initializer' : 'jni', ...result.boot,
+          relocations: result.relocations, initializers: result.initializers, completed: result.completed,
+          ...(ready ? { jniVersion: result.boot.value } : {}) } });
     } else {
       self.postMessage({ code: 'engine-probe-error' });
     }

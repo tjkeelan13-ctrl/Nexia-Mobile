@@ -2,6 +2,7 @@ import { createGuest } from './guest.mjs';
 
 const LOAD_BASE = 0x10000000;
 const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
+const ANDROID_STACK_TOP = 0xfffefff0;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 function need(condition, reason) {
@@ -157,7 +158,7 @@ export function parseElf(bytes) {
 }
 
 export function runLinkedAndroid(wasm, image, bindServices) {
-  const guest = createGuest(wasm, image.segments);
+  const guest = createGuest(wasm, image.segments, undefined, ANDROID_STACK_TOP);
   try {
     const services = bindServices(guest);
     const relocations = image.link(guest, services.resolve);

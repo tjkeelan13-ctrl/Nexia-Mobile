@@ -1,6 +1,5 @@
 const STOPS = ['budget', 'supervisor-call', 'memory-fault', 'undefined-instruction', 'breakpoint'];
 const THUMB = 32;
-const STACK_BASE = 0xfff80000;
 const STACK_SIZE = 512 * 1024;
 const STACK_TOP = 0xfffffff0;
 const HOST_BASE = 0x70000000;
@@ -34,7 +33,7 @@ export function doubleResult(value) {
   return { [registerResult]: [words.getUint32(0, true), words.getUint32(4, true)] };
 }
 
-export function createGuest(wasm, segments, signal) {
+export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   const maps = [];
   const services = [];
   const names = new Map();
@@ -65,7 +64,7 @@ export function createGuest(wasm, segments, signal) {
   const writeWord = (address, word) => view(address, 4).setUint32(0, word, true);
 
   for (const segment of segments) map(segment.address, segment.length, segment.writable, segment.contents);
-  map(STACK_BASE, STACK_SIZE, true);
+  map(stackTop + 16 - STACK_SIZE, STACK_SIZE, true);
   map(HOST_BASE, HOST_SIZE, false);
 
   function hostFunction(name, handler) {
@@ -108,7 +107,7 @@ export function createGuest(wasm, segments, signal) {
     if (args.length > 4) throw new Error('This entry probe accepts up to four register arguments');
     for (let i = 0; i < 16; i++) wasm.set_guest_register(i, initialRegisters[i] ?? 0);
     args.forEach((value, i) => wasm.set_guest_register(i, value));
-    wasm.set_guest_register(13, initialRegisters[13] || STACK_TOP);
+    wasm.set_guest_register(13, initialRegisters[13] || stackTop);
     wasm.set_guest_register(14, returnAddress);
     wasm.set_guest_register(15, (entry & 0xfffffffe) >>> 0);
     let cpsr = status | ((entry & 1) ? THUMB : 0);

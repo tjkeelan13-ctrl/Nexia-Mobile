@@ -5,7 +5,7 @@ import { bindUpgradeCheckpoint } from '../probes/browser-cpu/cartoon-wars-save.m
 import { decodeWave } from '../probes/browser-cpu/ios-audio.mjs';
 import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
 import { createDiagnostics } from '../web/diagnostics.js';
-import { fingerprint, inspectPackage } from '../web/package.js';
+import { fingerprint, inspectPackage, openIosBundle } from '../web/package.js';
 import { runtimeFor } from '../web/runtime.js';
 import { toGameViewport, toViewport } from '../web/touch.js';
 import { drawableScale } from '../web/ios-runtime.js';
@@ -14,7 +14,7 @@ import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
 
 test('recognizes the Android manifest and deflated ARM ELF despite a misleading filename', async () => {
   const input = new File([apkFixture()], 'other.zip');
-  assert.deepEqual(await inspectPackage(input), { kind: 'apk', architecture: 'ARM32', version: '1.1.7' });
+  assert.deepEqual(await inspectPackage(input), { kind: 'apk', game: 'cartoon-wars-1', architecture: 'ARM32', version: '1.1.7' });
   assert.match(await fingerprint(input), /^[a-f0-9]{64}$/);
 });
 
@@ -27,6 +27,17 @@ test('recognizes a legacy IPA layout and detects a cut-off executable', async ()
   assert.equal((await inspectPackage(new Blob([ipaFixture()]))).kind, 'ipa');
   await assert.rejects(() => inspectPackage(new Blob([ipaFixture({ truncate: true })])), { code: 'truncated-ios-executable' });
   await assert.rejects(() => inspectPackage(new Blob([ipaFixture({ architecture: 7 })])), { code: 'unsupported-engine' });
+});
+
+test('recognizes the second game in both formats and identifies the encrypted IPA', async () => {
+  const apk = new Blob([apkFixture({ id: 'com.gamevil.cartoonwars.two.global', version: '1.1.2' })]);
+  assert.deepEqual(await inspectPackage(apk), { kind: 'apk', game: 'cartoon-wars-2', architecture: 'ARM32', version: '1.1.2' });
+  const ipa = new Blob([ipaFixture({ app: 'CW2', encrypted: true })]);
+  assert.deepEqual(await inspectPackage(ipa), { kind: 'ipa', game: 'cartoon-wars-2', architecture: 'ARM32', version: null, encrypted: true });
+  const bundle = await openIosBundle(ipa);
+  assert.equal(bundle.executable, 'CW2');
+  assert.equal(bundle.applicationPath, '/Application/CW2.app');
+  assert.equal((await bundle.read(bundle.executable)).length, 4096);
 });
 
 test('rejects ZIP archives with duplicate member names', async () => {

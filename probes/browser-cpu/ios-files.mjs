@@ -3,9 +3,11 @@ import { decodeFiles, encodeFiles, FILE_LIMIT, member, SAVE_LIMIT } from './save
 const BUNDLE = '/Application/Cartoon-Wars.app';
 const DOCUMENTS = '/Documents';
 export function iosResources(bundle, saveData = null, saves) {
+  const bundlePath = bundle?.applicationPath ?? BUNDLE;
   return {
+    bundlePath,
     bundleMember(path) {
-      return member(path.startsWith(BUNDLE + '/') ? path.slice(BUNDLE.length + 1) : path);
+      return member(path.startsWith(bundlePath + '/') ? path.slice(bundlePath.length + 1) : path);
     },
     has: (name) => Boolean(name && bundle?.has(name)),
     read: (name) => bundle.read(name, 0),
@@ -15,6 +17,7 @@ export function iosResources(bundle, saveData = null, saves) {
 }
 
 export function bindIosFiles(guest, objc, resources) {
+  const bundlePath = resources?.bundlePath ?? BUNDLE;
   const streams = new Map();
   const documents = resources?.documents ?? new Map();
   const bundleObject = objc.newObject(objc.hostClass('NSBundle'));
@@ -22,12 +25,12 @@ export function bindIosFiles(guest, objc, resources) {
   const openCapacity = 64;
 
   objc.on('NSBundle', '+mainBundle', () => bundleObject);
-  objc.on('NSBundle', '-bundlePath', () => objc.stringObject(BUNDLE));
-  objc.on('NSBundle', '-resourcePath', () => objc.stringObject(BUNDLE));
+  objc.on('NSBundle', '-bundlePath', () => objc.stringObject(bundlePath));
+  objc.on('NSBundle', '-resourcePath', () => objc.stringObject(bundlePath));
   objc.on('NSBundle', '-pathForResource:ofType:', (_receiver, name, extension) => {
     if (!name) return 0;
     const requested = objc.readString(name) + (extension ? '.' + objc.readString(extension) : '');
-    return resources?.has(member(requested)) ? newString(BUNDLE + '/' + requested) : 0;
+    return resources?.has(member(requested)) ? newString(bundlePath + '/' + requested) : 0;
   });
   objc.on('NSString', '-stringByAppendingPathComponent:', (receiver, component) => {
     const parent = objc.readString(receiver);

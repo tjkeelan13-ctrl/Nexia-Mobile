@@ -37,7 +37,15 @@ Automated WebKit execution of the original iOS 1.1.4 IPA now completes all five 
 
 Automated fixtures verify textured drawing and framebuffer presentation, ARM and Thumb fault reporting, UIKit alerts and separate touch contacts, Web Audio mixing, and native file writes through the save adapter. In the automated WebKit build, Play drives a continuous original iOS game session with a landscape canvas and the original menu and confirmation actions. The startup worker remains available for packages outside the playable path.
 
-The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF image. The first native initializer still faults. The JavaVM and JNI bootstrap, DEX class lookup, and a complete synthetic initializer pass automated checks. The original APK has yet to reach `JNI_OnLoad`.
+The fallback APK loader applied 39,894 relocations to the original 1.1.7 ELF image, completed all 64 native initializers, and returned JNI 1.4 from `JNI_OnLoad`. ARM Linux compare-and-exchange and the initial single-threaded Bionic runtime services let the native constructors run. Java activity startup, rendering and gameplay remain pending on the APK path.
+
+## Cartoon Wars 2 compatibility
+
+The uploaded iOS archive uses the `CW2` bundle, build `111`, with ARMv7 and ARMv7s executable slices. Both slices declare encryption. Nexia detects this on import and keeps execution disabled for that package.
+
+The uploaded Android 1.1.2 archive supplies an ARM32 `libgameDSO.so`. The WebAssembly compatibility check applied 39,693 relocations, ran all 74 native initializers, and received JNI 1.4 from `JNI_OnLoad`. The original app still needs its Java-side initialization, Android asset services and graphics context before gameplay can be verified. The startup check stops at JNI and does not enable Play.
+
+Game setup holds one local package per title and format, so importing the second game keeps the first game's IPA and save slot. The active selection survives offline reloads. Each save and backup remains tied to the exact package fingerprint. Neither uploaded archive is included in deployments.
 
 The build's **Check engine startup** button runs the local package in a WebAssembly worker and adds the result to diagnostic exports. A live session also records its runtime outcome. The report includes the engine phase, missing call, faulting instruction and address when available, and graphics and audio counters. Exports use a fixed set of fields and exclude original package contents, local file paths, raw exception text, and saves.
 

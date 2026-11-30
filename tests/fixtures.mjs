@@ -86,26 +86,34 @@ export function makeZip(files, { compress = true, descriptor = false } = {}) {
   return Buffer.concat([...locals, ...central, end]);
 }
 
-export function apkFixture({ id = 'com.gamevil.cartoonwars.one.global', cpu = 40 } = {}) {
+export function apkFixture({ id = 'com.gamevil.cartoonwars.one.global', cpu = 40, version = '1.1.7' } = {}) {
   const elf = Buffer.alloc(52);
   elf.writeUInt32BE(0x7f454c46);
   elf.writeUInt16BE(0x0101, 4);
   elf.writeUInt16LE(3, 16);
   elf.writeUInt16LE(cpu, 18);
   return makeZip([
-    ['AndroidManifest.xml', manifest(id, '1.1.7')],
+    ['AndroidManifest.xml', manifest(id, version)],
     ['classes.dex', Buffer.from('synthetic fixture')],
     [enginePath, elf],
   ], { descriptor: true });
 }
 
-export function ipaFixture({ truncate = false, architecture = 12 } = {}) {
+export function ipaFixture({ truncate = false, architecture = 12, app = 'Cartoon-Wars', encrypted = false } = {}) {
   const exe = Buffer.alloc(4096);
   exe.writeUInt32LE(0xfeedface);
   exe.writeUInt32LE(architecture, 4);
+  if (encrypted) {
+    exe.writeUInt32LE(1, 16);
+    exe.writeUInt32LE(20, 20);
+    exe.writeUInt32LE(0x21, 28);
+    exe.writeUInt32LE(20, 32);
+    exe.writeUInt32LE(1, 44);
+  }
+  const root = `Payload/${app}.app/`;
   const zip = makeZip([
-    [iosRoot + 'Info.plist', Buffer.from('synthetic fixture')],
-    [iosRoot + 'Cartoon-Wars', exe],
+    [root + 'Info.plist', Buffer.from('synthetic fixture')],
+    [root + app, exe],
   ], { compress: false });
   if (!truncate) return zip;
   const secondHeader = zip.indexOf(Buffer.from('504b0304', 'hex'), 4);

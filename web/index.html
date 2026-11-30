@@ -19,13 +19,17 @@
   <main hidden>
     <header>
       <p class="brand">Nexia Mobile</p>
-      <h1>Cartoon Wars 1</h1>
+      <h1 id="game-title">Cartoon Wars</h1>
       <p class="intro">Import an original game file from the Files app. The file stays on this device.</p>
       <p id="install-help" class="intro">For direct startup, add Nexia to your iPhone Home Screen and import your game there once.</p>
     </header>
     <section aria-labelledby="package-heading">
       <h2 id="package-heading">Game file</h2>
       <p id="package-status" role="status">Checking local storage…</p>
+      <div id="stored-games" hidden>
+        <label for="select-package">Stored games</label>
+        <select id="select-package"></select>
+      </div>
       <div class="actions">
         <label class="button accent" for="import-file" id="import-label">
           Choose APK or IPA
