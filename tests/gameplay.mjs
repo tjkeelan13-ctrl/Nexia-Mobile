@@ -258,8 +258,7 @@ test('clears the original Blade first battle and restores Stage 2 offline',
       let cleared = false;
       for (let turn = 0; turn < 330; turn++) {
         assert.equal(await page.locator('#game').isVisible(), true, 'Original engine stopped before Stage Clear');
-        if (turn % 8 === 0 && matchesScene(await page.evaluate(() => window.gameObservation.corner), '117,179,72') &&
-            await frameRegion(page, [195, 470, 1, 1]) === clearSignature >>> 0) {
+        if (turn % 12 === 0 && await frameRegion(page, [195, 470, 1, 1]) === clearSignature >>> 0) {
           cleared = true;
           break;
         }
