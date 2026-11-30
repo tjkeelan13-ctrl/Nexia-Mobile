@@ -63,6 +63,8 @@ The iOS run loop delivers queued touches before the next timer callback and yiel
 
 The bridge releases temporary date objects and touch arrays at run-loop boundaries. Before the fix, both kinds of objects accumulated across frames and taps. An accelerated exhaustion test reproduced the missing-service stop from the long Cartoon Wars 1 session. A 70,000-cycle regression test now checks that the temporary objects reuse guest heap space. Diagnostic exports identify guest object heap exhaustion and include allocation size and object counts.
 
+When WebKit waits for a gesture before allowing sound, the original game can reach its title screen silently. On the first permitted playback, the audio bridge skips expired effects and starts music at its current position. An iPhone-profile WebKit test with a simulated activation restriction reached the original title silently and played the title music on the first tap.
+
 The text bridge measures and draws the font requested by the original engine using shared line layout, alignment, and clipping. It preserves glyph coverage when transferring grayscale and alpha-only bitmaps. Existing artwork textures come from the imported package. The original Ranking request can hand off its link after a user confirmation. The Store menu uses the browser's unavailable-payment capability, with StoreKit failures delivered to the guest.
 
 ## Automated gameplay verification

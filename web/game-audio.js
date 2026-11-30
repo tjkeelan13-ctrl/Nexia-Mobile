@@ -1,14 +1,23 @@
-export function createGameAudio(context, reportFailure, destination = context.destination) {
+export function createGameAudio(context, reportFailure, { waitForActivation = false } = {}) {
   const buffers = new WeakMap();
   const music = new Map();
   const voices = new Set();
   const maxVoices = 24;
   let closed = false;
+  let waiting = waitForActivation && context.state !== 'running';
 
   function resume() {
-    if (context.state === 'suspended' || context.state === 'interrupted') {
-      context.resume().catch(reportFailure);
+    function activate() {
+      if (!waiting || closed || context.state !== 'running') return;
+      waiting = false;
+      for (const voice of voices) {
+        if (!voice.buffer) continue;
+        try { startBuffer(voice); } catch { fail(voice); }
+      }
     }
+    if (context.state === 'suspended' || context.state === 'interrupted') {
+      context.resume().then(activate, reportFailure);
+    } else activate();
   }
   function decode(sound) {
     if (buffers.has(sound)) return buffers.get(sound);
@@ -37,22 +46,40 @@ export function createGameAudio(context, reportFailure, destination = context.de
     }
   }
 
-  async function start(sound, voice, loops) {
-    const buffer = await decode(sound);
+  function fail(voice) {
+    end(voice);
+    if (!closed) reportFailure();
+  }
+
+  function startBuffer(voice) {
     if (closed || !voices.has(voice)) return;
+    const { buffer, loops } = voice;
+    // The audio clock is frozen before the first permitted playback, while the game keeps playing.
+    const elapsed = voice.requested === undefined ? 0 : (performance.now() - voice.requested) / 1000;
+    const position = voice.offset + elapsed;
+    const remaining = buffer.duration * (loops + 1) - position;
+    if (!buffer.duration || (loops >= 0 && remaining <= 0)) {
+      end(voice);
+      return;
+    }
+    const offset = position % buffer.duration;
     const source = context.createBufferSource();
     const gain = context.createGain();
-    Object.assign(voice, { source, gain });
+    Object.assign(voice, { source, gain, offset });
     source.buffer = buffer;
     source.loop = loops !== 0;
     gain.gain.value = voice.volume;
     source.connect(gain);
-    gain.connect(destination);
+    gain.connect(context.destination);
     source.onended = () => end(voice);
-    const offset = Math.min(buffer.duration, voice.offset);
     voice.started = context.currentTime;
     source.start(0, offset);
-    if (loops > 0) source.stop(context.currentTime + buffer.duration * (loops + 1) - offset);
+    if (loops > 0) source.stop(context.currentTime + remaining);
+  }
+
+  async function start(sound, voice) {
+    voice.buffer = await decode(sound);
+    if (!waiting) startBuffer(voice);
   }
 
   return {
@@ -64,13 +91,10 @@ export function createGameAudio(context, reportFailure, destination = context.de
       if (closed) return;
       if (receiver) end(music.get(receiver));
       if (voices.size >= maxVoices) end([...voices].find((voice) => !voice.receiver) ?? voices.values().next().value);
-      const voice = { receiver, volume, offset };
+      const voice = { receiver, volume, loops, offset, requested: waiting ? performance.now() : undefined };
       voices.add(voice);
       if (receiver) music.set(receiver, voice);
-      start(sound, voice, loops).catch(() => {
-        end(voice);
-        if (!closed) reportFailure();
-      });
+      start(sound, voice).catch(() => fail(voice));
     },
     stop(receiver) { end(music.get(receiver)); },
     isPlaying(receiver) { return music.has(receiver); },

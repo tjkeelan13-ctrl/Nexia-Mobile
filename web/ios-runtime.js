@@ -28,7 +28,7 @@ export async function isPlayableIpa(file) {
 export const iosRuntime = {
   openAudio(audioFailed) {
     try {
-      const audio = createGameAudio(new AudioContext(), audioFailed);
+      const audio = createGameAudio(new AudioContext(), audioFailed, { waitForActivation: true });
       audio.resume();
       return audio;
     } catch {

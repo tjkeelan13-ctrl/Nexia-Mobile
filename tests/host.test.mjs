@@ -7,12 +7,60 @@ import { decodeWave } from '../probes/browser-cpu/ios-audio.mjs';
 import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
 import { bindIosRunLoop } from '../probes/browser-cpu/ios-run-loop.mjs';
 import { createDiagnostics } from '../web/diagnostics.js';
+import { createGameAudio } from '../web/game-audio.js';
 import { fingerprint, inspectPackage, openIosBundle } from '../web/package.js';
 import { runtimeFor } from '../web/runtime.js';
 import { toGameViewport, toViewport } from '../web/touch.js';
 import { drawableScale } from '../web/ios-runtime.js';
 import { layoutIosText } from '../probes/browser-cpu/ios-text.mjs';
 import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
+
+test('first audio activation skips expired intro sounds and starts music at the current position', async (t) => {
+  let time = 0;
+  let permitted = false;
+  const starts = [];
+  const failures = [];
+  const pending = [];
+  t.mock.method(performance, 'now', () => time);
+  const context = {
+    state: 'suspended',
+    currentTime: 0,
+    destination: {},
+    resume() {
+      if (!permitted) return new Promise((resolve) => pending.push(resolve));
+      this.state = 'running';
+      pending.splice(0).forEach((resolve) => resolve());
+      return Promise.resolve();
+    },
+    createBuffer(_channels, length, rate) {
+      const samples = new Float32Array(length);
+      return { duration: length / rate, getChannelData: () => samples };
+    },
+    createBufferSource() {
+      return { connect() {}, start(_time, offset) { starts.push({ duration: this.buffer.duration, offset }); } };
+    },
+    createGain: () => ({ gain: {}, connect() {} }),
+  };
+  const audio = createGameAudio(context, () => failures.push(true), { waitForActivation: true });
+  const sound = (length) => ({ samples: new Int16Array(length), channels: 1, sampleRate: 4 });
+  audio.resume();
+  audio.play(sound(10));
+  await Promise.resolve();
+  time = 2000;
+  audio.play(sound(40), { receiver: 1, loops: -1 });
+  await Promise.resolve();
+  assert.deepEqual(starts, []);
+  time = 5500;
+  permitted = true;
+  audio.resume();
+  await Promise.resolve();
+  assert.deepEqual(starts, [{ duration: 10, offset: 3.5 }]);
+  assert.deepEqual(failures, []);
+
+  audio.play(sound(10));
+  await Promise.resolve();
+  assert.deepEqual(starts.at(-1), { duration: 2.5, offset: 0 });
+});
 
 test('processes queued input before a late iOS game tick and skips the stalled simulation time', async () => {
   const controller = new AbortController();
