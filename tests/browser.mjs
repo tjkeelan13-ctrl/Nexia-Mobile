@@ -34,9 +34,6 @@ test('updates a cached pre-Blade launcher without closing its tabs or losing the
   await withLauncher(t, async ({ page, context, url, publishUpdate }) => {
     const picker = page.locator('#import-file');
     const blade = { name: 'Blade.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture({ app: 'CW_Blade' }) };
-    const link = page.getByRole('link', { name: 'Cartoon Wars Blade', exact: true });
-    await page.locator('#all-games summary').click();
-    assert.equal(await link.count(), 0);
     await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
     await picker.setInputFiles(blade);
     await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars package layouts/).waitFor();
@@ -47,26 +44,12 @@ test('updates a cached pre-Blade launcher without closing its tabs or losing the
     const fresh = await context.newPage();
     await fresh.goto(new URL('refresh.html', url).href);
     await fresh.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
-    await fresh.locator('#all-games summary').click();
-    await fresh.getByRole('link', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
-
     await waitForUpdatedWorker(fresh);
-    assert.equal(await page.getByRole('link', { name: 'Cartoon Wars Blade', exact: true }).count(), 0);
     await page.reload();
-    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
-    await page.locator('#all-games summary').click();
-    await link.click();
-    const bladePage = new URL('home-cartoon-wars-blade.html', url).href;
-    assert.equal(page.url(), bladePage);
-    await page.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
-    const manifestURL = await page.locator('link[rel=manifest]').getAttribute('href');
-    const manifest = await (await page.request.get(new URL(manifestURL, bladePage).href)).json();
-    assert.equal(new URL(manifest.start_url, bladePage).href, bladePage);
-    assert.equal(manifest.name, 'Cartoon Wars Blade');
-    assert.equal(manifest.display, 'fullscreen');
-    assert.equal(manifest.orientation, 'landscape');
+    await page.getByRole('heading', { name: 'Cartoon Wars 1', exact: true }).waitFor();
+    assert.equal(page.url(), url);
     await picker.setInputFiles(blade);
-    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
     assert.equal(fresh.isClosed(), false);
     await context.setOffline(true);
     await page.reload();
@@ -95,72 +78,34 @@ test('loads the current homepage online and falls back to the cached page offlin
   });
 });
 
-test('uses Cartoon Wars 1 as the homepage and discloses only the other games on each page', async (t) => {
-  await withLauncher(t, async ({ page, url }) => {
-    const menu = page.locator('#all-games summary');
-    const list = page.getByRole('navigation', { name: 'Other games' });
-    const links = list.getByRole('link');
-    const headings = ['Cartoon Wars 1', 'Cartoon Wars 2', 'Cartoon Wars Blade'];
-    for (const [current, next] of [[0, 1], [1, 2], [2, 0]]) {
-      await page.getByRole('heading', { level: 1, name: headings[current], exact: true }).waitFor();
-      assert.equal(await links.count(), 0);
-      await menu.click();
-      assert.deepEqual(await links.allTextContents(), headings.filter((_, index) => index !== current));
-      await menu.click();
-      assert.equal(await links.count(), 0);
-      await menu.click();
-      await list.getByRole('link', { name: headings[next], exact: true }).click();
-    }
-    assert.equal(page.url(), url);
-    await page.getByRole('heading', { level: 1, name: headings[0], exact: true }).waitFor();
-    const manifest = await (await page.request.get(new URL('manifest.webmanifest', url).href)).json();
-    assert.equal(manifest.name, headings[0]);
-    assert.equal(manifest.id, './');
-  });
-});
-
-test('keeps both titles and their formats selectable after an offline reload', async (t) => {
+test('detects imports on one launcher and restores the last import offline without a title list', async (t) => {
   await withLauncher(t, async ({ page, context, url }) => {
-    const picker = page.locator('#import-file');
-    const importFile = (name, buffer) => picker.setInputFiles({ name, mimeType: 'application/octet-stream', buffer });
     const heading = (name) => page.getByRole('heading', { level: 1, name, exact: true });
-    const games = page.getByLabel('Stored games');
-    await importFile('one.ipa', ipaFixture());
-    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
-    // Existing installations only had an active record. Reproduce that model before adding another game.
-    await page.evaluate(async () => {
-      await new Promise((resolve, reject) => {
-        const open = indexedDB.open('nexia-mobile');
-        open.onerror = reject;
-        open.onsuccess = () => {
-          const db = open.result;
-          const tx = db.transaction('settings', 'readwrite');
-          tx.objectStore('settings').delete('package-list');
-          tx.oncomplete = () => { db.close(); resolve(); };
-          tx.onabort = reject;
-        };
-      });
+    const importIpa = (buffer) => page.locator('#import-file').setInputFiles({
+      name: 'renamed.ipa', mimeType: 'application/octet-stream', buffer,
     });
-    await page.goto(new URL('home-cartoon-wars-2.html', url).href);
-    await importFile('two.ipa', ipaFixture({ app: 'CW2', encrypted: true }));
+    await heading('Import a game').waitFor();
+    assert.equal(await page.locator('#all-games, #stored-games, #new-home-install').count(), 0);
+    const one = ipaFixture();
+    const two = ipaFixture({ app: 'CW2', encrypted: true });
+    await importIpa(one);
+    await heading('Cartoon Wars 1').waitFor();
+    await importIpa(two);
     await heading('Cartoon Wars 2').waitFor();
     await page.getByText(/contains an encrypted executable/).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Check engine startup' }).count(), 0);
-    await importFile('two.apk', apkFixture({ id: 'com.gamevil.cartoonwars.two.global', version: '1.1.2' }));
-    await page.getByText('APK 1.1.2 · ARM32 · Stored on this device').waitFor();
+    assert.equal(page.url(), url);
+
     await page.getByText('The Nexia launcher is available offline.').waitFor();
     await context.setOffline(true);
     await page.reload();
     await heading('Cartoon Wars 2').waitFor();
-    await page.goto(url);
+    await importIpa(one);
     await heading('Cartoon Wars 1').waitFor();
-    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
-    await page.goto(new URL('home-cartoon-wars-2.html', url).href);
-    await games.selectOption({ label: 'Cartoon Wars 2 · IPA' });
-    await page.getByText(/contains an encrypted executable/).waitFor();
+    await page.reload();
+    await heading('Cartoon Wars 1').waitFor();
     await page.getByRole('button', { name: 'Remove file' }).click();
-    await page.getByText('APK 1.1.2 · ARM32 · Stored on this device').waitFor();
-    assert.deepEqual(await games.locator('option').allTextContents(), ['Cartoon Wars 2 · APK']);
+    await heading('Cartoon Wars 2').waitFor();
   });
 });
 
@@ -186,59 +131,18 @@ test('requests fullscreen landscape for the Home Screen app', async (t) => {
   });
 });
 
-test('serves local icons on independent Home Screen app identities and keeps them available offline', async (t) => {
+test('shows embedded game art, updates the touch icon and preserves legacy Home Screen URLs', async (t) => {
   await withLauncher(t, async ({ page, context, url }) => {
-    const artwork = [];
-    for (const number of [1, 2, 'blade']) {
-      const game = `cartoon-wars-${number}`;
-      const title = `Cartoon Wars ${number === 'blade' ? 'Blade' : number}`;
-      const home = `home-${game}`;
-      await page.goto(new URL(`${home}.html`, url).href);
-      await page.getByRole('heading', { level: 1, name: title, exact: true }).waitFor();
-      assert.equal(page.url(), new URL(`${home}.html`, url).href);
-      const icon = await page.locator('link[rel=apple-touch-icon]').getAttribute('href');
-      const share = await page.locator('meta[property="og:image"]').getAttribute('content');
-      assert.equal(icon, `./${game}-180.png`);
-      assert.equal(share, `https://tjkeelan13-ctrl.github.io/Nexia-Mobile/${game}-512.png`);
-      assert.equal(await page.locator('#game-icon').getAttribute('src'), icon);
-      assert.ok(await page.locator('#game-icon').isVisible());
-      assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), icon);
-      assert.equal(await page.locator('meta[property="og:title"]').getAttribute('content'), title);
-      assert.equal(await page.locator('meta[name="apple-mobile-web-app-title"]').getAttribute('content'), title);
-      assert.equal(await page.locator('link[rel=manifest]').getAttribute('href'), `./${home}.webmanifest`);
-      const response = await page.request.get(page.url());
-      const html = await response.text();
-      assert.ok(html.includes(`<link rel="apple-touch-icon" sizes="180x180" href="${icon}">`));
-      assert.ok(html.includes(`<meta property="og:image" content="${share}">`));
-      const image = `./${game}-512.png`;
-      const binary = [];
-      for (const [path, size] of [[icon, 180], [image, 512]]) {
-        const asset = await page.request.get(new URL(path, url).href);
-        assert.equal(asset.status(), 200);
-        assert.equal(asset.headers()['content-type'], 'image/png');
-        const png = await asset.body();
-        assert.equal(png.readUInt32BE(16), size);
-        assert.equal(png.readUInt32BE(20), size);
-        binary.push(png);
-      }
-      artwork.push({ icon, share, image, binary });
-
-      for (const alias of [game, `install-${game}`]) {
-        const manifest = await page.request.get(new URL(`${alias}.webmanifest`, url).href);
-        const previous = await manifest.json();
-        assert.equal(previous.id, `./${game}.html`);
-        assert.equal(previous.start_url, previous.id);
-      }
-      await page.goto(new URL(`install-${game}.html`, url).href);
-      const replacement = page.getByRole('link', { name: 'Open the new Home Screen install page' });
-      assert.equal(await replacement.getAttribute('href'), `./${home}.html`);
-      await replacement.click();
-      assert.equal(page.url(), new URL(`${home}.html`, url).href);
-      assert.equal(await replacement.count(), 0);
+    for (const game of ['cartoon-wars-1', 'cartoon-wars-2', 'cartoon-wars-blade']) {
+      const path = `./home-${game}.html`;
+      await page.goto(new URL(path, url).href);
+      await page.getByRole('heading', { level: 1, name: 'Import a game' }).waitFor();
+      assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), `./${game}-180.png`);
+      const href = await page.locator('link[rel=manifest]').getAttribute('href');
+      const legacy = await (await page.request.get(new URL(href, url).href)).json();
+      assert.equal(legacy.id, path);
+      assert.equal(legacy.start_url, path);
     }
-    assert.notDeepEqual(artwork[0].binary, artwork[1].binary);
-    assert.notDeepEqual(artwork[2].binary, artwork[0].binary);
-    assert.notDeepEqual(artwork[2].binary, artwork[1].binary);
 
     async function icon(color) {
       const payload = await page.evaluate((color) => {
@@ -252,59 +156,34 @@ test('serves local icons on independent Home Screen app identities and keeps the
       return Buffer.from(payload, 'base64');
     }
     const first = ipaFixture({ icon: await icon('red') });
-    const second = ipaFixture({ app: 'CW2', encrypted: true, icon: await icon('blue') });
-    async function setPackage(buffer) {
-      await page.locator('#import-file').setInputFiles({ name: 'game.ipa', mimeType: 'application/octet-stream', buffer });
-    }
+    const second = ipaFixture({ app: 'CW2', icon: await icon('blue') });
+    const setPackage = (buffer) => page.locator('#import-file').setInputFiles({
+      name: 'game.ipa', mimeType: 'application/octet-stream', buffer,
+    });
     await page.goto(url);
     await setPackage(first);
-    await page.locator('#game-icon[src^="data:"]').waitFor();
-    const firstIcon = await page.locator('#game-icon').getAttribute('src');
-    await page.goto(new URL('home-cartoon-wars-2.html', url).href);
+    const embedded = page.locator('#game-icon[src^="data:"]');
+    await embedded.waitFor();
+    const firstIcon = await embedded.getAttribute('src');
+    assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), './cartoon-wars-1-180.png');
     await setPackage(second);
     await page.getByRole('heading', { level: 1, name: 'Cartoon Wars 2' }).waitFor();
-    await page.locator('#game-icon[src^="data:"]').waitFor();
-    const secondIcon = await page.locator('#game-icon').getAttribute('src');
-    assert.match(firstIcon, /^data:image\/png;base64,/);
+    await embedded.waitFor();
+    const secondIcon = await embedded.getAttribute('src');
     assert.notEqual(firstIcon, secondIcon);
+    assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), './cartoon-wars-2-180.png');
+    assert.equal(await page.getByRole('link', { name: 'Save game icon' }).getAttribute('download'), 'cartoon-wars-2-icon.png');
+
     await page.getByText('The Nexia launcher is available offline.').waitFor();
     await context.setOffline(true);
-    for (const [number, data] of [[1, firstIcon], [2, secondIcon]]) {
-      const name = `cartoon-wars-${number}`;
-      await page.goto(new URL(`home-${name}.html?install=1`, url).href);
-      await page.locator('#game-icon[src^="data:"]').waitFor();
-      assert.deepEqual(await page.locator('#game-icon').evaluate(async (img) => {
-        await img.decode();
-        return [img.naturalWidth, img.naturalHeight];
-      }), [180, 180]);
-      assert.equal(await page.locator('#game-icon').getAttribute('src'), data);
-      const { icon, share, image } = artwork[number - 1];
-      assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), icon);
-      assert.equal(await page.locator('link[rel=icon]').getAttribute('href'), icon);
-      assert.equal(await page.locator('meta[property="og:image"]').getAttribute('content'), share);
-      assert.equal(await page.getByRole('link', { name: 'Save game icon' }).getAttribute('download'), `${name}-icon.png`);
-      const config = await page.evaluate(async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json());
-      assert.equal(config.id, `./home-${name}.html`);
-      assert.equal(config.start_url, config.id);
-      assert.equal(config.name, `Cartoon Wars ${number}`);
-      assert.equal(config.display, 'fullscreen');
-      assert.deepEqual(config.icons, [
-        { src: icon, sizes: '180x180', type: 'image/png' },
-        { src: image, sizes: '512x512', type: 'image/png' },
-      ]);
-      assert.deepEqual(await page.evaluate(async (icons) => Promise.all(icons.map(async ({ src }) => {
-        const resource = await fetch(src);
-        return [resource.ok, resource.headers.get('content-type')];
-      })), config.icons), [[true, 'image/png'], [true, 'image/png']]);
-    }
-    await setPackage(first);
-    await page.getByText('Choose a Cartoon Wars 2 game file for this page.').waitFor();
-    assert.equal(await page.locator('#game-icon').getAttribute('src'), secondIcon);
-    await page.getByRole('button', { name: 'Remove file' }).click();
-    await page.locator('#game-icon[src="./cartoon-wars-2-180.png"]').waitFor();
-    await page.goto(new URL('cartoon-wars-1.html', url).href);
-    await page.locator('#game-icon[src^="data:"]').waitFor();
-    assert.equal(await page.locator('#game-icon').getAttribute('src'), firstIcon);
+    await page.goto(new URL('home-cartoon-wars-1.html', url).href);
+    await page.getByRole('heading', { level: 1, name: 'Cartoon Wars 2' }).waitFor();
+    await embedded.waitFor();
+    assert.equal(await embedded.getAttribute('src'), secondIcon);
+    await setPackage(ipaFixture({ app: 'CW_Blade' }));
+    await page.getByRole('heading', { level: 1, name: 'Cartoon Wars Blade' }).waitFor();
+    await page.locator('#game-icon[src="./cartoon-wars-blade-180.png"]').waitFor();
+    assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), './cartoon-wars-blade-180.png');
   });
 });
 

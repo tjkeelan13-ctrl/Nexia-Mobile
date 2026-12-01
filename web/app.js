@@ -8,7 +8,6 @@ import { bindGameGestures } from './touch.js';
 
 const element = (id) => document.getElementById(id);
 const picker = element('import-file');
-const packagePicker = element('select-package');
 const remove = element('remove-package');
 const play = element('play');
 const checkEngine = element('check-engine');
@@ -19,20 +18,10 @@ const launcher = document.querySelector('main');
 let canvas = element('game');
 const build = document.querySelector('meta[name=app-build]').content;
 const engineProbe = document.querySelector('meta[name=engine-probe]')?.content === 'enabled';
-const profile = document.querySelector('meta[name=game-profile]')?.content;
-const fitsProfile = (entry) => !profile || (entry && (entry.game ?? 'cartoon-wars-1') === profile);
 const installed = navigator.standalone === true || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
 if (installed) {
   playScreen.dataset.installed = '';
   element('install-help').textContent = 'Import your IPA once. Nexia will reopen it automatically.';
-} else if (profile) {
-  element('install-help').textContent = 'In Safari, choose Add to Home Screen and enable Open as Web App.';
-  const newInstall = `home-${profile}.html`;
-  if (!['', 'index.html', 'refresh.html', newInstall].includes(location.pathname.split('/').at(-1))) {
-    const link = element('new-home-install');
-    link.href = './' + newInstall;
-    link.hidden = false;
-  }
 }
 
 const messages = {
@@ -42,12 +31,10 @@ const messages = {
   'truncated-ios-executable': 'This IPA cuts off inside the iOS executable. A complete copy is required.',
   'unsupported-package': 'This file does not match the supported Cartoon Wars package layouts.',
   'unsupported-engine': 'The file contains an unexpected executable format.',
-  'wrong-game-profile': profile ? `Choose a ${gameName(profile)} game file for this page.` : '',
 };
 
 let storage;
 let active;
-let roster = [];
 let session;
 let gameController;
 let releaseGame;
@@ -55,7 +42,7 @@ let playable = false;
 let offlineReady = false;
 let busy = true;
 let engineCheckStatus;
-let iconPackageId;
+let iconPackageId = null;
 
 const engineCheckMessages = {
   'engine-ios-uikit': 'Original iOS code reached UIKit startup. Gameplay is unavailable in this build.',
@@ -68,16 +55,9 @@ const engineCheckMessages = {
   'engine-probe-error': 'The engine startup check could not finish. Export diagnostics to report it.',
 };
 
-async function readStoredGames() {
-  const last = await storage.activePackage();
-  roster = (await storage.listPackages(last?.metadata)).filter(fitsProfile);
-  active = fitsProfile(last?.metadata) ? last : undefined;
-  if (!active && roster.length) active = await storage.storedPackage(roster.at(-1).id);
-}
-
 try {
   storage = await openStorage();
-  await readStoredGames();
+  active = await storage.activePackage();
 } catch {
   storage = null;
 }
@@ -99,7 +79,16 @@ async function updateGameIcon() {
   iconPackageId = id;
   const preview = element('game-icon');
   const download = element('save-game-icon');
-  const defaultIcon = preview.dataset.defaultSrc;
+  const game = selected?.metadata.game ?? (selected ? 'cartoon-wars-1' : undefined);
+  const artwork = {
+    'cartoon-wars-1': './cartoon-wars-1-180.png',
+    'cartoon-wars-2': './cartoon-wars-2-180.png',
+    'cartoon-wars-blade': './cartoon-wars-blade-180.png',
+  }[game];
+  const defaultIcon = artwork ?? preview.dataset.defaultSrc;
+  for (const link of document.querySelectorAll('link[rel="apple-touch-icon"], link[rel="icon"]')) {
+    link.setAttribute('href', defaultIcon ?? './icon-180.png');
+  }
   preview.hidden = !defaultIcon;
   if (defaultIcon) preview.src = defaultIcon;
   else preview.removeAttribute('src');
@@ -119,12 +108,10 @@ function render() {
   remove.hidden = !active || Boolean(session);
   remove.disabled = busy;
   const metadata = active?.metadata;
-  element('game-title').textContent = metadata || profile ? gameName(metadata?.game ?? profile) : 'Cartoon Wars';
+  const title = metadata ? gameName(metadata.game) : undefined;
+  element('game-title').textContent = title ?? 'Import a game';
+  document.title = title ?? 'Nexia Mobile';
   void updateGameIcon();
-  element('stored-games').hidden = roster.length < 2;
-  packagePicker.disabled = busy || Boolean(session);
-  packagePicker.replaceChildren(...roster.map((item) => new Option(`${gameName(item.game)} · ${item.kind.toUpperCase()}`, item.id)));
-  if (metadata) packagePicker.value = metadata.id;
   const adapter = runtimeFor(metadata?.kind, playable);
   play.hidden = !adapter || Boolean(session);
   play.disabled = busy;
@@ -175,17 +162,15 @@ picker.addEventListener('change', async () => {
   feedback.textContent = '';
   try {
     const metadata = await inspectPackage(file);
-    if (!fitsProfile(metadata)) {
-      feedback.textContent = messages['wrong-game-profile'];
-      return;
-    }
     metadata.id = await fingerprint(file);
     if (active?.metadata.id !== metadata.id) {
-      await storage.importPackage(metadata, file);
-      active = { metadata, file };
-      roster = (await storage.listPackages(active.metadata)).filter(fitsProfile);
-      diagnostics.add('package-imported');
-      if (metadata.encrypted) diagnostics.add('encrypted-ios-executable');
+      active = await storage.selectPackage(metadata.id) ?? active;
+      if (active?.metadata.id !== metadata.id) {
+        await storage.importPackage(metadata, file);
+        active = { metadata, file };
+        diagnostics.add('package-imported');
+        if (metadata.encrypted) diagnostics.add('encrypted-ios-executable');
+      }
     }
     await updatePlayable();
     engineCheckStatus = undefined;
@@ -201,28 +186,6 @@ picker.addEventListener('change', async () => {
   if (installed && playable && !feedback.textContent) void startGame();
 });
 
-packagePicker.addEventListener('change', async () => {
-  if (busy || !storage) return;
-  const id = packagePicker.value;
-  busy = true;
-  render();
-  const feedback = element('import-error');
-  feedback.textContent = '';
-  try {
-    const selected = await storage.selectPackage(id);
-    if (!selected) throw new Error('Stored game unavailable');
-    active = selected;
-    engineCheckStatus = undefined;
-    await updatePlayable();
-  } catch {
-    feedback.textContent = 'The stored game could not be opened.';
-  } finally {
-    busy = false;
-    render();
-  }
-  if (installed && playable && !feedback.textContent) void startGame();
-});
-
 remove.addEventListener('click', async () => {
   if (busy || !storage || !active) return;
   busy = true;
@@ -231,7 +194,7 @@ remove.addEventListener('click', async () => {
   feedback.textContent = '';
   try {
     await storage.removePackage(active.metadata.id);
-    await readStoredGames();
+    active = await storage.activePackage();
     await updatePlayable();
     engineCheckStatus = undefined;
     diagnostics.add('package-removed');
@@ -398,7 +361,7 @@ play.addEventListener('click', startGame);
 
 function exportDiagnostics(status) {
   const data = diagnostics.export({
-    build, target: gameName(active?.metadata.game ?? profile), kind: active?.metadata.kind, version: active?.metadata.version, offlineReady,
+    build, target: active ? gameName(active.metadata.game) : undefined, kind: active?.metadata.kind, version: active?.metadata.version, offlineReady,
   });
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
   const link = document.createElement('a');

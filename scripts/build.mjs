@@ -9,7 +9,6 @@ const games = [
   ['cartoon-wars-2', 'Cartoon Wars 2'],
   ['cartoon-wars-blade', 'Cartoon Wars Blade'],
 ];
-const homeGame = games[0][0];
 const iconSizes = [180, 512];
 const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'game-icon.js', 'index.html', 'ios-runtime.js', 'manifest.webmanifest', 'package.js',
   'icon-180.png', 'icon-192.png', 'icon-512.png',
@@ -47,8 +46,13 @@ if (process.env.NEXIA_ENGINE_WASM_FILE) {
     'name="engine-probe" content="enabled"'));
 }
 const site = 'https://tjkeelan13-ctrl.github.io/Nexia-Mobile/';
-const launcher = source.get('index.html');
+const launcher = source.get('index.html')
+  .replace('./app.js', './__RELEASE_ASSETS__/app.js')
+  .replace('./style.css', './__RELEASE_ASSETS__/style.css');
+source.set('index.html', launcher);
+source.set('refresh.html', launcher);
 const manifest = JSON.parse(source.get('manifest.webmanifest'));
+// Keep old Home Screen identities as entry points to the same launcher.
 for (const [game, title] of games) {
   const home = `home-${game}`;
   const install = `install-${game}`;
@@ -63,15 +67,9 @@ for (const [game, title] of games) {
   source.set(`${game}.webmanifest`, config(game));
   source.set(`${install}.webmanifest`, config(game));
   source.set(`${home}.webmanifest`, config(home));
-  const gameLinks = games.filter(([other]) => game !== other).map(([other, label]) =>
-    `<a href="${other === homeGame ? './' : `./home-${other}.html`}">${label}</a>`);
   const html = launcher
-    .replace('<title>Nexia Mobile</title>', `<meta name="game-profile" content="${game}">\n  <title>${title}</title>`)
-    .replace('<h1 id="game-title">Cartoon Wars</h1>', `<h1 id="game-title">${title}</h1>`)
+    .replace('<title>Nexia Mobile</title>', `<title>${title}</title>`)
     .replaceAll('./icon-180.png', touchIcon)
-    .replace('./app.js', './__RELEASE_ASSETS__/app.js')
-    .replace('./style.css', './__RELEASE_ASSETS__/style.css')
-    .replace('<!-- OTHER_GAME_PAGES -->', gameLinks.join('\n          '))
     .replace('id="game-icon" width="56" height="56" alt="" hidden',
       `id="game-icon" width="56" height="56" alt="" src="${touchIcon}" data-default-src="${touchIcon}"`)
     .replace('  <link rel="manifest"', [
@@ -86,12 +84,6 @@ for (const [game, title] of games) {
   // iOS stores the icon at installation. Give the corrected installation its own identity.
   for (const [page, manifestName] of [[game, install], [install, install], [home, home]]) {
     source.set(`${page}.html`, html.replace('./manifest.webmanifest', `./${manifestName}.webmanifest`));
-  }
-  if (game === homeGame) {
-    source.set('index.html', html);
-    // This URL also opens the current release under older cache-first workers.
-    source.set('refresh.html', html);
-    source.set('manifest.webmanifest', JSON.stringify({ ...manifest, name: title, short_name: title, icons }));
   }
 }
 const hash = createHash('sha256');

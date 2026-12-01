@@ -25,18 +25,6 @@ h1 { margin: 0.1rem 0; font-size: clamp(2rem, 8vw, 3.4rem); line-height: 1.1; }
 .game-heading { display: flex; align-items: center; gap: 0.75rem; }
 #game-icon { flex: none; border-radius: 0.75rem; }
 header a { color: #d5eb9b; }
-#all-games summary {
-  width: max-content;
-  min-height: 44px;
-  padding: 0.55rem 0.8rem;
-  border: 1px solid #6b7384;
-  border-radius: 0.45rem;
-  background: #343a43;
-  font-weight: 600;
-  cursor: pointer;
-}
-#all-games nav { margin: 0.35rem 0; }
-#all-games nav a { display: flex; align-items: center; width: fit-content; min-height: 44px; padding-inline: 0.8rem; }
 h2 { margin: 0; font-size: 1.1rem; }
 
 section {
@@ -72,8 +60,6 @@ button, .button {
 .accent { background: #d5eb9b; border-color: transparent; color: #182201; }
 button:disabled, .button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 #import-label { position: relative; }
-#stored-games { margin-bottom: 0.75rem; display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
-#select-package { font: inherit; color: inherit; background: #343a43; border: 1px solid #6b7384; border-radius: 0.45rem; padding: 0.45rem; }
 .file-input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
 button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2px solid white; outline-offset: 3px; }
 #play-screen {
