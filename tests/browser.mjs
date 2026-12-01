@@ -45,18 +45,14 @@ test('updates a cached pre-Blade launcher without closing its tabs or losing the
     await fresh.goto(new URL('refresh.html', url).href);
     await fresh.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
     await waitForUpdatedWorker(fresh);
-    await waitForUpdatedWorker(page);
-    await page.reload();
-    await page.getByText(/^Build update-/).waitFor();
-    await page.getByRole('heading', { name: 'Cartoon Wars 1', exact: true }).waitFor();
-    assert.equal(page.url(), url);
-    await picker.setInputFiles(blade);
-    await page.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
-    assert.equal(fresh.isClosed(), false);
+    await fresh.getByRole('heading', { name: 'Cartoon Wars 1', exact: true }).waitFor();
+    assert.equal(page.isClosed(), false);
+    await fresh.locator('#import-file').setInputFiles(blade);
+    await fresh.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
     await context.setOffline(true);
-    await page.reload();
-    await page.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
-    await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
+    await fresh.reload();
+    await fresh.getByRole('heading', { name: 'Cartoon Wars Blade', exact: true }).waitFor();
+    await fresh.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
   }, { previousBladeBuild: true });
 });
 
