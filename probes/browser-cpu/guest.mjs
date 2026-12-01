@@ -137,7 +137,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
       const svc = services[id];
       if (!svc || HOST_BASE + id * THUNK_SIZE + 4 !== pc) return { stop: 'guest-supervisor-call', pc, id };
       if (id === 0) return { stop: 'return', pc, value: register(0) };
-      if (!svc.handler) return { stop: 'missing-service', service: svc.name, pc };
+      if (!svc.handler) return { stop: 'missing-service', service: svc.name, pc, link: register(14) };
       lastService = svc.name;
       try {
         let value = svc.handler([register(0), register(1), register(2), register(3)], register(13));
@@ -160,7 +160,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
             faultAddress: error.address, faultLength: error.length };
         }
         if (!(error instanceof MissingGuestService)) throw error;
-        return { stop: 'missing-service', service: error.message, pc, ...error.details };
+        return { stop: 'missing-service', service: error.message, pc, link: register(14), bridge: svc.name, ...error.details };
       }
     }
     return { stop: 'execution-budget', pc: register(15), link: register(14), hostCalls, instructionSlices,

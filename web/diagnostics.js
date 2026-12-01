@@ -17,15 +17,22 @@ const PHASES = new Set(['entry', 'native-initializer', 'jni', 'uikit', 'nib-allo
 const STOPS = new Set(['return', 'missing-service', 'memory-fault', 'undefined-instruction',
   'breakpoint', 'guest-supervisor-call', 'execution-budget', 'graphics-failure', 'probe-error', 'host-error', 'cancelled']);
 const SERVICE = /^(?:Objective-C (?:structure )?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$:]*|(?:_+|pthread_|AAsset)[A-Za-z0-9_$]+|(?:UIKit|WebGL|OpenGL|EAGL|Core Graphics|NSString|Guest|iOS|Audio|Android|JNI|JavaVM) [A-Za-z0-9 -]+)$/;
-const SAFE_SERVICE_NAMES = new Set(['Objective-C object heap', 'Objective-C class metadata', 'Objective-C metadata table format']);
+const SAFE_SERVICE_NAMES = new Set([
+  'Objective-C object heap', 'Objective-C class metadata', 'Objective-C metadata table format',
+  'NSDictionary key count', 'NSDictionary nil key or value', 'NSDictionary variadic arguments',
+  'Asynchronous service in a synchronous guest callback', 'Unsupported OpenGL ES profile',
+]);
+const OBJC_BRIDGES = new Set(['_objc_msgSend', '_objc_msgSend_stret', '_objc_msgSendSuper', '_objc_msgSendSuper2']);
 const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
   'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices',
   'relocations', 'initializers', 'completed', 'jniVersion', 'allocationBytes', 'objcHeapBytes', 'objcLiveObjects'];
 
-function eventRecord(code, at, input) {
+function eventRecord(code, at, input, build) {
   const entry = { code, at };
   if (!ENGINE_EVENTS.has(code) || !input || !STOPS.has(input.stop) || !PHASES.has(input.phase)) return entry;
   const engine = { phase: input.phase, stop: input.stop };
+  if (typeof build === 'string' && /^[a-f0-9]{12}$/.test(build)) engine.build = build;
+  if (OBJC_BRIDGES.has(input.bridge)) engine.bridge = input.bridge;
   if (typeof input.service === 'string' && input.service.length <= 128 &&
       (SAFE_SERVICE_NAMES.has(input.service) || SERVICE.test(input.service))) {
     engine.service = input.service;
@@ -38,14 +45,14 @@ function eventRecord(code, at, input) {
   return { ...entry, engine };
 }
 
-export function createDiagnostics(history = [], persist = async () => {}) {
+export function createDiagnostics(history = [], persist = async () => {}, build) {
   const events = history.filter((entry) => EVENTS.has(entry?.code) && Number.isFinite(entry.at))
-    .slice(-LIMIT).map(({ code, at, engine }) => eventRecord(code, at, engine));
+    .slice(-LIMIT).map(({ code, at, engine }) => eventRecord(code, at, engine, engine?.build));
   let writes = Promise.resolve();
   return {
     add(code, engine) {
       if (!EVENTS.has(code)) return;
-      events.push(eventRecord(code, Date.now(), engine));
+      events.push(eventRecord(code, Date.now(), engine, build));
       if (events.length > LIMIT) events.shift();
       const snapshot = events.slice();
       writes = writes.then(() => persist(snapshot)).catch(() => {});

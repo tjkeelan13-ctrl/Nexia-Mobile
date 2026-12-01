@@ -255,6 +255,24 @@ test('keeps structured engine failures and removes guest data from diagnostics',
   assert.ok(!JSON.stringify(events).includes('PRIVATE'));
 });
 
+test('preserves the emitting build, bridge and caller when a diagnostic rolls over to a new release', () => {
+  const original = createDiagnostics([], undefined, '4382ed09b305');
+  original.add('engine-failed', {
+    phase: 'run-loop', stop: 'missing-service', service: 'NSDictionary nil key or value',
+    bridge: '_objc_msgSend', pc: 0x7000000c, link: 0x1235,
+  });
+  const updated = createDiagnostics(original.export({}).events, undefined, '4db66767be6d');
+  updated.add('engine-failed', {
+    phase: 'run-loop', stop: 'missing-service', service: '/PRIVATE',
+    bridge: '/PRIVATE', pc: 0x7000000c, link: 0x1237,
+  });
+  assert.deepEqual(updated.export({ build: '4db66767be6d' }).events.map(({ engine }) => engine), [
+    { phase: 'run-loop', stop: 'missing-service', build: '4382ed09b305',
+      service: 'NSDictionary nil key or value', bridge: '_objc_msgSend', pc: 0x7000000c, link: 0x1235 },
+    { phase: 'run-loop', stop: 'missing-service', build: '4db66767be6d', pc: 0x7000000c, link: 0x1237 },
+  ]);
+});
+
 test('decodes filtered iOS PNG pixels from premultiplied BGRA', async () => {
   const chunk = (tag, data) => {
     const bytes = Buffer.alloc(12 + data.length);

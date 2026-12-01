@@ -83,7 +83,7 @@ try {
 }
 
 const history = storage ? await storage.loadDiagnostics().catch(() => []) : [];
-const diagnostics = createDiagnostics(history, (events) => storage?.storeDiagnostics(events));
+const diagnostics = createDiagnostics(history, (events) => storage?.storeDiagnostics(events), build);
 diagnostics.add('host-opened');
 if (!storage) diagnostics.add('storage-unavailable');
 
