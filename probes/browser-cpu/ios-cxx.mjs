@@ -7,6 +7,7 @@ export function bindIosCxx(guest, allocate, release, staticAllocate) {
   const empty = staticAllocate(16);
   const streams = new Map();
   const exitHandlers = [];
+  const initializing = new Set();
   let streamUsers = 0;
 
   function cLength(pointer) {
@@ -84,6 +85,17 @@ export function bindIosCxx(guest, allocate, release, staticAllocate) {
       exitHandlers.push(args.slice(0, 3));
       return 0;
     },
+    ___cxa_guard_acquire([guard]) {
+      if (guest.readWord(guard) & 1) return 0;
+      if (initializing.has(guard)) throw new MissingGuestService('Guest recursive static initialization');
+      initializing.add(guard);
+      return 1;
+    },
+    ___cxa_guard_release([guard]) {
+      guest.writeWord(guard, guest.readWord(guard) | 1);
+      initializing.delete(guard);
+    },
+    ___cxa_guard_abort([guard]) { initializing.delete(guard); },
     __ZNSt8ios_base4InitC1Ev: () => { streamUsers++; },
     __ZNSt8ios_base4InitD1Ev: () => { streamUsers = Math.max(0, streamUsers - 1); },
     __ZNSt19basic_ostringstreamIcSt11char_traitsIcESaIcEEC1ESt13_Ios_Openmode: ([object]) => {

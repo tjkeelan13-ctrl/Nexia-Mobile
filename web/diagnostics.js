@@ -23,9 +23,10 @@ const SAFE_SERVICE_NAMES = new Set([
   'Asynchronous service in a synchronous guest callback', 'Unsupported OpenGL ES profile',
 ]);
 const OBJC_BRIDGES = new Set(['_objc_msgSend', '_objc_msgSend_stret', '_objc_msgSendSuper', '_objc_msgSendSuper2']);
-const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
+const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'graphicsParameter', 'framebufferStatus', 'frames', 'textures', 'drawCalls', 'callbacks',
   'faultAddress', 'faultLength', 'audioDecoded', 'audioRequested', 'hostCalls', 'instructionSlices',
-  'relocations', 'bindings', 'dependencies', 'initializers', 'completed', 'jniVersion', 'allocationBytes', 'objcHeapBytes', 'objcLiveObjects'];
+  'relocations', 'bindings', 'dependencies', 'initializers', 'completed', 'jniVersion', 'allocationBytes', 'objcHeapBytes',
+  'objcLiveObjects', 'guestThread', 'videoFailures', 'mappedBytes', 'mappedLimit', 'mappings'];
 
 function eventRecord(code, at, input, build) {
   const entry = { code, at };

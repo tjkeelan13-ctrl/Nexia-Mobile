@@ -107,6 +107,41 @@ export function bindIosAudio(guest, objc, resources, output) {
   let decoded = 0;
   let requested = 0;
   let cachedBytes = 0;
+  let audioSession;
+  const sessionProperties = new Map([
+    [0x6f746872, 0], // OtherAudioIsPlaying
+    [0x6176696c, 0], // AudioInputAvailable
+  ]);
+  const categoryNames = new Set(['Ambient', 'SoloAmbient', 'Playback', 'PlayAndRecord', 'Record']);
+  const prefix = '_AVAudioSessionCategory';
+  const audioCategories = new Set([...categoryNames].map((name) => 'AVAudioSessionCategory' + name));
+  const categoryConstants = new Map();
+  let sharedSession;
+  objc.on('AVAudioSession', '+sharedInstance', (receiver) => sharedSession ??= objc.newObject(receiver, {
+    category: 'AVAudioSessionCategorySoloAmbient', options: 0, immortal: true,
+  }));
+  function setCategory(receiver, category, options, error) {
+    const value = category ? objc.readString(category) : '';
+    if (!audioCategories.has(value)) {
+      if (error) guest.writeWord(error, objc.autorelease(objc.newObject(objc.hostClass('NSError'), {
+        domain: 'NSOSStatusErrorDomain', code: -50,
+      })));
+      return 0;
+    }
+    Object.assign(objc.objects.get(receiver), { category: value, options });
+    return 1;
+  }
+  objc.on('AVAudioSession', '-setCategory:error:', (receiver, category, error) => setCategory(receiver, category, 0, error));
+  objc.on('AVAudioSession', '-setCategory:withOptions:error:', (receiver, category, options, stack) =>
+    setCategory(receiver, category, options, guest.readWord(stack)));
+  objc.on('AVAudioSession', '-category', (receiver) => objc.stringObject(objc.objects.get(receiver).category));
+  objc.on('AVAudioSession', '-categoryOptions', (receiver) => objc.objects.get(receiver).options);
+  objc.on('AVAudioSession', '-setDelegate:', (receiver, delegate) => { objc.objects.get(receiver).delegate = delegate; });
+  objc.on('AVAudioSession', '-delegate', (receiver) => objc.objects.get(receiver).delegate ?? 0);
+  objc.on('AVAudioSession', '-setActive:error:', (receiver, active) => {
+    objc.objects.get(receiver).active = Boolean(active);
+    return 1;
+  });
   objc.on('NSURL', '+fileURLWithPath:', (receiver, path) =>
     objc.newObject(receiver, { path: objc.readString(path) }));
 
@@ -125,7 +160,7 @@ export function bindIosAudio(guest, objc, resources, output) {
   }
 
   function play(sound, settings = {}) {
-    if (!sound) return 0;
+    if (!sound || objc.objects.get(sharedSession)?.active === false) return 0;
     requested++;
     // The startup check has no audio output. A live session supplies a host sink.
     output?.play(sound, settings);
@@ -189,6 +224,30 @@ export function bindIosAudio(guest, objc, resources, output) {
   });
 
   const services = {
+    _AudioSessionInitialize([runLoop, mode, callback, client]) {
+      if (audioSession) return 0x696e6974; // AlreadyInitialized
+      audioSession = { runLoop, mode, callback, client, listeners: new Map() };
+      return 0;
+    },
+    _AudioSessionGetProperty([property, size, destination]) {
+      if (!audioSession) return 0x21696e69; // NotInitialized
+      if (!sessionProperties.has(property)) throw new MissingGuestService('_AudioSessionGetProperty');
+      if (!size || !destination || guest.readWord(size) < 4) return 0x2173697a; // BadPropertySize
+      guest.writeWord(destination, sessionProperties.get(property));
+      guest.writeWord(size, 4);
+      return 0;
+    },
+    _AudioSessionAddPropertyListener([property, callback, client]) {
+      if (!audioSession) return 0x21696e69;
+      if (!callback) return 0x7061726d; // BadParam
+      const callbacks = audioSession.listeners.get(property) ?? [];
+      if (!callbacks.some((entry) => entry.callback === callback && entry.client === client)) {
+        if (callbacks.length >= 32) throw new MissingGuestService('Audio session listener capacity');
+        callbacks.push({ callback, client });
+        audioSession.listeners.set(property, callbacks);
+      }
+      return 0;
+    },
     async _AudioServicesCreateSystemSoundID([url, id]) {
       if (sounds.size >= 128) throw new MissingGuestService('Audio sound capacity');
       const sound = await load(url);
@@ -210,7 +269,17 @@ export function bindIosAudio(guest, objc, resources, output) {
   };
   const openAl = bindIosOpenAl(guest, load, play, (receiver) => output?.stop(receiver));
   return {
-    resolve: (name) => Object.hasOwn(services, name) ? guest.hostFunction(name, services[name]) : openAl(name),
+    resolve(name) {
+      if (name.startsWith(prefix) && categoryNames.has(name.slice(prefix.length))) {
+        if (!categoryConstants.has(name)) {
+          const location = objc.allocate(4);
+          guest.writeWord(location, objc.stringObject(name.slice(1)));
+          categoryConstants.set(name, location);
+        }
+        return categoryConstants.get(name);
+      }
+      return Object.hasOwn(services, name) ? guest.hostFunction(name, services[name]) : openAl(name);
+    },
     get decoded() { return decoded; },
     get requested() { return requested; },
   };

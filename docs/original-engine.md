@@ -90,7 +90,11 @@ NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
 
 The launcher recognizes the Infinity Blade I bundle identifier and accepts its IPA up to 1 GiB. Large archives are stored in the browser's private file system, linked to IndexedDB metadata by the same SHA-256 package ID used for smaller archives. A private test of v1.4.3 build 7982.136 imported the full 593,961,856-byte IPA and reopened it offline in a persistent iPhone-profile WebKit context.
 
-The startup check loads the unencrypted ARMv7 executable, applies its Mach-O bindings, and runs six of 64 native initializers before the engine requests a 64 KiB anonymous mapping through `mmap`. The diagnostic export records the caller, phase, and requested size. The game has yet to reach UIKit or playable state and has yet to be tested on a physical iPhone.
+The iPhone diagnostic from build `1e5b1f598e73` confirmed IPA import and recorded a 64 KiB `mmap` request during initializer seven. In a private iPhone-profile WebKit run with the same IPA, the updated bridge completes all 64 initializers, runs the original UIKit launch delegate and game thread, creates a multisampled OpenGL ES 2 framebuffer, and reads the original Unreal startup packages and shader cache. The browser tests also exercise GLES2 shader drawing and framebuffer presentation with synthetic inputs.
+
+The original 66-second intro played to its end in a private iPhone-profile WebKit run. When the browser rejected the blob URL, the media bridge retried with the same audio and video bytes from the local IPA. The game executed GLES2 draw calls and uploaded textures during startup.
+
+Infinity Blade I remains in the startup check. The original title, combat, input, audio, and save progression require gameplay verification before enabling Play.
 
 ## Feature-complete release gate
 

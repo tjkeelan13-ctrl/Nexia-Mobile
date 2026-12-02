@@ -167,6 +167,27 @@ test('preserves the SHA-256 package ID using bounded reads', async () => {
   assert.equal(await fingerprint(file), createHash('sha256').update(data).digest('hex'));
 });
 
+test('streams an IPA asset and validates its full decompressed length and checksum', async () => {
+  const content = Buffer.alloc(256 * 1024, 0x6d);
+  const root = 'Payload/Cartoon-Wars.app/';
+  const name = 'Data/asset.bin';
+  const zip = makeZip([
+    [root + 'Info.plist', Buffer.from('fixture')],
+    [root + 'Cartoon-Wars', Buffer.alloc(28)],
+    [root + name, content],
+  ]);
+  const bundle = await openIosBundle(new Blob([zip]));
+  assert.deepEqual(bundle.list(''), [
+    { name: 'Info.plist', directory: false }, { name: 'Cartoon-Wars', directory: false }, { name: 'Data', directory: true },
+  ]);
+  assert.deepEqual(bundle.stat(name), { size: content.length, directory: false });
+  assert.deepEqual(Buffer.from(await new Response(await bundle.stream(name)).arrayBuffer()), content);
+  const central = zip.lastIndexOf(Buffer.from(root + name)) - 46;
+  zip[central + 16] ^= 1;
+  const corrupt = await openIosBundle(new Blob([zip]));
+  await assert.rejects(async () => new Response(await corrupt.stream(name)).arrayBuffer(), { code: 'invalid-archive' });
+});
+
 test('maps viewport coordinates without stretching and excludes letterbox touch starts', () => {
   const bounds = { left: 20, top: 40, width: 400, height: 400 };
   assert.deepEqual(toViewport(220, 240, bounds, 800, 400), { x: 400, y: 200, inside: true });

@@ -55,6 +55,26 @@ export function bindIosBlocks(guest, objc) {
     return entry;
   }
 
+  function releaseSync(block, stack) {
+    const entry = release(block);
+    if (!entry) return;
+    try {
+      if (entry.dispose) guest.callFromHost(entry.dispose, [block], stack);
+    } finally {
+      entry.slots.push(block);
+    }
+  }
+  for (const cls of ['NSStackBlock', 'NSGlobalBlock', 'NSMallocBlock']) {
+    objc.on(cls, '-copyWithZone:', (receiver, _zone, _unused, stack) => copy(receiver, stack));
+    objc.on(cls, '-copy', (receiver, _a, _b, stack) => copy(receiver, stack));
+    objc.on(cls, '-retain', (receiver) => {
+      const entry = live.get(receiver);
+      if (entry) entry.references++;
+      return receiver;
+    });
+    objc.on(cls, '-release', (receiver, _a, _b, stack) => releaseSync(receiver, stack));
+  }
+
   async function invoke(block, ...args) {
     const result = await guest.callAsync(guest.readWord(block + 12), [block, ...args]);
     const entry = release(block);
@@ -86,12 +106,7 @@ export function bindIosBlocks(guest, objc) {
         queued.push(copy(block, stack));
       });
       if (name === '__Block_copy') return guest.hostFunction(name, ([block], stack) => copy(block, stack));
-      if (name === '__Block_release') return guest.hostFunction(name, ([block], stack) => {
-        const entry = release(block);
-        if (!entry) return;
-        if (entry.dispose) guest.callFromHost(entry.dispose, [block], stack);
-        entry.slots.push(block);
-      });
+      if (name === '__Block_release') return guest.hostFunction(name, ([block], stack) => releaseSync(block, stack));
       if (name === '__Block_object_assign') return guest.hostFunction(name, ([dest, source, flags]) => {
         if (flags !== CAPTURE_OBJECT) throw new MissingGuestService('iOS block capture type');
         guest.writeWord(dest, objc.retain(source));

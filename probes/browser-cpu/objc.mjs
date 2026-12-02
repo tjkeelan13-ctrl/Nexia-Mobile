@@ -9,6 +9,7 @@ const parents = new Map([
   ['NSObject', null], ['NSAutoreleasePool', 'NSObject'], ['UIApplication', 'NSObject'],
   ['UIView', 'NSObject'], ['UIWindow', 'UIView'], ['UIViewController', 'NSObject'], ['NSCoder', 'NSObject'],
   ['UIControl', 'UIView'], ['UIButton', 'UIControl'], ['UIImageView', 'UIView'], ['UILabel', 'UIView'],
+  ['UIActivityIndicatorView', 'UIView'],
   ['UIScreen', 'NSObject'], ['UIScreenMode', 'NSObject'],
   ['UIPasteboard', 'NSObject'],
   ['NSArray', 'NSObject'], ['NSMutableArray', 'NSArray'], ['NSEnumerator', 'NSObject'],
@@ -23,7 +24,8 @@ const parents = new Map([
   ['NSURLRequest', 'NSObject'], ['NSMutableURLRequest', 'NSURLRequest'], ['NSURLConnection', 'NSObject'],
   ['NSNotificationCenter', 'NSObject'], ['NSNotification', 'NSObject'],
   ['NSLock', 'NSObject'], ['NSRecursiveLock', 'NSLock'],
-  ['AVAudioPlayer', 'NSObject'], ['NSSet', 'NSObject'], ['UIEvent', 'NSObject'], ['UITouch', 'NSObject'],
+  ['AVAudioPlayer', 'NSObject'], ['AVAudioSession', 'NSObject'], ['MPMoviePlayerController', 'NSObject'],
+  ['NSSet', 'NSObject'], ['UIEvent', 'NSObject'], ['UITouch', 'NSObject'],
   ['NSMutableSet', 'NSSet'],
   ['UIAccelerometer', 'NSObject'], ['UIDevice', 'NSObject'], ['UIAlertView', 'NSObject'],
   ['NSError', 'NSObject'], ['GKLocalPlayer', 'NSObject'], ['GKScore', 'NSObject'], ['CTTelephonyNetworkInfo', 'NSObject'],
@@ -382,6 +384,10 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
     const property = readString(key);
     if (property === 'NSLocaleLanguageCode') return stringObject(locale.language);
     if (property === 'NSLocaleCountryCode') return stringObject(locale.region ?? locale.maximize().region);
+    if (property === 'NSLocaleVariantCode') {
+      const variant = locale.baseName.split('-').slice(1).filter((part) => part.length >= 4 && part !== locale.script);
+      return variant.length ? stringObject(variant.join('_')) : 0;
+    }
     return 0;
   });
   const date = (receiver, unixSeconds) => autorelease(newObject(receiver, { unixSeconds }));
@@ -444,10 +450,13 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSNumber', '+numberWithBool:', (receiver, value) => newObject(receiver, { number: Number(Boolean(value)) }));
   on('NSNumber', '+numberWithInt:', (receiver, value) => newObject(receiver, { number: value | 0 }));
   on('NSNumber', '+numberWithUnsignedInt:', (receiver, value) => newObject(receiver, { number: value }));
-  on('NSNumber', '-initWithInt:', (receiver, value) => {
-    objects.get(receiver).number = value | 0;
+  function initializeNumber(receiver, value) {
+    objects.get(receiver).number = value;
     return receiver;
-  });
+  }
+  on('NSNumber', '-initWithInt:', (receiver, value) => initializeNumber(receiver, value | 0));
+  on('NSNumber', '-initWithUnsignedInt:', initializeNumber);
+  on('NSNumber', '-initWithBool:', (receiver, value) => initializeNumber(receiver, Number(Boolean(value))));
   on('NSNumber', '-boolValue', (receiver) => Number(Boolean(objects.get(receiver).number)));
   on('NSNumber', '-intValue', (receiver) => objects.get(receiver).number | 0);
   const describeNumber = (receiver) => stringObject(String(objects.get(receiver).number));
@@ -464,6 +473,8 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSDictionary', '-copyWithZone:', (receiver) => retain(receiver));
   on('NSMutableDictionary', '-copyWithZone:', (receiver) => copyDictionary(receiver, 'NSDictionary'));
   on('NSDictionary', '-mutableCopyWithZone:', (receiver) => copyDictionary(receiver, 'NSMutableDictionary'));
+  on('NSDictionary', '+dictionaryWithDictionary:', (receiver, source) =>
+    autorelease(copyDictionary(source, classAt(receiver).name)));
   on('NSDictionary', '-initWithObjects:forKeys:', (receiver, objectsHandle, keysHandle) => {
     const entries = objects.get(objectsHandle)?.items ?? [];
     const keys = objects.get(keysHandle)?.items ?? [];
@@ -521,7 +532,7 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSDictionary', '+dictionaryWithObjectsAndKeys:', (receiver, firstValue, firstKey, stack) =>
     initializeDictionary(newObject(receiver), firstValue, firstKey, stack));
   on('NSDictionary', '-objectForKey:', (receiver, key) => valuesFor(receiver).get(keyFor(key)) ?? 0);
-  on('NSMutableDictionary', '-setObject:forKey:', (receiver, value, key) => {
+  function setDictionaryValue(receiver, value, key) {
     if (!key || !value) throw new MissingGuestService('NSDictionary nil key or value');
     const target = valuesFor(receiver);
     const id = keyFor(key);
@@ -530,13 +541,19 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
     retain(value);
     target.set(id, value);
     release(previous);
-  });
-  on('NSMutableDictionary', '-removeObjectForKey:', (receiver, key) => {
+  }
+  function removeDictionaryValue(receiver, key) {
     const target = valuesFor(receiver);
     const id = keyFor(key);
     const previous = target.get(id);
     target.delete(id);
     release(previous);
+  }
+  on('NSMutableDictionary', '-setObject:forKey:', setDictionaryValue);
+  on('NSMutableDictionary', '-removeObjectForKey:', removeDictionaryValue);
+  on('NSMutableDictionary', '-setValue:forKey:', (receiver, value, key) => {
+    if (value) setDictionaryValue(receiver, value, key);
+    else removeDictionaryValue(receiver, key);
   });
   on('NSMutableDictionary', '-removeAllObjects', (receiver) => {
     const target = valuesFor(receiver);

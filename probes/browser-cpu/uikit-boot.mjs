@@ -1,5 +1,5 @@
 import { doubleResult, MissingGuestService } from './guest.mjs';
-import { wordFromFloat } from './ios-text.mjs';
+import { floatFromWord, wordFromFloat } from './ios-text.mjs';
 import { bindIosTouches } from './ios-touches.mjs';
 import { parseNib } from './nib.mjs';
 import { parseBundlePlist } from './plist.mjs';
@@ -9,9 +9,9 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
 export async function readUIKitStartup(bundle) {
   const info = parseBundlePlist(await bundle.read('Info.plist'));
   const name = info.NSMainNibFile;
-  if (name === undefined) return undefined;
+  if (name === undefined) return { info, orientation: info.UIInterfaceOrientation };
   if (typeof name !== 'string' || !name || name.includes('/')) throw new Error('Invalid main UIKit NIB name');
-  return { archive: parseNib(await bundle.read(name + '.nib')), orientation: info.UIInterfaceOrientation };
+  return { info, archive: parseNib(await bundle.read(name + '.nib')), orientation: info.UIInterfaceOrientation };
 }
 
 function field(record, key) {
@@ -29,7 +29,7 @@ function coordinates(value, count) {
 export function createUIKit(guest, objc, startup, presentLink, notify) {
   const { archive } = startup;
   const handles = new Map();
-  const application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
+  let application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
   let initialized = 0;
   let remoteRegistrationPending = false;
   const touches = bindIosTouches(guest, objc);
@@ -77,6 +77,18 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
   objc.on('UIDevice', '-localizedModel', () => objc.stringObject('iPhone'));
   objc.on('UIDevice', '-userInterfaceIdiom', () => 0);
   objc.on('UIDevice', '-systemName', () => objc.stringObject('iOS'));
+  objc.on('UIDevice', '-beginGeneratingDeviceOrientationNotifications', (receiver) => {
+    const state = objc.objects.get(receiver);
+    state.orientationUsers = (state.orientationUsers ?? 0) + 1;
+  });
+  objc.on('UIDevice', '-endGeneratingDeviceOrientationNotifications', (receiver) => {
+    const state = objc.objects.get(receiver);
+    state.orientationUsers = Math.max(0, (state.orientationUsers ?? 0) - 1);
+  });
+  objc.on('UIDevice', '-isGeneratingDeviceOrientationNotifications', (receiver) =>
+    Number(Boolean(objc.objects.get(receiver).orientationUsers)));
+  objc.on('UIDevice', '-orientation', () => startup.orientation === 'UIInterfaceOrientationLandscapeRight' ? 3
+    : startup.orientation === 'UIInterfaceOrientationLandscapeLeft' ? 4 : 1);
   let virtualIdentifier;
   objc.on('UIDevice', '-uniqueIdentifier', () => {
     virtualIdentifier ??= Array.from(crypto.getRandomValues(new Uint8Array(20)),
@@ -159,6 +171,8 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
     const height = guest.readWord(stack + 4);
     view.frame = [x, y, width, height];
     view.bounds = [0, 0, width, height];
+    view.center = [floatFromWord(x) + floatFromWord(width) / 2,
+      floatFromWord(y) + floatFromWord(height) / 2].map(wordFromFloat);
   }
   objc.on('UIView', '-setFrame:', setFrame);
   objc.on('UIView', '-initWithFrame:', (receiver, x, y, stack) => {
@@ -168,6 +182,18 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
   objc.onStructure('UIView', 'bounds', (receiver) => objc.objects.get(receiver).bounds ?? [0, 0, 0, 0]);
   objc.onStructure('UIView', 'frame', (receiver) => objc.objects.get(receiver).frame ??
     objc.objects.get(receiver).bounds ?? [0, 0, 0, 0]);
+  objc.onStructure('UIView', 'center', (receiver) => {
+    const view = objc.objects.get(receiver);
+    const [, , width, height] = view.bounds ?? [0, 0, 0, 0];
+    return view.center ?? [wordFromFloat(floatFromWord(width) / 2), wordFromFloat(floatFromWord(height) / 2)];
+  });
+  objc.on('UIView', '-setCenter:', (receiver, x, y) => {
+    const view = objc.objects.get(receiver);
+    const [, , width, height] = view.bounds ?? [0, 0, 0, 0];
+    view.center = [x, y];
+    view.frame = [wordFromFloat(floatFromWord(x) - floatFromWord(width) / 2),
+      wordFromFloat(floatFromWord(y) - floatFromWord(height) / 2), width, height];
+  });
   const identityTransform = [1, 0, 0, 1, 0, 0].map(wordFromFloat);
   objc.onStructure('UIView', 'transform', (receiver) => objc.objects.get(receiver).transform ?? identityTransform);
   objc.on('UIView', '-setTransform:', (receiver, a, b, stack) => {
@@ -194,12 +220,55 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
   objc.on('UIView', '-setOpaque:', (receiver, enabled) => {
     objc.objects.get(receiver).opaque = Boolean(enabled);
   });
+  objc.on('UIView', '-setClearsContextBeforeDrawing:', (receiver, enabled) => {
+    objc.objects.get(receiver).clearsContextBeforeDrawing = Boolean(enabled);
+  });
+  objc.on('UIView', '-clearsContextBeforeDrawing', (receiver) =>
+    Number(objc.objects.get(receiver).clearsContextBeforeDrawing ?? true));
+  objc.on('UIView', '-setAutoresizingMask:', (receiver, mask) => { objc.objects.get(receiver).autoresizingMask = mask; });
+  objc.on('UIView', '-autoresizingMask', (receiver) => objc.objects.get(receiver).autoresizingMask ?? 0);
+  objc.on('UIView', '-setContentMode:', (receiver, mode) => { objc.objects.get(receiver).contentMode = mode; });
+  objc.on('UIView', '-contentMode', (receiver) => objc.objects.get(receiver).contentMode ?? 0);
   objc.on('UIView', '-setContentScaleFactor:', (receiver, factor) => {
     objc.objects.get(receiver).contentScale = factor;
   });
   objc.on('UIView', '-contentScaleFactor', (receiver) => objc.objects.get(receiver).contentScale ?? wordFromFloat(1));
   objc.on('UIView', '-setHidden:', (receiver, hidden) => { objc.objects.get(receiver).hidden = Boolean(hidden); });
   objc.on('UIView', '-isHidden', (receiver) => Number(Boolean(objc.objects.get(receiver).hidden)));
+  for (const [name, rgba] of [['blackColor', [0, 0, 0, 1]], ['whiteColor', [1, 1, 1, 1]], ['clearColor', [0, 0, 0, 0]]]) {
+    let color;
+    objc.on('UIColor', '+' + name, (receiver) => color ??= objc.newObject(receiver, { rgba, immortal: true }));
+  }
+  objc.on('UIView', '-setBackgroundColor:', (receiver, color) => {
+    const view = objc.objects.get(receiver);
+    if (!Object.hasOwn(view, 'backgroundColor')) {
+      const dispose = view.dispose;
+      view.dispose = () => { dispose?.(); objc.release(view.backgroundColor); };
+    }
+    objc.retain(color);
+    objc.release(view.backgroundColor);
+    view.backgroundColor = color;
+  });
+  objc.on('UIView', '-backgroundColor', (receiver) => objc.objects.get(receiver).backgroundColor ?? 0);
+  objc.on('UIActivityIndicatorView', '-initWithActivityIndicatorStyle:', (receiver, style) => {
+    const side = wordFromFloat(style === 0 ? 37 : 20);
+    Object.assign(objc.objects.get(receiver), { style, bounds: [0, 0, side, side], hidden: true });
+    return receiver;
+  });
+  objc.on('UIActivityIndicatorView', '-setHidesWhenStopped:', (receiver, hidden) => {
+    const state = objc.objects.get(receiver);
+    state.hidesWhenStopped = Boolean(hidden);
+    state.hidden = !state.animating && state.hidesWhenStopped;
+  });
+  objc.on('UIActivityIndicatorView', '-startAnimating', (receiver) => {
+    Object.assign(objc.objects.get(receiver), { animating: true, hidden: false });
+  });
+  objc.on('UIActivityIndicatorView', '-stopAnimating', (receiver) => {
+    const state = objc.objects.get(receiver);
+    state.animating = false;
+    if (state.hidesWhenStopped !== false) state.hidden = true;
+  });
+  objc.on('UIActivityIndicatorView', '-isAnimating', (receiver) => Number(Boolean(objc.objects.get(receiver).animating)));
   objc.on('UIButton', '-setImage:forState:', (receiver, image, state) => {
     const button = objc.objects.get(receiver);
     if (!button.images) {
@@ -233,6 +302,10 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
     controller.dispose = () => objc.release(controller.view);
   });
   objc.on('UIViewController', '-viewDidLoad', () => {});
+  objc.on('UIViewController', '-setEdgesForExtendedLayout:', (receiver, edges) => {
+    objc.objects.get(receiver).extendedEdges = edges & 15;
+  });
+  objc.on('UIViewController', '-edgesForExtendedLayout', (receiver) => objc.objects.get(receiver).extendedEdges ?? 15);
   objc.on('UIViewController', '-isViewLoaded', (receiver) => Number(Boolean(objc.objects.get(receiver).view)));
   objc.on('UIViewController', '-view', (receiver, _a, _b, stack) => {
     const controller = objc.objects.get(receiver);
@@ -244,6 +317,23 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
   });
   objc.on('UIWindow', '-makeKeyAndVisible', (window) => {
     objc.objects.get(application).keyWindow = window;
+  });
+  objc.on('UIWindow', '-setScreen:', (window, display) => { objc.objects.get(window).screen = display || screen; });
+  objc.on('UIWindow', '-screen', (window) => objc.objects.get(window).screen ?? screen);
+  objc.on('UIWindow', '-rootViewController', (window) => objc.objects.get(window).rootController ?? 0);
+  objc.on('UIWindow', '-setRootViewController:', (window, controller, _unused, stack) => {
+    const state = objc.objects.get(window);
+    if (state.rootController === controller) return;
+    const view = controller ? guest.callFromHost(objc.message, [controller, objc.cString('view')], stack) : 0;
+    if (!Object.hasOwn(state, 'rootController')) {
+      const dispose = state.dispose;
+      state.dispose = () => { dispose?.(); objc.release(state.rootController); };
+    }
+    const children = (state.children ?? []).filter((child) => child !== state.rootView);
+    if (view && !children.includes(view)) children.push(view);
+    objc.retain(controller);
+    objc.release(state.rootController);
+    Object.assign(state, { rootController: controller, rootView: view, children });
   });
   objc.on('UIView', '+layerClass', () => objc.hostClass('CALayer'));
   objc.on('UIView', '-layer', (receiver, _a, _b, stack) => {
@@ -339,7 +429,7 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
     return objc.invoke(handle, 'init');
   }
 
-  async function launch() {
+  async function loadNib() {
     const root = archive[0];
     const sequence = arrayItems(field(root, 'UINibObjectsKey'));
     for (const ref of sequence) {
@@ -382,6 +472,34 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
       if (archive[ref.index].className === 'UIProxyObject') continue;
       const result = await objc.invoke(object(ref), 'awakeFromNib');
       if (result.stop !== 'return') return { ...result, initialized, phase: 'awake-from-nib' };
+    }
+  }
+
+  async function launch({ principal, delegate: delegateName } = {}) {
+    async function construct(name) {
+      const cls = objc.classNames.get(name);
+      if (!cls) throw new MissingGuestService('UIKit application class ' + name);
+      const allocated = await objc.invoke(cls, 'alloc');
+      if (allocated.stop !== 'return') return allocated;
+      return objc.invoke(allocated.value, 'init');
+    }
+    if (principal && principal !== 'UIApplication') {
+      const initializedApp = await construct(principal);
+      if (initializedApp.stop !== 'return') return { ...initializedApp, phase: 'uikit' };
+      objc.release(application);
+      application = initializedApp.value;
+      const state = objc.objects.get(application);
+      if (!state) throw new MissingGuestService('UIKit application allocation');
+      state.orientation = startup.orientation;
+    }
+    if (delegateName) {
+      const initializedDelegate = await construct(delegateName);
+      if (initializedDelegate.stop !== 'return') return { ...initializedDelegate, phase: 'delegate' };
+      objc.objects.get(application).delegate = initializedDelegate.value;
+    }
+    if (archive) {
+      const failure = await loadNib();
+      if (failure) return failure;
     }
     const delegate = objc.objects.get(application).delegate;
     if (!delegate) throw new MissingGuestService('UIKit launch delegate');

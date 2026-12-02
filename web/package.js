@@ -95,9 +95,9 @@ async function directory(file) {
   throw new PackageError(await inspectLocalHeaders(file));
 }
 
-async function entryPrefix(file, zip, name, size) {
+async function entryData(file, zip, name) {
   const entry = zip.entries.get(name);
-  requireZip(entry && entry.unpacked >= size && entry.offset + 30 <= zip.offset);
+  requireZip(entry && entry.offset + 30 <= zip.offset);
   const header = await read(file, entry.offset, 30);
   requireZip(header.getUint32(0, true) === LOCAL && entry.flags === header.getUint16(6, true) &&
     !(entry.flags & 1) && entry.method === header.getUint16(8, true));
@@ -105,13 +105,20 @@ async function entryPrefix(file, zip, name, size) {
   const start = entry.offset + 30 + nameSize + header.getUint16(28, true);
   requireZip(start + entry.size <= zip.offset);
   requireZip(nameIn(await read(file, entry.offset + 30, nameSize), 0, nameSize) === name);
-  if (entry.method === 0) {
-    requireZip(entry.size === entry.unpacked);
-    return read(file, start, size);
-  }
-  requireZip(entry.method === 8);
-  const reader = file.slice(start, start + entry.size).stream()
-    .pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  requireZip(entry.method === 8 || (entry.method === 0 && entry.size === entry.unpacked));
+  return { entry, data: file.slice(start, start + entry.size) };
+}
+
+function decompress(entry, data) {
+  const stream = data.stream();
+  return entry.method === 8 ? stream.pipeThrough(new DecompressionStream('deflate-raw')) : stream;
+}
+
+async function entryPrefix(file, zip, name, size) {
+  const { entry, data } = await entryData(file, zip, name);
+  requireZip(entry.unpacked >= size);
+  if (entry.method === 0) return read(data, 0, size);
+  const reader = decompress(entry, data).getReader();
   const bytes = new Uint8Array(size);
   let offset = 0;
   try {
@@ -305,10 +312,30 @@ async function checkedMember(file, zip, name, minimum = 1, maximum = MAX_MEMBER)
   requireZip(entry, 'unsupported-package');
   requireZip(entry.unpacked >= minimum && entry.unpacked <= maximum, 'unsupported-engine');
   const contents = new Uint8Array((await entryPrefix(file, zip, name, entry.unpacked)).buffer);
-  let crc = 0xffffffff;
-  for (const byte of contents) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
+  const crc = updateCrc(0xffffffff, contents);
   requireZip((~crc >>> 0) === entry.crc);
   return contents;
+}
+
+function updateCrc(crc, contents) {
+  for (const byte of contents) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
+  return crc;
+}
+
+async function streamMember(file, zip, path) {
+  const { entry, data } = await entryData(file, zip, path);
+  requireZip(entry.unpacked <= 128 * MIB, 'unsupported-engine');
+  let size = 0;
+  let crc = 0xffffffff;
+  return decompress(entry, data).pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      size += chunk.length;
+      requireZip(size <= entry.unpacked);
+      crc = updateCrc(crc, chunk);
+      controller.enqueue(chunk);
+    },
+    flush() { requireZip(size === entry.unpacked && (~crc >>> 0) === entry.crc); },
+  }));
 }
 
 export async function openIosBundle(file) {
@@ -317,16 +344,39 @@ export async function openIosBundle(file) {
   const title = await iosTitle(file, zip);
   requireZip(title, 'unsupported-package');
   const root = bundleRoot(title);
+  function memberPath(name) {
+    requireZip(typeof name === 'string' && name.split('/').every((part) =>
+      part && part !== '.' && part !== '..' && !part.includes('\\')), 'unsupported-package');
+    return root + name;
+  }
   return {
     game: title.game,
     applicationPath: `/Application/${title.app}.app`,
     executable: title.app,
     has: (name) => zip.entries.has(root + name),
-    read(name, minimum = 1) {
-      requireZip(typeof name === 'string' && name.split('/').every((part) =>
-        part && part !== '.' && part !== '..' && !part.includes('\\')), 'unsupported-package');
-      return checkedMember(file, zip, root + name, minimum, name === title.app ? title.maxExecutable : undefined);
+    stat(name) {
+      const path = root + name;
+      const entry = zip.entries.get(path);
+      if (entry && !path.endsWith('/')) return { size: entry.unpacked, directory: false };
+      const prefix = path.endsWith('/') ? path : path + '/';
+      if (entry || [...zip.entries.keys()].some((name) => name.startsWith(prefix))) return { size: 0, directory: true };
     },
+    list(name) {
+      const prefix = root + (name ? name + '/' : '');
+      const children = new Map();
+      for (const path of zip.entries.keys()) {
+        if (!path.startsWith(prefix)) continue;
+        const relative = path.slice(prefix.length);
+        const separator = relative.indexOf('/');
+        const child = separator < 0 ? relative : relative.slice(0, separator);
+        if (child) children.set(child, separator >= 0);
+      }
+      return [...children].map(([name, directory]) => ({ name, directory }));
+    },
+    read(name, minimum = 1) {
+      return checkedMember(file, zip, memberPath(name), minimum, name === title.app ? title.maxExecutable : undefined);
+    },
+    stream: (name) => streamMember(file, zip, memberPath(name)),
   };
 }
 

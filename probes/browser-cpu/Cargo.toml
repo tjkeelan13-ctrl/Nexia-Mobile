@@ -8,4 +8,5 @@ crate-type = ["cdylib"]
 path = "probe.rs"
 
 [dependencies]
+texture2ddecoder = "0.1.2"
 touchhle-arm-interpreter = { path = "vendor/touchhle-arm-interpreter" }

@@ -19,7 +19,7 @@ const FACES = new Map([
 ]);
 
 export function formatGuestString(guest, format, argument, readObject) {
-  const token = /%(?:%|(?:([0 -]?)(\d{0,3})(?:\.(\d{1,3}))?)([@scdiuxXf]))/y;
+  const token = /%(?:%|(?:([0 -]?)(\d{0,3})(?:\.(\d{1,3}))?)(ll|l|z)?([@scdiuxXof]))/y;
   let text = '';
   for (let start = 0; start < format.length;) {
     const offset = format.indexOf('%', start);
@@ -33,7 +33,7 @@ export function formatGuestString(guest, format, argument, readObject) {
       text += '%';
       continue;
     }
-    const [, flag, width, precision, spec] = match;
+    const [, flag, width, precision, length, spec] = match;
     const value = argument();
     let result;
     switch (spec) {
@@ -45,10 +45,22 @@ export function formatGuestString(guest, format, argument, readObject) {
       case 's': result = value ? guest.string(value) : '(null)'; break;
       case 'c': result = String.fromCharCode(value & 0xffff); break;
       case 'd':
-      case 'i': result = String(value | 0); break;
-      case 'u': result = String(value); break;
-      case 'x': result = value.toString(16); break;
-      case 'X': result = value.toString(16).toUpperCase(); break;
+      case 'i':
+      case 'u':
+      case 'x':
+      case 'X':
+      case 'o': {
+        const signed = spec === 'd' || spec === 'i';
+        let number = signed ? value | 0 : value;
+        if (length === 'll') {
+          const wide = BigInt(value) | (BigInt(argument()) << 32n);
+          number = signed ? BigInt.asIntN(64, wide) : wide;
+        }
+        const radix = spec === 'o' ? 8 : 'xX'.includes(spec) ? 16 : 10;
+        result = number.toString(radix);
+        if (spec === 'X') result = result.toUpperCase();
+        break;
+      }
       case 'f': {
         // Darwin armv7 aligns variadic doubles to four-byte words.
         const bytes = new DataView(new ArrayBuffer(8));
@@ -197,8 +209,25 @@ export function bindIosText(guest, objc) {
     return store(objc.newObject(objc.hostClass('NSString')), pattern ? text.replaceAll(pattern, () => objc.readString(replacement)) : text);
   });
   objc.on('NSString', '-UTF8String', (receiver) => objc.cString(objc.readString(receiver)));
+  objc.on('NSString', '-cStringUsingEncoding:', (receiver, encoding) => {
+    const text = objc.readString(receiver);
+    return encoding === 4 || (encoding === 1 && /^[\x00-\x7f]*$/.test(text)) ? objc.cString(text) : 0;
+  });
+  objc.on('NSString', '-getCString:maxLength:encoding:', (receiver, destination, limit, stack) => {
+    const encoding = guest.readWord(stack);
+    const text = objc.readString(receiver);
+    if (!destination || !limit || (encoding !== 4 && (encoding !== 1 || /[^\x00-\x7f]/.test(text)))) return 0;
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length >= limit) return 0;
+    const output = guest.bytes(destination, bytes.length + 1);
+    output.set(bytes);
+    output[bytes.length] = 0;
+    return 1;
+  });
   objc.on('NSString', '-fileSystemRepresentation', (receiver) => objc.cString(objc.readString(receiver)));
   objc.on('NSString', '-length', (receiver) => objc.readString(receiver).length);
+  objc.on('NSString', '-hasPrefix:', (receiver, prefix) => Number(objc.readString(receiver).startsWith(objc.readString(prefix))));
+  objc.on('NSString', '-hasSuffix:', (receiver, suffix) => Number(objc.readString(receiver).endsWith(objc.readString(suffix))));
   objc.on('NSString', '-description', (receiver) => receiver);
   objc.on('NSString', '-lengthOfBytesUsingEncoding:', (receiver, encoding) => {
     const text = objc.readString(receiver);

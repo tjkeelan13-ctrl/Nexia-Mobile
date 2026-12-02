@@ -336,7 +336,7 @@ index 3f8f4cf..d4a46de 100644
          let rt = ((insn >> 12) & 0xf) as usize;
          let l = (insn >> 20) & 1 != 0;
 diff --git a/src/interpreter/vfp.rs b/src/interpreter/vfp.rs
-index 6482e6d..7805611 100644
+index 6482e6d..e993c39 100644
 --- a/src/interpreter/vfp.rs
 +++ b/src/interpreter/vfp.rs
 @@ -21,7 +21,7 @@
@@ -366,7 +366,7 @@ index 6482e6d..7805611 100644
          let next = pc.wrapping_add(4);
          let p = (insn >> 24) & 1;
          let u = (insn >> 23) & 1;
-@@ -437,6 +437,27 @@ impl InterpreterCpu {
+@@ -437,6 +437,55 @@ impl InterpreterCpu {
      /// VFP 8/16/32-bit transfer between core and FP registers (bits[27:24]==1110,
      /// bit4==1): VMOV core↔single, VMSR/VMRS (system regs), VMOV.32 core↔scalar.
      fn vfp_xfer(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
@@ -390,14 +390,143 @@ index 6482e6d..7805611 100644
 +            self.regs[15] = pc.wrapping_add(4);
 +            return Some(CpuState::Normal);
 +        }
++        if insn & 0x0f00_0f1f == 0x0e00_0b10 {
++            // Scalar VMOV between a core register and an indexed D lane.
++            let to_core = (insn >> 20) & 1 != 0;
++            let unsigned = (insn >> 23) & 1 != 0;
++            let op1 = (insn >> 21) & 3;
++            let op2 = (insn >> 5) & 3;
++            let rt = ((insn >> 12) & 15) as usize;
++            let dn = (((insn >> 7) & 1) << 4 | (insn >> 16) & 15) as usize;
++            if rt == 15 || (!to_core && unsigned) { return None; }
++            let (bits, lane) = if op1 & 2 != 0 { (8, ((op1 & 1) << 2) | op2) }
++                else if op2 & 1 != 0 { (16, ((op1 & 1) << 1) | (op2 >> 1)) }
++                else if op2 == 0 && !unsigned { (32, op1 & 1) }
++                else { return None; };
++            let shift = lane * bits;
++            let mask = (1u64 << bits) - 1;
++            let register = self.get_dreg(dn);
++            if to_core {
++                let value = ((register >> shift) & mask) as u32;
++                let sign = 1u32 << (bits - 1);
++                let out = if unsigned { value } else { (value ^ sign).wrapping_sub(sign) };
++                self.set_reg(rt, out);
++            } else {
++                let value = u64::from(self.get_reg(rt)) & mask;
++                self.set_dreg(dn, (register & !(mask << shift)) | (value << shift));
++            }
++            self.regs[15] = pc.wrapping_add(4);
++            return Some(CpuState::Normal);
++        }
 +
          let next = pc.wrapping_add(4);
          let l = (insn >> 20) & 1; // 1 = to core (read), 0 = from core (write)
          let rt = ((insn >> 12) & 0xf) as usize;
-@@ -572,12 +593,84 @@ impl InterpreterCpu {
+@@ -572,12 +621,216 @@ impl InterpreterCpu {
          let rd = (((insn >> 22) & 1) << 4 | (insn >> 12) & 0xf) as usize; // (D:Vd)
          let rn = (((insn >> 7) & 1) << 4 | (insn >> 16) & 0xf) as usize; // (N:Vn)
          let rm = (((insn >> 5) & 1) << 4 | insn & 0xf) as usize; // (M:Vm)
++        let misc = insn & 0x00b3_0f90;
++        if u == 1 && misc == 0x00b2_0200 && q == 0 {
++            // VMOVN truncates each lane from a full Q register into a D.
++            let size = (insn >> 18) & 3;
++            if size == 3 || rm & 1 != 0 { return None; }
++            let bits = 8 << size;
++            let input = u128::from(self.get_dreg(rm)) | (u128::from(self.get_dreg(rm + 1)) << 64);
++            let mut result = 0;
++            for k in 0..64 / bits {
++                let lane = ((input >> (2 * bits * k)) as u64) & ((1u64 << bits) - 1);
++                result |= lane << (bits * k);
++            }
++            self.set_dreg(rd, result);
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
++        if u == 1 && misc == 0x00b2_0100 {
++            // VUZP writes even lanes from both sources first and odd lanes second.
++            let size = (insn >> 18) & 3;
++            if size == 3 || (q == 0 && size == 2) || (q == 1 && (rd | rm) & 1 != 0) {
++                return None;
++            }
++            let vector = |r| u128::from(self.get_dreg(r)) |
++                if q == 1 { u128::from(self.get_dreg(r + 1)) << 64 } else { 0 };
++            let sources = [vector(rd), vector(rm)];
++            let bits = 8 << size;
++            let lanes = (64 << q) / bits;
++            let mask = (1u128 << bits) - 1;
++            for (parity, dest) in [rd, rm].into_iter().enumerate() {
++                let mut result = 0;
++                for k in 0..lanes {
++                    let lane = (sources[(k * 2 / lanes) as usize] >>
++                        (((k * 2 + parity as u32) % lanes) * bits)) & mask;
++                    result |= lane << (k * bits);
++                }
++                self.set_dreg(dest, result as u64);
++                if q == 1 { self.set_dreg(dest + 1, (result >> 64) as u64); }
++            }
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
++        if u == 1 && misc == 0x00b1_0200 {
++            // VCLT against signed integer zero.
++            let size = (insn >> 18) & 3;
++            if size == 3 || (q == 1 && (rd | rm) & 1 != 0) { return None; }
++            let bits = 8 << size;
++            for k in 0..=q as usize {
++                let a = self.get_dreg(rm + k);
++                self.set_dreg(rd + k, neon_lanes(a, 0, bits,
++                    |a, _| 0u64.wrapping_sub(a >> (bits - 1))));
++            }
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
++        if u == 1 && insn & 0x00b0_0f90 == 0x00b0_0c00 {
++            // VDUP from an indexed element of a D register.
++            let encoded = (insn >> 16) & 15;
++            let size = encoded.trailing_zeros();
++            if size > 2 || (q == 1 && rd & 1 != 0) { return None; }
++            let bits = 8 << size;
++            let index = encoded >> (size + 1);
++            let mask = (1u64 << bits) - 1;
++            let value = (self.get_dreg(rm) >> (index * bits)) & mask;
++            let duplicated = value * (u64::MAX / mask);
++            self.set_dreg(rd, duplicated);
++            if q == 1 { self.set_dreg(rd + 1, duplicated); }
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
++        if u == 0 && insn & 0x0080_0f10 == 0x0080_0510 {
++            // VSHL by immediate encodes lane width in the highest set bit.
++            let encoded = ((insn >> 16) & 63) | ((insn >> 1) & 64);
++            if encoded < 8 || (q == 1 && (rd | rm) & 1 != 0) { return None; }
++            let bits = 1 << (31 - encoded.leading_zeros());
++            for k in 0..=q as usize {
++                let a = self.get_dreg(rm + k);
++                self.set_dreg(rd + k, neon_lanes(a, 0, bits, |a, _| a << (encoded - bits)));
++            }
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
++        if insn & 0x0080_0fd0 == 0x0080_0a10 {
++            // VSHLL widens a D into a Q, with VMOVL as its zero-shift alias.
++            let imm = (insn >> 16) & 63;
++            if imm < 8 || rd & 1 != 0 { return None; }
++            let bits = 1 << (31 - imm.leading_zeros());
++            let mask = (1u64 << bits) - 1;
++            let sign = 1u64 << (bits - 1);
++            let wide = u64::MAX >> (64 - bits * 2);
++            let input = self.get_dreg(rm);
++            let mut result = 0u128;
++            for lane in 0..64 / bits {
++                let narrow = (input >> (lane * bits)) & mask;
++                let value = if u == 0 { (narrow ^ sign).wrapping_sub(sign) } else { narrow };
++                result |= u128::from((value << (imm - bits)) & wide) << (lane * bits * 2);
++            }
++            self.set_dreg(rd, result as u64);
++            self.set_dreg(rd + 1, (result >> 64) as u64);
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
 +        let mul_lanes = |a: u64, b: u64, bits: u32, acc: u64, subtract: bool| {
 +            let mask = (1u64 << bits) - 1;
 +            let mut result = 0;
@@ -462,6 +591,37 @@ index 6482e6d..7805611 100644
              let b = (insn >> 8) & 0xf;
              let bit21 = (insn >> 21) & 1;
              let bit4 = (insn >> 4) & 1;
++            if b == 3 && size < 3 {
++                if q == 1 && (rd | rn | rm) & 1 != 0 { return None; }
++                let bits = 8 << size;
++                let sign = if u == 0 { 1u64 << (bits - 1) } else { 0 };
++                for k in 0..=q as usize {
++                    let a = self.get_dreg(rn + k);
++                    let b = self.get_dreg(rm + k);
++                    self.set_dreg(rd + k, neon_lanes(a, b, bits, |a, b| {
++                        let selected = (a ^ sign) > (b ^ sign) || (bit4 == 1 && a == b);
++                        0u64.wrapping_sub(u64::from(selected))
++                    }));
++                }
++                self.regs[15] = next;
++                return Some(CpuState::Normal);
++            }
++            if b == 8 && (bit4 == 0 || size != 3) {
++                if q == 1 && (rd | rn | rm) & 1 != 0 { return None; }
++                let op: fn(u64, u64) -> u64 = match (bit4, u) {
++                    (0, 0) => u64::wrapping_add, // VADD.I
++                    (0, _) => u64::wrapping_sub, // VSUB.I
++                    (1, 0) => |a, b| 0u64.wrapping_sub(u64::from(a & b != 0)), // VTST
++                    _ => |a, b| 0u64.wrapping_sub(u64::from(a == b)), // VCEQ.I
++                };
++                for k in 0..=q as usize {
++                    let a = self.get_dreg(rn + k);
++                    let b = self.get_dreg(rm + k);
++                    self.set_dreg(rd + k, neon_lanes(a, b, 8 << size, op));
++                }
++                self.regs[15] = next;
++                return Some(CpuState::Normal);
++            }
 +            // VMUL.I (bit4=1, U=0) and VMLA/VMLS.I (bit4=0, U selects subtract).
 +            if b == 9 && (bit4 == 0 || u == 0) && size < 3 {
 +                if q == 1 && (rd | rn | rm) & 1 != 0 {
@@ -479,15 +639,149 @@ index 6482e6d..7805611 100644
              let fp_op: Option<fn(f32, f32) -> f32> = match (b, bit4, u, bit21) {
                  (0b1101, 0, 0, 0) => Some(|a, b| a + b), // VADD.F32
                  (0b1101, 0, 0, 1) => Some(|a, b| a - b), // VSUB.F32
-@@ -717,7 +810,7 @@ impl InterpreterCpu {
+@@ -681,29 +934,22 @@ impl InterpreterCpu {
+             return Some(CpuState::Normal);
+         }
+
+-        // Three-registers-same-length, the bitwise ops VAND/VORR/VEOR (used as
+-        // moves / masks). 111 0 1111 0 D oo Vn Vd 0001 N Q M 1 Vm, oo selects op.
+-        if (insn >> 23) & 0b11111 == 0b11110 && (insn >> 8) & 0xf == 0b0001 && (insn >> 4) & 1 == 1 {
+-            let d = (insn >> 22) & 1;
+-            let vd = (insn >> 12) & 0xf;
+-            let n = (insn >> 7) & 1;
+-            let vn = (insn >> 16) & 0xf;
+-            let m = (insn >> 5) & 1;
+-            let vm = insn & 0xf;
+-            let q = (insn >> 6) & 1;
+-            let oo = (insn >> 20) & 0b11; // 00=VAND,01=VBIC,10=VORR,11=VORN
+-            let rd = ((d << 4) | vd) as usize;
+-            let rn = ((n << 4) | vn) as usize;
+-            let rm = ((m << 4) | vm) as usize;
+-            let lanes = if q == 1 { 2 } else { 1 };
+-            for k in 0..lanes {
++        // Three-register same-length bitwise operations.
++        if insn & 0x0080_0f10 == 0x0000_0110 {
++            if q == 1 && (rd | rn | rm) & 1 != 0 { return None; }
++            for k in 0..=q as usize {
+                 let a = self.get_dreg(rn + k);
+                 let b = self.get_dreg(rm + k);
+-                let r = match oo {
+-                    0b00 => a & b,
+-                    0b01 => a & !b,
+-                    0b10 => a | b,
+-                    _ => a | !b,
++                let d = self.get_dreg(rd + k);
++                let r = match (u, size) {
++                    (0, 0) => a & b,
++                    (0, 1) => a & !b,
++                    (0, 2) => a | b,
++                    (0, _) => a | !b,
++                    (1, 0) => a ^ b, // VEOR
++                    (1, 1) => (a & d) | (b & !d), // VBSL
++                    (1, 2) => (a & b) | (d & !b), // VBIT
++                    _ => (a & !b) | (d & b), // VBIF
+                 };
+                 self.set_dreg(rd + k, r);
+             }
+@@ -717,9 +963,8 @@ impl InterpreterCpu {
      /// (the {dN} / {dN-dM} register-list forms the game uses for f32 vectors).
      /// Encoding (A7.7): 1111 0100 0D L0 Rn Vd type sz align Rm, type∈{0111,1010,
      /// 0110,0010} = 1/2/3/4 registers.
 -    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
 +    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
          let next = pc.wrapping_add(4);
-         // Only handle "multiple single elements" (bit23==0, the A1 form).
+-        // Only handle "multiple single elements" (bit23==0, the A1 form).
          let l = (insn >> 21) & 1; // 1 = load
+         let rn = ((insn >> 16) & 0xf) as usize;
+         let d = (insn >> 22) & 1;
+@@ -727,6 +972,44 @@ impl InterpreterCpu {
+         let typ = (insn >> 8) & 0xf;
+         let rm = (insn & 0xf) as usize;
+         let dreg = ((d << 4) | vd) as usize;
++        if rn == 15 { return None; }
++        if (insn >> 23) & 1 == 1 {
++            let size = typ >> 2;
++            let align = (insn >> 4) & 0xf;
++            if typ & 3 != 0 || size == 3 ||
++                !match size { 0 => align & 1 == 0, 1 => align & 2 == 0, _ => matches!(align & 7, 0 | 3) } {
++                return None;
++            }
++            let bytes = 1 << size;
++            let shift = (align >> (size + 1)) * bytes * 8;
++            let addr = self.get_reg(rn);
++            let reg = self.get_dreg(dreg);
++            let mask = (1u64 << (bytes * 8)) - 1;
++            self.regs[15] = next;
++            let success = if (align & 1) != 0 && addr % bytes != 0 {
++                false
++            } else if l == 1 {
++                let lane = match size {
++                    0 => self.data_r_u8(mem, addr).map(u64::from),
++                    1 => self.data_r_u16(mem, addr).map(u64::from),
++                    _ => self.data_r_u32(mem, addr).map(u64::from),
++                };
++                if let Some(value) = lane {
++                    self.set_dreg(dreg, (reg & !(mask << shift)) | (value << shift));
++                }
++                lane.is_some()
++            } else {
++                let value = reg >> shift;
++                match size {
++                    0 => self.data_w_u8(mem, addr, value as u8),
++                    1 => self.data_w_u16(mem, addr, value as u16),
++                    _ => self.data_w_u32(mem, addr, value as u32),
++                }
++            };
++            if !success { return Some(CpuState::Error(CpuError::MemoryError)); }
++            self.neon_index(rn, rm, bytes);
++            return Some(CpuState::Normal);
++        }
+
+         // Number of d-registers from `type`.
+         let regs = match typ {
+@@ -736,6 +1019,7 @@ impl InterpreterCpu {
+             0b0010 => 4,
+             _ => return None,
+         };
++        if dreg + regs > 32 { return None; }
+         let mut addr = self.get_reg(rn);
+         for i in 0..regs {
+             let r = dreg + i;
+@@ -759,7 +1043,12 @@ impl InterpreterCpu {
+             addr = addr.wrapping_add(8);
+         }
+         // Write-back: Rm==15 → no wb; Rm==13 → wb by transfer size; else wb by Rm.
+-        let bytes = (regs as u32) * 8;
++        self.neon_index(rn, rm, (regs as u32) * 8);
++        self.regs[15] = next;
++        Some(CpuState::Normal)
++    }
++
++    fn neon_index(&mut self, rn: usize, rm: usize, bytes: u32) {
+         if rm == 15 {
+             // no write-back
+         } else if rm == 13 {
+@@ -767,11 +1056,18 @@ impl InterpreterCpu {
+         } else {
+             self.regs[rn] = self.get_reg(rn).wrapping_add(self.get_reg(rm));
+         }
+-        self.regs[15] = next;
+-        Some(CpuState::Normal)
+     }
+ }
+
++fn neon_lanes(a: u64, b: u64, bits: u32, op: impl Fn(u64, u64) -> u64) -> u64 {
++    let mask = u64::MAX >> (64 - bits);
++    let mut result = 0;
++    for shift in (0..64).step_by(bits as usize) {
++        result |= (op((a >> shift) & mask, (b >> shift) & mask) & mask) << shift;
++    }
++    result
++}
++
+ /// FP comparison → (N,Z,C,V) per ARM VCMP semantics. `None` ordering = unordered
+ /// (a NaN operand).
+ fn fp_cmp_flags(ord: Option<std::cmp::Ordering>) -> (u32, u32, u32, u32) {
 diff --git a/src/lib.rs b/src/lib.rs
 index 14b1690..f70891f 100644
 --- a/src/lib.rs

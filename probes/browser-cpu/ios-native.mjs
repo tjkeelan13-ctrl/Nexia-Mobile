@@ -5,6 +5,11 @@ import { bindIosTree } from './ios-tree.mjs';
 
 const HEAP = 0x72000000;
 const CAPACITY = 4 * 1024 * 1024;
+const PAGE_SIZE = 4096;
+const MMAP_START = 0x60000000;
+const MMAP_END = 0x70000000;
+const HOST_PORT = 2;
+const TASK_PORT = 3;
 const MD5_CONSTANTS = Int32Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000));
 const MD5_SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 const floatingWords = new DataView(new ArrayBuffer(8));
@@ -48,13 +53,60 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
   const live = new Map();
   let unwindContext = 0;
   let randomSeed = 1;
-  let errno;
+  const errorAddresses = new Map();
   let terminate = 0;
-  let mainThread;
+  let taskPort;
   const signalActions = new Map();
+  const validSignal = (number) => number >= 1 && number <= 31 && number !== 9 && number !== 17;
   const mutexAttributes = new Map();
   const mutexes = new Map();
   const threadValues = new Map();
+  const threadAttrs = new Map();
+  const pthreads = new Map();
+  const pthreadIds = new Map();
+  const conditions = new Map();
+  const pendingTimers = new Set();
+  const spinWaiters = new Map();
+  const mappings = [];
+  const pageLength = (size) => Math.ceil(size / PAGE_SIZE) * PAGE_SIZE;
+  function errnoAddress() {
+    const thread = guest.currentThread;
+    let address = errorAddresses.get(thread);
+    if (address === undefined) {
+      address = staticAllocate(4);
+      guest.writeWord(address, 0);
+      errorAddresses.set(thread, address);
+    }
+    return address;
+  }
+  function setErrno(code) {
+    guest.writeWord(errnoAddress(), code);
+  }
+  function posixError(code) {
+    setErrno(code);
+    return -1;
+  }
+  function sleep(milliseconds) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { pendingTimers.delete(timer); resolve(0); }, milliseconds);
+      pendingTimers.add(timer);
+    });
+  }
+  function compareAndSwap([old, value, address]) {
+    if (guest.readWord(address) !== old) return 0;
+    guest.writeWord(address, value);
+    return 1;
+  }
+  function divide64([aLow, aHigh, bLow, bHigh], signed, remainder = false) {
+    const combine = (low, high) => {
+      const value = (BigInt(high) << 32n) | BigInt(low);
+      return signed ? BigInt.asIntN(64, value) : value;
+    };
+    const a = combine(aLow, aHigh);
+    const b = combine(bLow, bHigh);
+    if (!b) throw new MissingGuestService('iOS division by zero');
+    return int64Result(remainder ? a % b : a / b);
+  }
 
   function mutex(address) {
     if (!address) return;
@@ -62,21 +114,78 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     if (current) return current;
     const type = STATIC_MUTEX_TYPES.get(guest.readWord(address));
     if (type === undefined) return;
-    const lock = { type, depth: 0 };
+    const lock = { type, depth: 0, waiters: [] };
     mutexes.set(address, lock);
     return lock;
   }
 
-  function lockMutex(address, tryOnly) {
+  function lockMutex(address, tryOnly, owner = guest.currentThread) {
     const lock = mutex(address);
     if (!lock) return 22; // EINVAL
+    if (lock.depth && lock.owner !== owner) {
+      if (tryOnly) return 16;
+      return new Promise((resolve) => lock.waiters.push({ owner, resolve }));
+    }
     if (lock.depth && lock.type !== 2) {
       if (tryOnly) return 16; // EBUSY
       if (lock.type === 1) return 11; // EDEADLK
       throw new MissingGuestService('iOS mutex wait');
     }
+    lock.owner = owner;
     lock.depth++;
     return 0;
+  }
+  function unlock(lock) {
+    if (--lock.depth || !lock.waiters.length) return;
+    const { owner, resolve } = lock.waiters.shift();
+    lock.owner = owner;
+    lock.depth = 1;
+    resolve(0);
+  }
+  function condition(address) {
+    if (!address) return;
+    if (!conditions.has(address) && guest.readWord(address) === 0x3cb0b1bb) conditions.set(address, []);
+    return conditions.get(address);
+  }
+  function waitCondition(address, mutexAddress, deadline) {
+    const conditionWaiters = condition(address);
+    const lock = mutex(mutexAddress);
+    const owner = guest.currentThread;
+    if (!conditionWaiters || !lock) return 22;
+    if (lock.depth !== 1 || lock.owner !== owner) return 1; // EPERM
+    let timeout;
+    if (deadline) {
+      const nanos = guest.readWord(deadline + 4);
+      if (nanos >= 1e9) return 22;
+      timeout = Math.max(0, guest.readWord(deadline) * 1000 + nanos / 1e6 - Date.now());
+    }
+    return new Promise((resolve) => {
+      let timer;
+      function resume(result) {
+        const index = conditionWaiters.indexOf(resume);
+        if (index < 0) return;
+        conditionWaiters.splice(index, 1);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          pendingTimers.delete(timer);
+        }
+        Promise.resolve(lockMutex(mutexAddress, false, owner)).then((locked) => resolve(locked || result));
+      }
+      conditionWaiters.push(resume);
+      unlock(lock);
+      if (timeout !== undefined) {
+        timer = setTimeout(() => resume(60), Math.min(timeout, 2147483647)); // ETIMEDOUT
+        pendingTimers.add(timer);
+      }
+    });
+  }
+  function self() {
+    const id = guest.currentThread;
+    if (pthreadIds.has(id)) return pthreadIds.get(id);
+    const handle = staticAllocate(4);
+    pthreadIds.set(id, handle);
+    pthreads.set(handle, { id, detached: true });
+    return handle;
   }
 
   function allocate(request) {
@@ -137,8 +246,98 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     }
     throw new MissingGuestService('iOS string capacity');
   }
+  function compareCString(left, right, size, fold = (byte) => byte) {
+    for (let i = 0; i < size; i++) {
+      const a = fold(guest.bytes(left + i, 1)[0]);
+      const b = fold(guest.bytes(right + i, 1)[0]);
+      if (a !== b || !a) return a - b;
+    }
+    return 0;
+  }
+  const asciiLower = (byte) => byte >= 65 && byte <= 90 ? byte + 32 : byte;
+  const asciiUpper = (byte) => byte >= 97 && byte <= 122 ? byte - 32 : byte;
+  function wideLength(address) {
+    for (let length = 0; length < 16384; length++) {
+      if (guest.readWord(address + 4 * length) === 0) return length;
+    }
+    throw new MissingGuestService('iOS wide string capacity');
+  }
+  function wideString(address) {
+    const length = wideLength(address);
+    let text = '';
+    for (let i = 0; i < length; i++) {
+      const point = guest.readWord(address + i * 4);
+      if (point > 0x10ffff) throw new MissingGuestService('iOS wide string encoding');
+      text += String.fromCodePoint(point);
+    }
+    return text;
+  }
+
+  function wideFind(address, value, last) {
+    let found = 0;
+    const count = wideLength(address);
+    for (let i = 0; i <= count; i++) {
+      const pointer = address + i * 4;
+      if (guest.readWord(pointer) !== value) continue;
+      if (!last) return pointer;
+      found = pointer;
+    }
+    return found;
+  }
+  function parseInteger([source, end, base], bits, signed, width = 1) {
+    if (base === 1 || base > 36) {
+      setErrno(22);
+      return 0n;
+    }
+    const count = width === 1 ? cLength(source) : wideLength(source);
+    const byte = (index) => index >= count ? 0 :
+      width === 1 ? guest.bytes(source + index, 1)[0] : guest.readWord(source + index * width);
+    function digit(index) {
+      const code = byte(index);
+      return code >= 48 && code <= 57 ? code - 48 :
+        code >= 65 && code <= 90 ? code - 55 : code >= 97 && code <= 122 ? code - 87 : Infinity;
+    }
+    let at = 0;
+    while (byte(at) === 32 || (byte(at) >= 9 && byte(at) <= 13)) at++;
+    const negative = byte(at) === 45;
+    if (negative || byte(at) === 43) at++;
+    if ((base === 0 || base === 16) && byte(at) === 48 && asciiLower(byte(at + 1)) === 120 && digit(at + 2) < 16) {
+      base = 16;
+      at += 2;
+    }
+    base ||= byte(at) === 48 ? 8 : 10;
+    const first = at;
+    const bound = 1n << BigInt(signed ? bits - 1 : bits);
+    const limit = signed && negative ? bound : bound - 1n;
+    const radix = BigInt(base);
+    let value = 0n;
+    while (digit(at) < base) {
+      if (value <= limit) value = value * radix + BigInt(digit(at));
+      at++;
+    }
+    if (end) guest.writeWord(end, source + (at === first ? 0 : at * width));
+    if (value > limit) {
+      setErrno(34); // ERANGE
+      return signed && negative ? -limit : limit;
+    }
+    if (!negative) return value;
+    return signed ? -value : BigInt.asUintN(bits, -value);
+  }
+  function parseDouble([source, end], read, width) {
+    const text = read(source);
+    const numeric = /^[\x09-\x0d ]*([+-]?(?:(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|inf(?:inity)?|nan))/i.exec(text);
+    if (end) guest.writeWord(end, source + (numeric?.[0].length ?? 0) * width);
+    if (!numeric) return doubleResult(0);
+    const value = /^[+-]?inf/i.test(numeric[1]) ? (numeric[1].startsWith('-') ? -Infinity : Infinity) : Number(numeric[1]);
+    if (!Number.isFinite(value) && !/^[+-]?(?:inf|nan)/i.test(numeric[1])) setErrno(34);
+    return doubleResult(value);
+  }
   function formattedBytes(format, argument) {
     return new TextEncoder().encode(formatGuestString(guest, guest.string(format), argument));
+  }
+  function argumentWords(registers, stack) {
+    let index = 0;
+    return () => index < registers.length ? registers[index++] : guest.readWord(stack + (index++ - registers.length) * 4);
   }
   function writeCString(dest, bytes, available) {
     if (!available) return bytes.length;
@@ -180,6 +379,19 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     },
     _memcpy: copy,
     _memmove: copy,
+    _strcpy: ([dest, source]) => copy([dest, source, cLength(source) + 1]),
+    _strcat([dest, source]) {
+      copy([dest + cLength(dest), source, cLength(source) + 1]);
+      return dest;
+    },
+    _strchr([source, value]) {
+      const index = guest.bytes(source, cLength(source) + 1).indexOf(value & 255);
+      return index < 0 ? 0 : source + index;
+    },
+    _strrchr([source, value]) {
+      const index = guest.bytes(source, cLength(source) + 1).lastIndexOf(value & 255);
+      return index < 0 ? 0 : source + index;
+    },
     ___memcpy_chk([dest, source, size, capacity]) {
       checkCopy(size, capacity);
       return copy([dest, source, size]);
@@ -203,13 +415,24 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       for (let i = 0; i < size; i++) if (a[i] !== b[i]) return a[i] - b[i];
       return 0;
     },
-    _strncmp([left, right, size]) {
-      for (let i = 0; i < size; i++) {
-        const a = guest.bytes(left + i, 1)[0];
-        const b = guest.bytes(right + i, 1)[0];
-        if (a !== b || !a) return a - b;
+    _strncmp: ([left, right, size]) => compareCString(left, right, size),
+    _strcasecmp([left, right]) {
+      return compareCString(left, right, Math.min(cLength(left), cLength(right)) + 1, asciiLower);
+    },
+    _strncasecmp: ([left, right, size]) => compareCString(left, right, size, asciiLower),
+    ___toupper: ([value]) => asciiUpper(value),
+    ___tolower: ([value]) => asciiLower(value),
+    _strncpy([dest, source, size]) {
+      if (!size) return dest;
+      const out = guest.bytes(dest, size);
+      let count = 0;
+      for (; count < size; count++) {
+        const byte = guest.bytes(source + count, 1)[0];
+        if (!byte) break;
+        out[count] = byte;
       }
-      return 0;
+      out.fill(0, count);
+      return dest;
     },
     _memset([address, value, size]) {
       if (size) guest.bytes(address, size).fill(value);
@@ -223,11 +446,11 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     },
     _bzero([address, size]) { if (size) guest.bytes(address, size).fill(0); },
     _sprintf([dest, format, first, second], stack) {
-      let index = 0;
-      const registers = [first, second];
-      const argument = () => index < registers.length ? registers[index++] : guest.readWord(stack + (index++ - 2) * 4);
-      const bytes = formattedBytes(format, argument);
+      const bytes = formattedBytes(format, argumentWords([first, second], stack));
       return writeCString(dest, bytes, bytes.length + 1);
+    },
+    _snprintf([dest, available, format, first], stack) {
+      return writeCString(dest, formattedBytes(format, argumentWords([first], stack)), available);
     },
     ___sprintf_chk([dest, _flag, capacity, format], stack) {
       let offset = stack;
@@ -246,33 +469,173 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       if (address) guest.writeWord(address, seconds);
       return seconds;
     },
-    ___error: () => errno ??= allocate(4),
+    _usleep: ([micros]) => sleep(Math.ceil(micros / 1000)),
+    _sched_yield: () => sleep(0),
+    _OSAtomicAdd32Barrier([increment, address]) {
+      const result = (guest.readWord(address) + increment) >>> 0;
+      guest.writeWord(address, result);
+      return result;
+    },
+    _OSAtomicCompareAndSwap32Barrier: compareAndSwap,
+    _OSAtomicCompareAndSwapPtrBarrier: compareAndSwap,
+    _OSMemoryBarrier: () => {}, // Guest operations are serialized by the cooperative scheduler.
+    _OSSpinLockLock([address]) {
+      if (!guest.readWord(address)) {
+        guest.writeWord(address, 0xffffffff);
+        return;
+      }
+      if (!spinWaiters.has(address)) spinWaiters.set(address, []);
+      return new Promise((resolve) => spinWaiters.get(address).push(resolve));
+    },
+    _OSSpinLockUnlock([address]) {
+      const queue = spinWaiters.get(address);
+      if (!queue?.length) guest.writeWord(address, 0);
+      else {
+        queue.shift()();
+        if (!queue.length) spinWaiters.delete(address);
+      }
+    },
+    ___error: errnoAddress,
     _sysconf([name]) {
-      if (name === 29) return 4096; // _SC_PAGESIZE for the ARMv7 guest
+      if (name === 29) return PAGE_SIZE; // _SC_PAGESIZE
       throw new MissingGuestService('_sysconf');
     },
-    _mmap([, size]) {
-      throw new MissingGuestService('_mmap', { allocationBytes: size });
+    _mmap([, size, protection, flags], stack) {
+      if (!size) return posixError(22); // EINVAL
+      if (flags !== 0x1002 || ![1, 3].includes(protection) || guest.readWord(stack) !== 0xffffffff ||
+          guest.readWord(stack + 4) || guest.readWord(stack + 8)) {
+        throw new MissingGuestService('_mmap', { allocationBytes: size });
+      }
+      const length = pageLength(size);
+      let address = MMAP_START;
+      let index = 0;
+      for (; index < mappings.length; index++) {
+        const next = mappings[index];
+        if (address + length <= next.address) break;
+        address = next.address + next.length;
+      }
+      const region = address + length <= MMAP_END && guest.tryMap(address, length, protection === 3);
+      if (!region) throw new MissingGuestService('iOS mapped memory capacity', {
+        allocationBytes: size, mappedBytes: guest.memoryUsage(), mappedLimit: guest.memoryLimit(),
+        mappings: mappings.length,
+      });
+      mappings.splice(index, 0, region);
+      return address;
     },
-    _pthread_self: () => mainThread ??= staticAllocate(4),
+    _munmap([address, size]) {
+      if (!size || address % PAGE_SIZE) return posixError(22);
+      const index = mappings.findIndex((region) => region.address === address && region.length === pageLength(size));
+      if (index < 0) throw new MissingGuestService('_munmap', { allocationBytes: size });
+      guest.unmap(mappings[index]);
+      mappings.splice(index, 1);
+      return 0;
+    },
+    _pthread_self: self,
     _pthread_equal: ([a, b]) => Number(a === b),
-    _pthread_main_np: () => 1,
-    _pthread_mach_thread_np: ([thread]) => thread && thread === mainThread ? 1 : 0,
-    _mach_thread_self: () => 1,
+    _pthread_main_np: () => Number(guest.currentThread === 0),
+    _pthread_mach_thread_np([thread]) {
+      const id = pthreads.get(thread)?.id;
+      return id === undefined ? 0 : id === 0 ? 1 : id + 3;
+    },
+    _mach_thread_self: () => guest.currentThread ? guest.currentThread + 3 : 1,
+    _pthread_attr_init([address]) {
+      if (!address) return 22;
+      guest.bytes(address, 4);
+      threadAttrs.set(address, 1); // PTHREAD_CREATE_JOINABLE
+      return 0;
+    },
+    _pthread_attr_setdetachstate([address, state]) {
+      if (!threadAttrs.has(address) || ![1, 2].includes(state)) return 22;
+      threadAttrs.set(address, state);
+      return 0;
+    },
+    _pthread_attr_destroy: ([address]) => threadAttrs.delete(address) ? 0 : 22,
+    _pthread_create([output, attributes, entry, argument]) {
+      const state = attributes ? threadAttrs.get(attributes) : 1;
+      if (!output || !entry || !state) return 22;
+      guest.bytes(output, 4);
+      const thread = { detached: state === 2 };
+      const id = guest.spawn(entry, [argument], (value) => {
+        pthreadIds.delete(id);
+        errorAddresses.delete(id);
+        for (const values of threadValues.values()) values.delete(id);
+        thread.value = value ?? 0;
+        if (thread.detached) pthreads.delete(thread.handle);
+        thread.joined?.(thread.value);
+      });
+      if (!id) return 35; // EAGAIN
+      const handle = staticAllocate(4);
+      Object.assign(thread, { id, handle });
+      pthreadIds.set(id, handle);
+      pthreads.set(handle, thread);
+      guest.writeWord(output, handle);
+      return 0;
+    },
+    _pthread_join([handle, output]) {
+      const thread = pthreads.get(handle);
+      if (!thread) return 3; // ESRCH
+      if (thread.id === guest.currentThread) return 11;
+      if (thread.detached || thread.joined) return 22;
+      function collect(value) {
+        if (output) guest.writeWord(output, value);
+        pthreads.delete(handle);
+        return 0;
+      }
+      if (thread.value !== undefined) return collect(thread.value);
+      if (output) guest.bytes(output, 4);
+      return new Promise((resolve) => { thread.joined = resolve; }).then(collect);
+    },
+    _pthread_detach([handle]) {
+      const thread = pthreads.get(handle);
+      if (!thread) return 3;
+      if (thread.detached || thread.joined) return 22;
+      thread.detached = true;
+      if (thread.value !== undefined) pthreads.delete(handle);
+      return 0;
+    },
+    _mach_host_self: () => HOST_PORT,
+    _host_page_size([host, output]) {
+      if (host !== HOST_PORT || !output) return 4;
+      guest.writeWord(output, PAGE_SIZE);
+      return 0;
+    },
+    _host_statistics([host, flavor, output, count]) {
+      const words = 15; // HOST_VM_INFO on ARM32
+      if (host !== HOST_PORT || flavor !== 2 || !output || !count || guest.readWord(count) < words) {
+        return 4; // KERN_INVALID_ARGUMENT
+      }
+      guest.bytes(output, words * 4).fill(0);
+      const active = Math.ceil(guest.memoryUsage() / PAGE_SIZE);
+      guest.writeWord(output, Math.floor(guest.memoryLimit() / PAGE_SIZE) - active);
+      guest.writeWord(output + 4, active);
+      guest.writeWord(count, words);
+      return 0;
+    },
+    _task_info([task, flavor, output, count]) {
+      const words = 8; // TASK_BASIC_INFO_32
+      if (task !== TASK_PORT || flavor !== 4 || !output || !count || guest.readWord(count) < words) return 4;
+      const resident = guest.memoryUsage();
+      const arenaPages = mappings.reduce((sum, region) => sum + region.length, 0);
+      guest.bytes(output, words * 4).fill(0);
+      guest.writeWord(output + 4, MMAP_END - MMAP_START + resident - arenaPages);
+      guest.writeWord(output + 8, resident);
+      guest.writeWord(count, words);
+      return 0;
+    },
     _pthread_key_create([output]) {
       if (!output) return 22;
       if (threadValues.size === 512) return 35; // EAGAIN
       let key = 0;
       while (threadValues.has(key)) key++;
       guest.writeWord(output, key);
-      threadValues.set(key, 0);
+      threadValues.set(key, new Map());
       return 0;
     },
     _pthread_key_delete: ([key]) => threadValues.delete(key) ? 0 : 22,
-    _pthread_getspecific: ([key]) => threadValues.get(key) ?? 0,
+    _pthread_getspecific: ([key]) => threadValues.get(key)?.get(guest.currentThread) ?? 0,
     _pthread_setspecific([key, value]) {
       if (!threadValues.has(key)) return 22;
-      threadValues.set(key, value);
+      threadValues.get(key).set(guest.currentThread, value);
       return 0;
     },
     _mach_absolute_time: () => int64Result(BigInt(Math.floor(performance.now() * 1e6))),
@@ -298,7 +661,7 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       const type = attributes ? mutexAttributes.get(attributes) : 0;
       if (!address || type === undefined) return 22;
       guest.bytes(address, 4);
-      mutexes.set(address, { type, depth: 0 });
+      mutexes.set(address, { type, depth: 0, waiters: [] });
       return 0;
     },
     _pthread_mutex_lock: ([address]) => lockMutex(address, false),
@@ -306,10 +669,38 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     _pthread_mutex_unlock([address]) {
       const lock = mutex(address);
       if (!lock) return 22;
-      if (!lock.depth) return 1; // EPERM
-      lock.depth--;
+      if (!lock.depth || lock.owner !== guest.currentThread) return 1; // EPERM
+      unlock(lock);
       return 0;
     },
+    _pthread_cond_init([address, attributes]) {
+      if (!address || attributes) return 22;
+      guest.bytes(address, 4);
+      conditions.set(address, []);
+      return 0;
+    },
+    _pthread_cond_destroy([address]) {
+      const waiters = condition(address);
+      if (!waiters) return 22;
+      if (waiters.length) return 16;
+      conditions.delete(address);
+      guest.writeWord(address, 0);
+      return 0;
+    },
+    _pthread_cond_signal([address]) {
+      const waiters = condition(address);
+      if (!waiters) return 22;
+      waiters[0]?.(0);
+      return 0;
+    },
+    _pthread_cond_broadcast([address]) {
+      const waiters = condition(address);
+      if (!waiters) return 22;
+      for (const waiter of [...waiters]) waiter(0);
+      return 0;
+    },
+    _pthread_cond_wait: ([address, lock]) => waitCondition(address, lock),
+    _pthread_cond_timedwait: ([address, lock, deadline]) => deadline ? waitCondition(address, lock, deadline) : 22,
     _pthread_mutex_destroy([address]) {
       const lock = mutex(address);
       if (!lock) return 22;
@@ -319,16 +710,22 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       return 0;
     },
     _sigaction([number, action, previous]) {
-      if (number < 1 || number > 31 || number === 9 || number === 17) {
-        errno ??= allocate(4);
-        guest.writeWord(errno, 22); // EINVAL
-        return -1;
-      }
+      if (!validSignal(number)) return posixError(22);
       const old = signalActions.get(number);
       const next = action ? guest.bytes(action, 12).slice() : undefined;
       if (previous) guest.bytes(previous, 12).set(old ?? new Uint8Array(12));
       if (next) signalActions.set(number, next);
       return 0;
+    },
+    _signal([number, handler]) {
+      if (!validSignal(number) || handler === 0xffffffff) return posixError(22);
+      const old = signalActions.get(number);
+      const next = new Uint8Array(12);
+      const view = new DataView(next.buffer);
+      view.setUint32(0, handler, true);
+      view.setUint32(8, 2, true); // SA_RESTART
+      signalActions.set(number, next);
+      return old ? new DataView(old.buffer).getUint32(0, true) : 0;
     },
     __ZSt13set_terminatePFvvE([handler]) {
       const previous = terminate;
@@ -342,8 +739,7 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     _if_nametoindex([name]) {
       // Legacy apps can query the isolated interface, which is always offline.
       if (name && guest.string(name, 64) === 'en0') return 1;
-      errno ??= allocate(4);
-      guest.writeWord(errno, 6); // ENXIO
+      setErrno(6); // ENXIO
       return 0;
     },
     _getifaddrs([output]) {
@@ -447,13 +843,100 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     },
     ___divsi3: ([a, b]) => Math.trunc((a | 0) / (b | 0)),
     ___modsi3: ([a, b]) => (a | 0) % (b | 0),
+    ___udivsi3: ([a, b]) => Math.trunc(a / b),
+    ___umodsi3: ([a, b]) => a % b,
     ___floatdidf: ([low, high]) => doubleResult((high | 0) * 0x100000000 + low),
     ___floatundidf: ([low, high]) => doubleResult(high * 0x100000000 + low),
-    _wcslen([address]) {
-      for (let length = 0; length < 16384; length++) {
-        if (guest.readWord(address + 4 * length) === 0) return length;
+    _wcslen: ([address]) => wideLength(address),
+    _wcscpy: ([dest, source]) => copy([dest, source, 4 * (wideLength(source) + 1)]),
+    _wcscat([dest, source]) {
+      copy([dest + 4 * wideLength(dest), source, 4 * (wideLength(source) + 1)]);
+      return dest;
+    },
+    _wcsncpy([dest, source, size]) {
+      if (!size) return dest;
+      const bytes = guest.bytes(dest, size * 4);
+      const out = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+      let i = 0;
+      while (i < size) {
+        const value = guest.readWord(source + 4 * i);
+        if (!value) break;
+        out.setUint32(4 * i++, value, true);
       }
-      throw new MissingGuestService('iOS wide string capacity');
+      bytes.fill(0, i * 4);
+      return dest;
+    },
+    _wcscmp([left, right]) {
+      const count = Math.min(wideLength(left), wideLength(right)) + 1;
+      for (let i = 0; i < count; i++) {
+        const a = guest.readWord(left + 4 * i) | 0;
+        const b = guest.readWord(right + 4 * i) | 0;
+        if (a !== b) return Math.sign(a - b);
+      }
+      return 0;
+    },
+    _wcschr: ([address, value]) => wideFind(address, value, false),
+    _wcsrchr: ([address, value]) => wideFind(address, value, true),
+    _wcstod: (args) => parseDouble(args, wideString, 4),
+    _strtod: (args) => parseDouble(args, guest.string, 1),
+    _wcsstr([haystack, needle]) {
+      const source = wideString(haystack);
+      const offset = source.indexOf(wideString(needle));
+      return offset < 0 ? 0 : haystack + 4 * Array.from(source.slice(0, offset)).length;
+    },
+    _strtol: (args) => Number(parseInteger(args, 32, true)),
+    _strtoul: (args) => Number(parseInteger(args, 32, false)),
+    _strtoll: (args) => int64Result(parseInteger(args, 64, true)),
+    _strtoull: (args) => int64Result(parseInteger(args, 64, false)),
+    _wcstoul: (args) => Number(parseInteger(args, 32, false, 4)),
+    _swscanf([source, format, first, second], stack) {
+      const input = wideString(source);
+      const pattern = wideString(format);
+      const argument = argumentWords([first, second], stack);
+      const specifier = /%([1-9]\d{0,4})?(ls|s|d|u|%)/y;
+      let at = 0;
+      let matched = 0;
+      for (let i = 0; i < pattern.length;) {
+        const literal = pattern[i++];
+        if (/\s/.test(literal)) {
+          while (at < input.length && /\s/.test(input[at])) at++;
+          continue;
+        }
+        if (literal !== '%') {
+          if (input[at++] !== literal) return matched;
+          continue;
+        }
+        specifier.lastIndex = i - 1;
+        const token = specifier.exec(pattern);
+        if (!token) throw new MissingGuestService('iOS wide scan conversion');
+        i = specifier.lastIndex;
+        const [, width, type] = token;
+        if (type === '%') {
+          if (input[at++] !== '%') return matched;
+          continue;
+        }
+        while (at < input.length && /\s/.test(input[at])) at++;
+        if (at === input.length) return matched || -1;
+        const field = input.slice(at, width ? at + Number(width) : undefined);
+        const value = (type.endsWith('s') ? /^\S+/ : /^[+-]?\d+/).exec(field)?.[0];
+        if (!value) return matched;
+        const dest = argument();
+        if (type === 'ls') {
+          const chars = Array.from(value, (character) => character.codePointAt(0));
+          const bytes = guest.bytes(dest, (chars.length + 1) * 4);
+          const out = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+          chars.forEach((point, index) => out.setUint32(index * 4, point, true));
+          out.setUint32(chars.length * 4, 0, true);
+        } else if (type === 's') {
+          const bytes = new TextEncoder().encode(value);
+          writeCString(dest, bytes, bytes.length + 1);
+        } else {
+          guest.writeWord(dest, Number(BigInt.asUintN(32, BigInt(value))));
+        }
+        at += value.length;
+        matched++;
+      }
+      return matched;
     },
     ___fixdfdi([low, high]) {
       const value = doubleFromWords(low, high);
@@ -462,12 +945,10 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       }
       return int64Result(BigInt(Math.trunc(value)));
     },
-    ___udivdi3([aLow, aHigh, bLow, bHigh]) {
-      const a = (BigInt(aHigh) << 32n) | BigInt(aLow);
-      const b = (BigInt(bHigh) << 32n) | BigInt(bLow);
-      if (!b) throw new MissingGuestService('iOS division by zero');
-      return int64Result(a / b);
-    },
+    ___udivdi3: (args) => divide64(args, false),
+    ___divdi3: (args) => divide64(args, true),
+    ___umoddi3: (args) => divide64(args, false, true),
+    ___moddi3: (args) => divide64(args, true, true),
     _srand([seed]) { randomSeed = seed; },
     _rand() {
       // Darwin libc uses the Park–Miller generator with this seed for zero.
@@ -485,5 +966,17 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
   };
   const cxx = staticAllocate ? bindIosCxx(guest, allocate, release, staticAllocate) : undefined;
   const tree = bindIosTree(guest);
-  return (name) => Object.hasOwn(functions, name) ? guest.hostFunction(name, functions[name]) : cxx?.(name) ?? tree(name);
+  function resolve(name) {
+    if (name === '_mach_task_self_' && staticAllocate) {
+      if (taskPort === undefined) {
+        taskPort = staticAllocate(4);
+        guest.writeWord(taskPort, TASK_PORT);
+      }
+      return taskPort;
+    }
+    return Object.hasOwn(functions, name) ? guest.hostFunction(name, functions[name]) : cxx?.(name) ?? tree(name);
+  }
+  resolve.close = () => pendingTimers.forEach(clearTimeout);
+  resolve.setErrno = setErrno;
+  return resolve;
 }

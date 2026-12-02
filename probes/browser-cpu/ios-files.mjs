@@ -1,35 +1,190 @@
-import { doubleResult, MissingGuestService } from './guest.mjs';
+import { doubleResult, int64Result, MissingGuestService } from './guest.mjs';
 import { floatFromWord, wordFromFloat } from './ios-text.mjs';
 import { decodeFiles, encodeFiles, FILE_LIMIT, member, SAVE_LIMIT } from './save-data.mjs';
-import { parseBundlePlist } from './plist.mjs';
 
 const BUNDLE = '/Application/Cartoon-Wars.app';
 const DOCUMENTS = '/Documents';
+const LIBRARY = '/Library';
+const APPLICATION_SUPPORT = LIBRARY + '/Application Support';
+const LIBRARY_STORAGE_ROOT = '__nexia_library';
+const SUPPORT_PREFIX = LIBRARY_STORAGE_ROOT + '/application-support/';
 const DEFAULTS_FILE = '__nexia_user_defaults.json';
-export function iosResources(bundle, saveData = null, saves) {
+const INLINE_FILE = 8 * 1024 * 1024;
+const MAX_STAGED_BYTES = 128 * 1024 * 1024;
+export function iosResources(bundle, saveData = null, saves, info = {}) {
   const bundlePath = bundle?.applicationPath ?? BUNDLE;
   return {
     game: bundle?.game,
+    info,
     bundlePath,
     executablePath: bundle && `${bundlePath}/${bundle.executable}`,
     bundleMember(path) {
       return member(path.startsWith(bundlePath + '/') ? path.slice(bundlePath.length + 1) : path);
     },
     has: (name) => Boolean(name && bundle?.has(name)),
+    stat: (name) => name && bundle?.stat?.(name),
+    list: (name) => bundle?.list?.(name) ?? [],
     read: (name) => bundle.read(name, 0),
+    stream: (name) => bundle.stream(name),
     documents: decodeFiles(saveData),
     commit: saves ? (files) => saves.commit(encodeFiles(files)) : undefined,
   };
 }
 
-export function bindIosFiles(guest, objc, resources) {
+export function bindIosFiles(guest, objc, resources, setErrno, signal) {
   const bundlePath = resources?.bundlePath ?? BUNDLE;
   const streams = new Map();
+  const descriptors = new Map();
+  const directories = new Map();
+  const createdDirectories = new Set();
+  const directoryBuffers = [];
+  const staged = new Map();
+  let stagedBytes = 0;
+  let sessionFiles;
+  const stageName = 'nexia-assets-' + crypto.randomUUID();
+  async function stage(name, size) {
+    let entry = staged.get(name);
+    if (!entry) {
+      if (stagedBytes + size > MAX_STAGED_BYTES) {
+        throw new MissingGuestService('iOS staged file capacity', { allocationBytes: size });
+      }
+      stagedBytes += size;
+      entry = { size, uses: 0, key: crypto.randomUUID() };
+      entry.file = (async () => {
+        sessionFiles ??= navigator.storage.getDirectory().then(async (root) => ({
+          root, cache: await root.getDirectoryHandle(stageName, { create: true }),
+        }));
+        const { cache } = await sessionFiles;
+        const handle = await cache.getFileHandle(entry.key, { create: true });
+        const stream = await resources.stream(name);
+        await stream.pipeTo(await handle.createWritable(), { signal });
+        const file = await handle.getFile();
+        if (file.size !== size) throw new Error('Incomplete staged asset');
+        return file;
+      })();
+      staged.set(name, entry);
+    }
+    entry.uses++;
+    try {
+      return await entry.file;
+    } catch {
+      await unstage(name);
+      throw new MissingGuestService('iOS staged file read', { allocationBytes: size });
+    }
+  }
+  async function unstage(name) {
+    const entry = staged.get(name);
+    if (!entry || --entry.uses) return;
+    staged.delete(name);
+    stagedBytes -= entry.size;
+    try { await (await sessionFiles).cache.removeEntry(entry.key); } catch {}
+  }
   const documents = resources?.documents ?? new Map();
   const bundleObject = objc.newObject(objc.hostClass('NSBundle'));
   const fileManager = objc.newObject(objc.hostClass('NSFileManager'), { immortal: true });
   const newString = (text) => objc.newObject(objc.hostClass('NSString'), { text });
   const openCapacity = 64;
+  let cwd = bundlePath;
+  function normalizePath(path) {
+    const parts = [];
+    for (const part of (path.startsWith('/') ? path : cwd + '/' + path).split('/')) {
+      if (part === '..') parts.pop();
+      else if (part && part !== '.') parts.push(part);
+    }
+    return '/' + parts.join('/');
+  }
+  function fileError(code) {
+    setErrno?.(code);
+    return -1;
+  }
+  function storagePrefix(path) {
+    if (path === DOCUMENTS) return '';
+    if (path.startsWith(DOCUMENTS + '/')) {
+      const relative = path.slice(DOCUMENTS.length + 1) + '/';
+      return relative.startsWith(LIBRARY_STORAGE_ROOT + '/') ? undefined : relative;
+    }
+    if (path === APPLICATION_SUPPORT) return SUPPORT_PREFIX;
+    if (path.startsWith(APPLICATION_SUPPORT + '/')) return SUPPORT_PREFIX + path.slice(APPLICATION_SUPPORT.length + 1) + '/';
+  }
+  function storedName(path) {
+    const prefix = storagePrefix(path);
+    if (!prefix || path === APPLICATION_SUPPORT) return undefined;
+    return member(prefix.slice(0, -1));
+  }
+  function statPath(path) {
+    if (['/', '/Application', bundlePath].includes(path)) return { directory: true, size: 0, writable: false };
+    if ([DOCUMENTS, LIBRARY, APPLICATION_SUPPORT].includes(path) || createdDirectories.has(path)) {
+      return { directory: true, size: 0, writable: true };
+    }
+    const name = storedName(path);
+    if (name) {
+      if (documents.has(name)) return { directory: false, size: documents.get(name).length, writable: true };
+      if ([...documents.keys()].some((key) => key.startsWith(name + '/'))) {
+        return { directory: true, size: 0, writable: true };
+      }
+    } else if (path.startsWith(bundlePath + '/')) {
+      const name = resources?.bundleMember(path);
+      const info = resources?.stat?.(name);
+      if (info) return { ...info, executable: path === resources.executablePath, writable: false };
+      if (resources?.has(name)) return { directory: false, size: 0, writable: false };
+    }
+  }
+  function makeDirectory(path, intermediate) {
+    const existing = statPath(path);
+    if (existing) return existing.directory ? 17 : 20;
+    const missing = [];
+    for (let current = path; ; current = current.slice(0, current.lastIndexOf('/')) || '/') {
+      const info = statPath(current);
+      if (info) {
+        if (!info.directory || !info.writable) return info.directory ? 13 : 20;
+        break;
+      }
+      if (missing.length && !intermediate) return 2;
+      if (!storedName(current)) return 13;
+      missing.push(current);
+    }
+    if (createdDirectories.size + missing.length > FILE_LIMIT) return 28;
+    missing.forEach((directory) => createdDirectories.add(directory));
+    return 0;
+  }
+  function writeStat(address, { size, directory, writable, executable }) {
+    if (!address) return fileError(22);
+    const bytes = guest.bytes(address, 108);
+    bytes.fill(0);
+    const stat = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    stat.setUint32(0, 1, true); // guest volume
+    stat.setUint16(4, (directory ? 0o40000 : 0o100000) | 0o444 |
+      (writable ? 0o200 : 0) | (executable || directory ? 0o111 : 0), true);
+    stat.setUint16(6, 1, true);
+    stat.setBigInt64(60, BigInt(size), true);
+    stat.setBigInt64(68, BigInt(Math.ceil(size / 512)), true);
+    stat.setUint32(76, 4096, true);
+    return 0;
+  }
+  function readDirectory(path) {
+    if (path === '/') return ['Application', 'Documents', 'Library'].map((name) => ({ name, directory: true }));
+    if (path === '/Application') return [{ name: bundlePath.split('/').at(-1), directory: true }];
+    if (path === LIBRARY) return [{ name: 'Application Support', directory: true }];
+    const prefix = storagePrefix(path);
+    if (prefix !== undefined) {
+      const children = new Map();
+      for (const key of documents.keys()) {
+        if (!key.startsWith(prefix) || (path === DOCUMENTS && key.startsWith(LIBRARY_STORAGE_ROOT + '/'))) continue;
+        const relative = key.slice(prefix.length);
+        const component = relative.split('/')[0];
+        if (component) children.set(component, relative.includes('/'));
+      }
+      for (const directory of createdDirectories) {
+        const key = storedName(directory);
+        if (key?.startsWith(prefix)) {
+          const component = key.slice(prefix.length).split('/')[0];
+          if (component) children.set(component, true);
+        }
+      }
+      return [...children].map(([name, directory]) => ({ name, directory }));
+    }
+    return resources?.list?.(path === bundlePath ? '' : resources.bundleMember(path)) ?? [];
+  }
   const storedDefaults = documents.get(DEFAULTS_FILE);
   let defaults = new Map();
   if (storedDefaults) {
@@ -98,37 +253,49 @@ export function bindIosFiles(guest, objc, resources) {
   });
   objc.on('NSUserDefaults', '-removeObjectForKey:', (_receiver, key) => storeDefault(objc.readString(key), undefined));
   objc.on('NSUserDefaults', '-synchronize', () => 1); // Every mutation awaits the durable commit.
-  let bundleInfo;
-  const infoObjects = new Map();
-  async function readInfoValue(key) {
-    if (!infoObjects.has(key)) {
-      bundleInfo ??= resources?.has('Info.plist') ? parseBundlePlist(await resources.read('Info.plist')) : {};
-      const value = Object.hasOwn(bundleInfo, key) ? bundleInfo[key] : undefined;
-      const handle = typeof value === 'string' ? objc.stringObject(value)
-        : ['number', 'boolean'].includes(typeof value) ? objc.newObject(objc.hostClass('NSNumber'),
-          { number: Number(value), immortal: true }) : 0;
-      infoObjects.set(key, handle);
+  const bundleInfo = resources?.info ?? {};
+  let bundleDictionary;
+  function dictionary(entries) {
+    const values = new Map();
+    for (const [key, value] of entries) values.set(key, propertyObject(value));
+    return objc.newObject(objc.hostClass('NSDictionary'), {
+      values, dispose: () => values.forEach((value) => objc.release(value)),
+    });
+  }
+  function propertyObject(value) {
+    if (typeof value === 'string') return objc.stringObject(value);
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return objc.newObject(objc.hostClass('NSNumber'), { number: Number(value) });
     }
-    return infoObjects.get(key);
+    if (value instanceof Uint8Array) return objc.newObject(objc.hostClass('NSData'), { data: value });
+    if (Array.isArray(value)) {
+      const items = value.map(propertyObject);
+      return objc.newObject(objc.hostClass('NSArray'), { items, dispose: () => items.forEach((item) => objc.release(item)) });
+    }
+    return value ? dictionary(Object.entries(value)) : 0;
+  }
+  function infoDictionary() {
+    bundleDictionary ??= dictionary(Object.entries(bundleInfo));
+    return bundleDictionary;
+  }
+  function readInfoValue(key) {
+    return objc.objects.get(infoDictionary()).values.get(key) ?? 0;
   }
 
+  objc.on('NSUserDefaults', '-persistentDomainForName:', (_receiver, name) => {
+    if (!defaults.size || !name || objc.readString(name) !== bundleInfo.CFBundleIdentifier) return 0;
+    return objc.autorelease(dictionary(defaults));
+  });
+
   function fileExists(_receiver, value, directoryOut) {
-    const path = objc.readString(value).replace(/\/+$/, '');
-    let directory = path === DOCUMENTS || path === bundlePath;
-    let file = false;
-    if (path.startsWith(DOCUMENTS + '/')) {
-      const name = member(path.slice(DOCUMENTS.length + 1));
-      file = documents.has(name);
-      directory = !!name && !file && [...documents.keys()].some((key) => key.startsWith(name + '/'));
-    } else if (path.startsWith(bundlePath + '/')) {
-      file = Boolean(resources?.has(resources.bundleMember(path)));
-    }
-    if (directoryOut) guest.bytes(directoryOut, 1)[0] = Number(directory);
-    return Number(file || directory);
+    const info = statPath(normalizePath(objc.readString(value)));
+    if (directoryOut) guest.bytes(directoryOut, 1)[0] = Number(Boolean(info?.directory));
+    return Number(Boolean(info));
   }
 
   async function readFile(path) {
-    if (path.startsWith(DOCUMENTS + '/')) return documents.get(member(path.slice(DOCUMENTS.length + 1)));
+    const stored = storedName(path);
+    if (stored) return documents.get(stored);
     const name = resources?.bundleMember(path);
     return resources?.has(name) ? resources.read(name) : undefined;
   }
@@ -153,25 +320,40 @@ export function bindIosFiles(guest, objc, resources) {
   objc.on('NSFileManager', '+defaultManager', () => fileManager);
   objc.on('NSFileManager', '-fileExistsAtPath:', (receiver, value) => fileExists(receiver, value, 0));
   objc.on('NSFileManager', '-fileExistsAtPath:isDirectory:', fileExists);
+  objc.on('NSFileManager', '-createDirectoryAtPath:withIntermediateDirectories:attributes:error:',
+    (_receiver, value, intermediate, stack) => {
+      const path = normalizePath(objc.readString(value));
+      const result = makeDirectory(path, Boolean(intermediate));
+      if (!result || (result === 17 && intermediate)) return 1;
+      const error = guest.readWord(stack + 4);
+      if (error) guest.writeWord(error, objc.newObject(objc.hostClass('NSError'), {
+        domain: 'NSPOSIXErrorDomain', code: result,
+      }));
+      return 0;
+    });
   objc.on('NSFileManager', '-removeItemAtPath:error:', async (_receiver, value, error) => {
     const path = objc.readString(value).replace(/\/+$/, '');
-    const name = path.startsWith(DOCUMENTS + '/') ? member(path.slice(DOCUMENTS.length + 1)) : undefined;
+    const name = storedName(path);
     const entries = name && name !== DEFAULTS_FILE ? [...documents.keys()].filter((key) => key === name || key.startsWith(name + '/')) : [];
+    const folders = name ? [...createdDirectories].filter((key) => key === path || key.startsWith(path + '/')) : [];
     function fail(code) {
       if (error) guest.writeWord(error, objc.newObject(objc.hostClass('NSError'), { domain: 'NSCocoaErrorDomain', code }));
       return 0;
     }
-    if (!entries.length) return fail(4);
-    const updated = new Map(documents);
-    entries.forEach((key) => updated.delete(key));
-    try { await commitDocuments(updated); } catch { return fail(512); }
-    entries.forEach((key) => documents.delete(key));
+    if (!entries.length && !folders.length) return fail(4);
+    if (entries.length) {
+      const updated = new Map(documents);
+      entries.forEach((key) => updated.delete(key));
+      try { await commitDocuments(updated); } catch { return fail(512); }
+      entries.forEach((key) => documents.delete(key));
+    }
+    folders.forEach((key) => createdDirectories.delete(key));
     return 1;
   });
   objc.on('NSKeyedUnarchiver', '+unarchiveObjectWithFile:', (_receiver, value) => {
     if (!value) return 0;
     const path = objc.readString(value);
-    const name = path.startsWith(DOCUMENTS + '/') ? member(path.slice(DOCUMENTS.length + 1)) : undefined;
+    const name = storedName(path);
     const data = name ? documents.get(name) : undefined;
     if (!data?.length && !resources?.has(resources.bundleMember(path))) return 0;
     throw new MissingGuestService('UIKit keyed archive format');
@@ -186,6 +368,7 @@ export function bindIosFiles(guest, objc, resources) {
   objc.on('NSBundle', '+mainBundle', () => bundleObject);
   objc.on('NSBundle', '-bundlePath', () => objc.stringObject(bundlePath));
   objc.on('NSBundle', '-resourcePath', () => objc.stringObject(bundlePath));
+  objc.on('NSBundle', '-infoDictionary', infoDictionary);
   objc.on('NSBundle', '-bundleIdentifier', () => readInfoValue('CFBundleIdentifier'));
   objc.on('NSBundle', '-objectForInfoDictionaryKey:', (_receiver, key) => readInfoValue(objc.readString(key)));
   function resourcePath(name, extension, directory = 0) {
@@ -269,28 +452,155 @@ export function bindIosFiles(guest, objc, resources) {
   });
 
   const calls = {
+    _opendir([pointer]) {
+      const path = pointer && normalizePath(guest.string(pointer));
+      const info = path && statPath(path);
+      if (!info?.directory || directories.size >= openCapacity) {
+        fileError(!info ? 2 : !info.directory ? 20 : 24);
+        return 0;
+      }
+      const handle = directoryBuffers.pop() ?? objc.allocate(1048);
+      directories.set(handle, { entries: [
+        { name: '.', directory: true }, { name: '..', directory: true }, ...readDirectory(path),
+      ], cursor: 0 });
+      return handle;
+    },
+    _readdir([handle]) {
+      const directory = directories.get(handle);
+      if (!directory) { fileError(9); return 0; }
+      const item = directory.entries[directory.cursor++];
+      if (!item) return 0;
+      const name = new TextEncoder().encode(item.name);
+      if (name.length >= 1024) throw new MissingGuestService('iOS directory name capacity');
+      const bytes = guest.bytes(handle, 1048);
+      const entry = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      bytes.fill(0);
+      entry.setUint32(0, directory.cursor, true);
+      entry.setUint32(8, directory.cursor, true);
+      entry.setUint16(16, Math.ceil((22 + name.length) / 4) * 4, true);
+      entry.setUint16(18, name.length, true);
+      entry.setUint8(20, item.directory ? 4 : 8);
+      bytes.set(name, 21);
+      return handle;
+    },
+    _closedir([handle]) {
+      if (!directories.delete(handle)) return fileError(9);
+      directoryBuffers.push(handle);
+      return 0;
+    },
+    _chdir([pointer]) {
+      if (!pointer) return fileError(22);
+      const path = normalizePath(guest.string(pointer));
+      const info = statPath(path);
+      if (!info?.directory) return fileError(info ? 20 : 2); // ENOTDIR or ENOENT
+      cwd = path;
+      return 0;
+    },
+    _getcwd([pointer, limit]) {
+      const bytes = new TextEncoder().encode(cwd + '\0');
+      if (!pointer || bytes.length > limit) {
+        fileError(pointer ? 34 : 22);
+        return 0;
+      }
+      guest.bytes(pointer, bytes.length).set(bytes);
+      return pointer;
+    },
+    async _open([pointer, flags]) {
+      if (!pointer) return fileError(22);
+      if ((flags & ~0x1104) !== 0) throw new MissingGuestService('_open');
+      const path = normalizePath(guest.string(pointer));
+      if (descriptors.size >= openCapacity) return fileError(24); // EMFILE
+      const info = statPath(path);
+      if (!info || info.directory) return fileError(info ? 21 : 2);
+      const name = !info.writable && info.size > INLINE_FILE ? resources.bundleMember(path) : undefined;
+      const bytes = name ? await stage(name, info.size) : await readFile(path);
+      if (!bytes) return fileError(2);
+      if (descriptors.size >= openCapacity) {
+        await unstage(name);
+        return fileError(24);
+      }
+      let fd = 3;
+      while (descriptors.has(fd)) fd++;
+      descriptors.set(fd, { bytes, path, name, size: bytes.byteLength ?? bytes.size, offset: 0 });
+      return fd;
+    },
+    _read([fd, destination, count]) {
+      const entry = descriptors.get(fd);
+      if (!entry) return fileError(9); // EBADF
+      const length = Math.min(count, Math.max(0, entry.size - entry.offset));
+      if (!length) return 0;
+      guest.bytes(destination, length);
+      const start = entry.offset;
+      entry.offset += length;
+      if (entry.name) return entry.bytes.slice(start, start + length).arrayBuffer().then((buffer) => {
+        guest.bytes(destination, length).set(new Uint8Array(buffer));
+        return length;
+      }, () => { throw new MissingGuestService('iOS staged file read', { allocationBytes: length }); });
+      guest.bytes(destination, length).set(entry.bytes.subarray(start, start + length));
+      return length;
+    },
+    _lseek([fd, low, high, origin]) {
+      const entry = descriptors.get(fd);
+      if (!entry || origin > 2) return int64Result(BigInt(fileError(entry ? 22 : 9)));
+      const delta = BigInt.asIntN(64, (BigInt(high) << 32n) | BigInt(low));
+      const target = BigInt([0, entry.offset, entry.size][origin]) + delta;
+      if (target < 0n || target > 0x7fffffffn) return int64Result(BigInt(fileError(22)));
+      entry.offset = Number(target);
+      return int64Result(target);
+    },
+    _close([fd]) {
+      const entry = descriptors.get(fd);
+      if (!entry) return fileError(9);
+      descriptors.delete(fd);
+      return entry.name ? unstage(entry.name).then(() => 0) : 0;
+    },
+    _fstat([fd, destination]) {
+      const entry = descriptors.get(fd);
+      if (!entry) return fileError(9);
+      return writeStat(destination, { ...statPath(entry.path), size: entry.size });
+    },
+    _stat([pointer, destination]) {
+      const info = pointer && statPath(normalizePath(guest.string(pointer)));
+      return info ? writeStat(destination, info) : fileError(pointer ? 2 : 22);
+    },
+    _mkdir([pointer]) {
+      if (!pointer) return fileError(22);
+      const result = makeDirectory(normalizePath(guest.string(pointer)), false);
+      return result ? fileError(result) : 0;
+    },
+    _access([pointer, mode]) {
+      if (!pointer || mode & ~7) return fileError(22);
+      const path = normalizePath(guest.string(pointer));
+      const info = statPath(path);
+      if (!info) return fileError(2); // ENOENT
+      if ((mode & 2 && !info.writable) || (mode & 1 && !info.directory && !info.executable)) {
+        return fileError(13); // EACCES
+      }
+      return 0;
+    },
     _setxattr([pathAddress, nameAddress, data, size]) {
       const path = guest.string(pathAddress);
       const attribute = guest.string(nameAddress, 128);
       // The virtual application container is always local and excluded from iCloud.
-      return (path === DOCUMENTS || path.startsWith(DOCUMENTS + '/')) && attribute === 'com.apple.MobileBackup' &&
+      return storagePrefix(path) !== undefined && attribute === 'com.apple.MobileBackup' &&
         size === 1 && guest.bytes(data, 1)[0] === 1 ? 0 : -1;
     },
     _NSSearchPathForDirectoriesInDomains([directory, mask]) {
-      const items = directory === 9 && (mask & 1) ? [objc.stringObject(DOCUMENTS)] : [];
-      return objc.newObject(objc.hostClass('NSArray'), { items });
+      const path = directory === 9 ? DOCUMENTS : directory === 14 ? APPLICATION_SUPPORT : undefined;
+      const items = path && (mask & 1) ? [objc.stringObject(path)] : [];
+      return objc.autorelease(initializeArray(objc.newObject(objc.hostClass('NSArray')), items));
     },
     async _fopen([pathPointer, modePointer]) {
-      const path = guest.string(pathPointer);
+      const path = normalizePath(guest.string(pathPointer));
       const mode = guest.string(modePointer, 8).replace('b', '');
       if (!/^[rwa]\+?$/.test(mode) || streams.size >= openCapacity) return 0;
-      const documentsPath = path.startsWith(DOCUMENTS + '/');
-      const name = documentsPath ? member(path.slice(DOCUMENTS.length + 1)) : resources?.bundleMember(path);
+      const stored = storedName(path);
+      const name = stored ?? resources?.bundleMember(path);
       if (!name) return 0;
       const writing = mode[0] !== 'r' || mode.endsWith('+');
       const append = mode[0] === 'a';
       let bytes;
-      if (documentsPath) {
+      if (stored) {
         bytes = documents.get(name);
         if (!bytes && mode[0] === 'r') return 0;
         if (mode[0] === 'w' || !bytes) {
@@ -302,8 +612,8 @@ export function bindIosFiles(guest, objc, resources) {
         bytes = await resources.read(name);
       }
       const handle = objc.allocate(4);
-      streams.set(handle, { name, writing, append, documentsPath, bytes, offset: append ? bytes.length : 0,
-        dirty: documentsPath && (mode[0] === 'w' || !documents.has(name)), readable: mode[0] === 'r' || mode.endsWith('+') });
+      streams.set(handle, { name, writing, append, bytes, offset: append ? bytes.length : 0,
+        dirty: Boolean(stored && (mode[0] === 'w' || !documents.has(name))), readable: mode[0] === 'r' || mode.endsWith('+') });
       return handle;
     },
     _fseek([handle, delta, origin]) {
@@ -367,5 +677,13 @@ export function bindIosFiles(guest, objc, resources) {
       return 0;
     },
   };
-  return (name) => Object.hasOwn(calls, name) ? guest.hostFunction(name, calls[name]) : undefined;
+  const resolve = (name) => Object.hasOwn(calls, name) ? guest.hostFunction(name, calls[name]) : undefined;
+  resolve.close = async () => {
+    if (!sessionFiles) return;
+    try {
+      await Promise.allSettled([...staged.values()].map(({ file }) => file));
+      await (await sessionFiles).root.removeEntry(stageName, { recursive: true });
+    } catch {}
+  };
+  return resolve;
 }

@@ -6,6 +6,8 @@ import { runLinkedIos, visitFixups } from './dyld.mjs';
 import { parseElf, runLinkedAndroid } from './elf32.mjs';
 import { createGuest } from './guest.mjs';
 import { bindIosBootstrap } from './ios-bootstrap.mjs';
+import { bindIosNative } from './ios-native.mjs';
+import { bindIosOpenAl } from './ios-openal.mjs';
 import { parseExecutable } from './mach-o.mjs';
 import { verifyUIKit } from './verify-uikit.mjs';
 
@@ -53,6 +55,17 @@ export async function verifyBoot(wasm) {
   assert.equal(mainImage.cpsr & 32, 32);
   const main = await runLinkedIos(wasm, mainImage, bindIosBootstrap);
   assert.equal(main.boot.service, '_UIApplicationMain');
+
+  const localSlot = 0x112c;
+  const localAddress = 0x1140;
+  new DataView(image.segments[0].contents.buffer, image.segments[0].contents.byteOffset)
+    .setUint32(localSlot - 0x1000, localAddress, true);
+  image.dyld.weak = Uint8Array.of(0x40, 97, 0, 0x70, 0xac, 0x02, 0x90, 0);
+  const weak = await runLinkedIos(wasm, image, (guest) => ({
+    prepare() { assert.equal(guest.readWord(localSlot), localAddress); },
+    resolve: () => undefined,
+  }));
+  assert.equal(weak.bindings, 2);
 
   const addresses = [];
   const backwards = Uint8Array.from([0x40, 97, 0, 0x70, 4, 0x90, 0x80,
@@ -123,5 +136,92 @@ export async function verifyBoot(wasm) {
     assert.ok(guest.call(findClass, [env, scratch + 16]).value);
   } finally {
     guest.close();
+  }
+
+  const mapped = createGuest(wasm, []);
+  try {
+    const scratch = 0x40000000;
+    mapped.map(scratch, 256, true);
+    let data = scratch + 128;
+    const native = bindIosNative(mapped, (bytes) => {
+      const start = data;
+      data += bytes;
+      return start;
+    });
+    mapped.writeWord(scratch, 0xffffffff);
+    const registers = [];
+    registers[13] = scratch;
+    const mmap = () => mapped.call(native('_mmap'), [0, 4097, 3, 0x1002], 0x10, registers).value;
+    const before = mapped.memoryUsage();
+    const address = mmap();
+    assert.equal(address % 4096, 0);
+    assert.equal(mapped.memoryUsage() - before, 8192);
+    assert.equal(mapped.readWord(address + 4096), 0);
+    mapped.writeWord(address + 4096, 123);
+    assert.equal(mapped.call(native('_munmap'), [address, 4097]).value, 0);
+    assert.equal(mapped.memoryUsage(), before);
+    assert.throws(() => mapped.readWord(address), /unmapped/);
+    assert.equal(mmap(), address);
+    assert.equal(mapped.readWord(address + 4096), 0);
+    mapped.setMemoryLimit(96 * 1024 * 1024);
+    const regions = Array.from({ length: 128 }, mmap);
+    assert.equal(new Set(regions).size, regions.length);
+    for (const region of regions) assert.equal(mapped.call(native('_munmap'), [region, 4097]).value, 0);
+    for (const twoBpp of [true, false]) {
+      const address = scratch + 80;
+      for (let offset = 0; offset < 32; offset += 8) {
+        mapped.writeWord(address + offset, 0);
+        mapped.writeWord(address + offset + 4, 0xfc00fc00); // Both PVRTC endpoints are opaque red.
+      }
+      mapped.withPvrtcPixels(address, 32, 4, 2, twoBpp, false, (pixels) => {
+        assert.deepEqual([...pixels], Array.from({ length: 8 }, () => [255, 0, 0, 255]).flat());
+      });
+    }
+    const audio = bindIosOpenAl(mapped, () => {}, () => {}, () => {});
+    const alCall = (name, args = []) => mapped.call(audio(name), args);
+    const device = alCall('_alcOpenDevice').value;
+    const context = alCall('_alcCreateContext', [device]).value;
+    assert.equal(alCall('_alcMakeContextCurrent', [context]).value, 1);
+    assert.equal(alCall('_alDistanceModel', [0]).stop, 'return');
+    for (const [name, value] of [['AL_FORMAT_STEREO16', 0x1103], ['AL_FORMAT_51CHN16', 0]]) {
+      const bytes = new TextEncoder().encode(name + '\0');
+      mapped.bytes(scratch + 192, bytes.length).set(bytes);
+      assert.equal(alCall('_alGetEnumValue', [scratch + 192]).value, value);
+    }
+    const guard = scratch + 32;
+    assert.equal(mapped.call(native('___cxa_guard_acquire'), [guard]).value, 1);
+    assert.equal(mapped.call(native('___cxa_guard_acquire'), [guard]).stop, 'missing-service');
+    mapped.call(native('___cxa_guard_abort'), [guard]);
+    assert.equal(mapped.call(native('___cxa_guard_acquire'), [guard]).value, 1);
+    mapped.call(native('___cxa_guard_release'), [guard]);
+    assert.equal(mapped.call(native('___cxa_guard_acquire'), [guard]).value, 0);
+    const lock = scratch + 40;
+    const condition = scratch + 48;
+    const thread = scratch + 56;
+    const value = scratch + 60;
+    const key = scratch + 64;
+    assert.equal(mapped.call(native('_pthread_key_create'), [key]).value, 0);
+    assert.equal(mapped.call(native('_pthread_setspecific'), [mapped.readWord(key), 23]).value, 0);
+    const start = mapped.hostFunction('fixture-worker', ([argument], stack) => {
+      assert.ok(mapped.currentThread > 0);
+      assert.equal(mapped.callFromHost(native('_pthread_mutex_lock'), [lock], stack), 0);
+      assert.equal(mapped.callFromHost(native('_pthread_getspecific'), [mapped.readWord(key)], stack), 0);
+      assert.equal(mapped.callFromHost(native('_pthread_setspecific'), [mapped.readWord(key), argument], stack), 0);
+      assert.equal(mapped.callFromHost(native('_pthread_cond_signal'), [condition], stack), 0);
+      assert.equal(mapped.callFromHost(native('_pthread_mutex_unlock'), [lock], stack), 0);
+      return argument * 2;
+    });
+    assert.equal(mapped.call(native('_pthread_mutex_init'), [lock, 0]).value, 0);
+    assert.equal(mapped.call(native('_pthread_cond_init'), [condition, 0]).value, 0);
+    assert.equal(mapped.call(native('_pthread_mutex_lock'), [lock]).value, 0);
+    assert.equal(mapped.call(native('_pthread_create'), [thread, 0, start, 42]).value, 0);
+    assert.equal((await mapped.callAsync(native('_pthread_cond_wait'), [condition, lock])).value, 0);
+    assert.equal(mapped.call(native('_pthread_mutex_unlock'), [lock]).value, 0);
+    assert.equal((await mapped.callAsync(native('_pthread_join'), [mapped.readWord(thread), value])).value, 0);
+    assert.equal(mapped.readWord(value), 84);
+    assert.equal(mapped.call(native('_pthread_getspecific'), [mapped.readWord(key)]).value, 23);
+    assert.equal(mapped.hasThreads, false);
+  } finally {
+    mapped.close();
   }
 }

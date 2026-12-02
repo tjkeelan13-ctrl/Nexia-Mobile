@@ -319,6 +319,7 @@ export function createGles1(guest, gl) {
       gl.deleteProgram(pipeline.program);
     },
     present(texture) {
+      if (pipeline) gl.useProgram(pipeline.program);
       useProgram(IDENTITY, IDENTITY, true, 1, gl.RGBA);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       sendArray('position', PRESENT_POSITION, 2);

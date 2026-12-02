@@ -9,6 +9,7 @@ import { bindIosNative } from './ios-native.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
 import { bindIosFoundation } from './ios-foundation.mjs';
 import { bindIosGameKit } from './ios-gamekit.mjs';
+import { bindIosMovies } from './ios-movies.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
 import { bindIosStoreKit } from './ios-storekit.mjs';
 import { bindIosText } from './ios-text.mjs';
@@ -21,27 +22,29 @@ export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
   const image = parseExecutable(executable);
   const autoUpgrade = Boolean(saves && await matchesUpgradeCheckpoint(executable));
   const startup = await readUIKitStartup(bundle);
-  const resources = iosResources(bundle, await saves?.load(), saves);
+  const resources = iosResources(bundle, await saves?.load(), saves, startup.info);
   return runLinkedIos(wasm, image, (guest, executable) =>
     bindIosBootstrap(guest, executable, startup, resources, host, autoUpgrade), host.signal);
 }
 
 export function bindIosBootstrap(guest, image, startup, resources, host = {}, autoUpgrade = false) {
+  if (resources?.game === 'infinity-blade-1') guest.setMemoryLimit(96 * 1024 * 1024);
   let skippedSeconds = 0;
   const objc = createObjc(guest, image, { referenceDateOffset: () => skippedSeconds });
   bindIosText(guest, objc);
   const coreGraphics = bindCoreGraphics(guest, objc, resources);
-  const files = bindIosFiles(guest, objc, resources);
+  // Blade needs a contiguous 4 MiB texture scratch buffer after loading its base assets and sounds.
+  const heapCapacity = resources?.game === 'cartoon-wars-blade' ? 8 * 1024 * 1024 : undefined;
+  const native = bindIosNative(guest, objc.allocate, heapCapacity);
+  const files = bindIosFiles(guest, objc, resources, native.setErrno, host.signal);
   // Cartoon Wars 1 uses NSDate's reference interval for animation and simulation deltas.
   const frameClock = resources?.game === 'cartoon-wars-1' ? {
     selector: 'mainLoop',
     skip(seconds) { skippedSeconds += seconds; },
   } : undefined;
-  const runLoop = bindIosRunLoop(guest, objc, { frameClock });
+  const runLoop = bindIosRunLoop(guest, objc, { frameClock, concurrent: resources?.game === 'infinity-blade-1' });
   const foundation = bindIosFoundation(guest, objc, runLoop.current);
-  // Blade needs a contiguous 4 MiB texture scratch buffer after loading its base assets and sounds.
-  const heapCapacity = resources?.game === 'cartoon-wars-blade' ? 8 * 1024 * 1024 : undefined;
-  const native = bindIosNative(guest, objc.allocate, heapCapacity);
+  const movies = bindIosMovies(objc, resources, host.graphics?.canvas, foundation.notify);
   const graphics = bindEagl(guest, objc, host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
@@ -59,23 +62,41 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
     _NSRunLoopCommonModes: 'NSRunLoopCommonModes', _NSDefaultRunLoopMode: 'NSDefaultRunLoopMode',
     _kSecClass: 'class', _kSecClassGenericPassword: 'genp',
     _kSecAttrAccount: 'acct', _kSecAttrService: 'svce', _kSecAttrLabel: 'labl',
+    _kSecAttrAccessGroup: 'agrp', _kSecAttrDescription: 'desc', _kSecAttrGeneric: 'gena',
+    _kSecMatchLimit: 'm_Limit', _kSecMatchLimitOne: 'm_LimitOne',
     _kSecReturnAttributes: 'r_Attributes', _kSecReturnData: 'r_Data', _kSecValueData: 'v_Data',
     _NSLocalizedDescriptionKey: 'NSLocalizedDescription',
     _NSLocaleCountryCode: 'NSLocaleCountryCode', _NSLocaleLanguageCode: 'NSLocaleLanguageCode',
+    _NSLocaleVariantCode: 'NSLocaleVariantCode',
     _UIApplicationDidBecomeActiveNotification: 'UIApplicationDidBecomeActiveNotification',
     _UIApplicationWillEnterForegroundNotification: 'UIApplicationWillEnterForegroundNotification',
     _UIApplicationWillResignActiveNotification: 'UIApplicationWillResignActiveNotification',
     _UIApplicationWillTerminateNotification: 'UIApplicationWillTerminateNotification',
+    _UIDeviceOrientationDidChangeNotification: 'UIDeviceOrientationDidChangeNotification',
+    _UIApplicationLaunchOptionsLocalNotificationKey: 'UIApplicationLaunchOptionsLocalNotificationKey',
+    _UIApplicationLaunchOptionsRemoteNotificationKey: 'UIApplicationLaunchOptionsRemoteNotificationKey',
+    _GKPlayerAuthenticationDidChangeNotificationName: 'GKPlayerAuthenticationDidChangeNotificationName',
   };
   const unavailableKeychain = new Set(['_SecItemAdd', '_SecItemCopyMatching', '_SecItemUpdate', '_SecItemDelete']);
+  let mainClasses;
+  function setProperty(receiver, offset, value, copy, stack) {
+    const previous = guest.readWord(receiver + offset);
+    if (!copy && previous === value) return;
+    const next = copy && value
+      ? guest.callFromHost(objc.message, [value, objc.cString(copy), 0], stack)
+      : objc.retain(value);
+    guest.writeWord(receiver + offset, next);
+    objc.release(previous);
+  }
   function report(result) {
     return { ...result, graphics: graphics.ready, frames: graphics.frames, textures: graphics.textures,
       drawCalls: graphics.drawCalls, framebufferStatus: graphics.framebufferStatus,
       audioDecoded: audio.decoded, audioRequested: audio.requested,
+      ...(movies.failures ? { videoFailures: movies.failures } : {}),
       objcHeapBytes: objc.heapBytes, objcLiveObjects: objc.objects.size };
   }
   return {
-    close: graphics.close,
+    async close() { native.close(); movies.close(); graphics.close(); await files.close(); },
     prepare: objc.loadClasses,
     mainArguments() {
       const argv = objc.allocate(20);
@@ -85,6 +106,13 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       return [1, argv, argv + 8, argv + 12];
     },
     resolve(name) {
+      if (name === '_UIApplicationMain') return guest.hostFunction(name, ([, , principal, delegate]) => {
+        mainClasses = {
+          principal: principal ? objc.readString(principal) : undefined,
+          delegate: delegate ? objc.readString(delegate) : undefined,
+        };
+        throw new MissingGuestService(name);
+      });
       if (name === '___stack_chk_guard') return canary;
       if (name === '_dladdr') return guest.hostFunction(name, ([address, info]) => {
         if (!info) return 0;
@@ -113,15 +141,13 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       if (name === '_objc_getProperty') return guest.hostFunction(name, ([receiver, , offset]) =>
         receiver ? guest.readWord(receiver + offset) : 0);
       if (name === '_objc_setProperty') return guest.hostFunction(name, ([receiver, , offset, value], stack) => {
-        const previous = guest.readWord(receiver + offset);
         const policy = guest.readWord(stack + 4) & 255;
-        if (!policy && previous === value) return;
-        const copySelector = policy === 2 ? 'mutableCopyWithZone:' : 'copyWithZone:';
-        const next = policy && value ? guest.callFromHost(objc.message, [value, objc.cString(copySelector), 0], stack)
-          : objc.retain(value);
-        guest.writeWord(receiver + offset, next);
-        objc.release(previous);
+        setProperty(receiver, offset, value, policy === 2 ? 'mutableCopyWithZone:' : policy ? 'copyWithZone:' : undefined, stack);
       });
+      if (/^_objc_setProperty_(?:atomic|nonatomic)(?:_copy)?$/.test(name)) {
+        const copy = name.endsWith('_copy') ? 'copyWithZone:' : undefined;
+        return guest.hostFunction(name, ([receiver, , value, offset], stack) => setProperty(receiver, offset, value, copy, stack));
+      }
       return objc.resolve(name) ?? blocks.resolve(name) ?? native(name) ?? files(name) ?? foundation.resolve(name) ?? coreGraphics(name) ?? audio.resolve(name) ??
         graphics.resolve(name);
     },
@@ -130,10 +156,12 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       let phase = 'uikit';
       try {
         const ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify);
-        let result = await ui.launch();
+        let result = await ui.launch(mainClasses);
         if (result.stop === 'return' && result.phase === 'delegate') {
           phase = 'run-loop';
           result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
+            const nativeThread = guest.drainThreads();
+            if (nativeThread) return nativeThread;
             const upgrade = await upgradeCheckpoint?.();
             if (upgrade) return upgrade;
             const visibility = host.visibility?.();
@@ -149,6 +177,8 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             if (pushRegistration) return pushRegistration;
             const connection = await foundation.drain();
             if (connection) return connection;
+            const movie = await movies.drain();
+            if (movie) return movie;
             const dispatch = await blocks.drain();
             if (dispatch) return dispatch;
             const choice = await alerts.drain();

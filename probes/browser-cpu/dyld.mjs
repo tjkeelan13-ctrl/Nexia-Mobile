@@ -127,6 +127,12 @@ export async function runLinkedIos(wasm, image, bindServices = () => () => undef
     let bindings = 0;
     for (const mode of ['bind', 'weak', 'lazy']) {
       bindings += visitFixups(image.dyld[mode], image.regions, mode, (fixup) => {
+        if (mode === 'weak') {
+          // At the preferred address, a weak definition already pointing into
+          // the only loaded image keeps its original code or data address.
+          const local = guest.readWord(fixup.address);
+          if (image.segments.some((segment) => local >= segment.address && local < segment.address + segment.length)) return;
+        }
         const library = image.libraries[fixup.ordinal - 1];
         const address = resolve(fixup.name, library) ??
           ((fixup.flags & 1) ? 0 : guest.hostFunction(fixup.name));
@@ -153,7 +159,7 @@ export async function runLinkedIos(wasm, image, bindServices = () => () => undef
     return { ...report, boot, ...(launch && { launch }) };
   } finally {
     try {
-      binding?.close?.();
+      await binding?.close?.();
     } finally {
       guest.close();
     }

@@ -88,6 +88,22 @@ vectorCode.set(Buffer.from([
 assert.deepEqual(probeImage(instance.exports, parseExecutable(vectorCode), 32), {
   pc: 0x10c4, r0: 18, stop: 'supervisor-call', supervisorCall: 7,
 });
+const laneCode = fixture({ arm: false });
+laneCode.writeUInt32LE(7, 68); // writable output in the test segment
+laneCode.writeUInt32LE(7, 72);
+laneCode.writeUInt32LE(0x10fc, 104); // r1 points to the output word
+laneCode.set(Buffer.from([
+  0x81, 0xef, 0x11, 0x0e, // vmov.i8 d0, #0x11
+  0x82, 0xef, 0x12, 0x1e, // vmov.i8 d1, #0x22
+  0xb2, 0xff, 0x00, 0x22, // vmovn.i16 d2, q0
+  0xb2, 0xff, 0x01, 0x21, // vuzp.8 d2, d1
+  0x81, 0xf9, 0x0f, 0x28, // vst1.32 {d2[0]}, [r1]
+  0x08, 0x68, // ldr r0, [r1]
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(laneCode), 32), {
+  pc: 0x10c8, r0: 0x22221111, stop: 'supervisor-call', supervisorCall: 7,
+});
 const malformed = fixture();
 malformed.writeUInt32LE(1, 32);
 assert.throws(() => parseExecutable(malformed), /load command size/);

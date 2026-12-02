@@ -8,6 +8,7 @@ const BATTLE_TILES = new Set(['bg_0.png', 'bg_7.png']);
 
 export function bindCoreGraphics(guest, objc, resources) {
   const handles = new Map();
+  const namedImages = new Map();
   const contextStack = [];
   const identity = objc.allocate(24);
   const setWords = (address, values) => values.forEach((value, i) => guest.writeWord(address + i * 4, wordFromFloat(value)));
@@ -126,7 +127,7 @@ export function bindCoreGraphics(guest, objc, resources) {
     }
   }
 
-  async function loadImage(receiver, path) {
+  async function loadImage(receiver, path, scale = 1) {
     if (!resources || !path || !resources.has(path)) {
       if (receiver) objc.release(receiver);
       return 0;
@@ -148,6 +149,8 @@ export function bindCoreGraphics(guest, objc, resources) {
       tiled: BATTLE_TILES.has(path) });
     const object = objc.objects.get(receiver);
     object.image = image;
+    object.scale = scale;
+    object.imageSize = [decoded.width / scale, decoded.height / scale].map(wordFromFloat);
     object.dispose = () => {
       handles.delete(image);
       handles.delete(colorSpace);
@@ -159,12 +162,45 @@ export function bindCoreGraphics(guest, objc, resources) {
   const imageFromPath = (receiver, value) => loadImage(receiver, resources?.bundleMember(objc.readString(value)));
   objc.on('UIImage', '-initWithContentsOfFile:', imageFromPath);
   objc.on('UIImage', '+imageWithContentsOfFile:', (receiver, value) => imageFromPath(objc.newObject(receiver), value));
+  objc.on('UIImage', '+imageNamed:', async (receiver, value) => {
+    if (!resources || !value) return 0;
+    const name = resources.bundleMember(objc.readString(value));
+    if (!name) return 0;
+    if (namedImages.has(name)) return namedImages.get(name);
+    const path = name.includes('.') ? name : name + '.png';
+    const alternate = path.replace(/(\.[^./]+)$/, '@2x$1');
+    const selected = [path, alternate].find((path) => resources.has(path));
+    if (!selected) return 0;
+    const image = await loadImage(objc.newObject(receiver), selected, selected.includes('@2x.') ? 2 : 1);
+    if (image && namedImages.size < 32) {
+      namedImages.set(name, image);
+      return image;
+    }
+    return objc.autorelease(image);
+  });
   objc.on('UIImage', '-CGImage', (receiver) => objc.objects.get(receiver).image);
   objc.on('UIImage', '-imageOrientation', () => 0);
-  objc.onStructure('UIImage', 'size', (receiver) => {
-    const image = get(objc.objects.get(receiver).image, 'image').decoded;
-    return [wordFromFloat(image.width), wordFromFloat(image.height)];
+  objc.onStructure('UIImage', 'size', (receiver) => objc.objects.get(receiver).imageSize ?? [0, 0]);
+  objc.on('UIImage', '-scale', (receiver) => wordFromFloat(objc.objects.get(receiver).scale ?? 1));
+  function setViewImage(receiver, image) {
+    const state = objc.objects.get(receiver);
+    if (state.sourceImage === image) return;
+    if (!Object.hasOwn(state, 'sourceImage')) {
+      const dispose = state.dispose;
+      state.dispose = () => { dispose?.(); objc.release(state.sourceImage); };
+    }
+    objc.retain(image);
+    objc.release(state.sourceImage);
+    state.sourceImage = image;
+  }
+  objc.on('UIImageView', '-initWithImage:', (receiver, image) => {
+    const size = objc.objects.get(image)?.imageSize ?? [0, 0];
+    objc.objects.get(receiver).bounds = [0, 0, ...size];
+    setViewImage(receiver, image);
+    return receiver;
   });
+  objc.on('UIImageView', '-setImage:', setViewImage);
+  objc.on('UIImageView', '-image', (receiver) => objc.objects.get(receiver).sourceImage ?? 0);
 
   objc.onStructure('NSString', 'drawInRect:withFont:lineBreakMode:alignment:', (receiver, x, stack) => {
     const context = get(contextStack.at(-1), 'bitmap context');
@@ -229,6 +265,11 @@ export function bindCoreGraphics(guest, objc, resources) {
     _CGAffineTransformScale: ([result, a, b, c], stack) => {
       const [d, tx, ty, x, y] = [0, 4, 8, 12, 16].map((offset) => floatFromWord(guest.readWord(stack + offset)));
       setWords(result, [floatFromWord(a) * x, floatFromWord(b) * x, floatFromWord(c) * y, d * y, tx, ty]);
+    },
+    _CGAffineTransformTranslate: ([result, a, b, c], stack) => {
+      const [d, tx, ty, x, y] = [0, 4, 8, 12, 16].map((offset) => floatFromWord(guest.readWord(stack + offset)));
+      const [m00, m10, m01] = [a, b, c].map(floatFromWord);
+      setWords(result, [m00, m10, m01, d, tx + m00 * x + m01 * y, ty + m10 * x + d * y]);
     },
     _UIGraphicsPushContext: ([handle]) => { get(handle, 'bitmap context'); contextStack.push(handle); },
     _UIGraphicsPopContext: () => { contextStack.pop(); },

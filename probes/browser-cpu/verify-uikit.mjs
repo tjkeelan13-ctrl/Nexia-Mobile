@@ -187,8 +187,14 @@ async function verifyServices(guest, objc) {
   assert.equal(guest.call(native('__ZSt18_Rb_tree_incrementPSt18_Rb_tree_node_base'), [nodes[2]]).value, sentinel);
 
   let saved;
-  const resources = iosResources(undefined, null, { commit: async (value) => { saved = value; } });
+  const resources = iosResources(undefined, null, { commit: async (value) => { saved = value; } },
+    { CFBundleIdentifier: 'example.fixture' });
   const files = bindIosFiles(guest, objc, resources);
+  const bundle = guest.call(objc.message, [objc.hostClass('NSBundle'), objc.cString('mainBundle')]).value;
+  const bundleId = guest.call(objc.message, [bundle, objc.cString('objectForInfoDictionaryKey:'),
+    objc.stringObject('CFBundleIdentifier')]);
+  assert.equal(bundleId.stop, 'return');
+  assert.equal(objc.readString(bundleId.value), 'example.fixture');
   const defaults = (await objc.invoke(objc.hostClass('NSUserDefaults'), 'standardUserDefaults')).value;
   const preference = objc.stringObject('fixture-setting');
   const languages = (await objc.invoke(defaults, 'objectForKey:', objc.stringObject('AppleLanguages'))).value;
@@ -207,6 +213,21 @@ async function verifyServices(guest, objc) {
   assert.equal(guest.call(files('_fread'), [0x2710, 1, 4, readable]).value, 3);
   assert.deepEqual([...guest.bytes(0x2710, 3)], [9, 3, 7]);
   await guest.callAsync(files('_fclose'), [readable]);
+
+  const paths = guest.call(files('_NSSearchPathForDirectoriesInDomains'), [14, 1, 1]).value;
+  const destination = guest.call(objc.message, [paths, objc.cString('objectAtIndex:'), 0]).value;
+  assert.equal(objc.readString(destination), '/Library/Application Support');
+  const folder = objc.readString(destination) + '/progress';
+  assert.equal(guest.call(files('_mkdir'), [objc.cString(folder), 0o700]).value, 0);
+  const manager = guest.call(objc.message, [objc.hostClass('NSFileManager'), objc.cString('defaultManager')]).value;
+  assert.equal(guest.call(objc.message, [manager, objc.cString('fileExistsAtPath:'), objc.stringObject(folder)]).value, 1);
+  const support = objc.cString(folder + '/save.dat');
+  const supportFile = (await guest.callAsync(open, [support, objc.cString('wb')])).value;
+  assert.equal(guest.call(files('_fwrite'), [0x2700, 1, 3, supportFile]).value, 3);
+  assert.equal((await guest.callAsync(files('_fclose'), [supportFile])).value, 0);
+  const savedFiles = iosResources(undefined, saved).documents;
+  assert.deepEqual([...savedFiles.get('__nexia_library/application-support/progress/save.dat')], [9, 3, 7]);
+  assert.deepEqual([...savedFiles.get('save.dat')], [9, 3, 7]);
 
   const loop = bindIosRunLoop(guest, objc);
   let ticks = 0;

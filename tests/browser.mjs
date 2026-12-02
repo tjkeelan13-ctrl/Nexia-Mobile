@@ -362,8 +362,8 @@ test('runs the engine startup check offline in a worker', { skip: !process.env.N
     const data = JSON.parse(await readFile(await report.path(), 'utf8'));
     const startup = data.events.find(({ code }) => code === 'engine-ios-uikit');
     assert.equal(startup.engine.stop, 'missing-service');
-    assert.equal(startup.engine.phase, 'entry');
-    assert.equal(startup.engine.service, '_UIApplicationMain');
+    assert.equal(startup.engine.phase, 'uikit');
+    assert.equal(startup.engine.service, 'UIKit launch delegate');
   });
 });
 
@@ -458,6 +458,202 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
       logicalWidth: 8, logicalViewport: [0, 0, 8, 8], physicalViewport: [0, 0, 12, 12] });
   });
 });
+
+test('draws a guest GLES2 shader and resolves its multisampled renderbuffer',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      const pixel = await page.evaluate(async () => {
+        const [{ bindEagl }, { createGuest }, { createObjc }, { wordFromFloat }] = await Promise.all([
+          import('./engine/eagl.mjs'), import('./engine/guest.mjs'),
+          import('./engine/objc.mjs'), import('./engine/ios-text.mjs'),
+        ]);
+        const { instance } = await WebAssembly.instantiate(await (await fetch('./engine/runtime.wasm')).arrayBuffer());
+        const guest = createGuest(instance.exports, [{ address: 0x2000, length: 8192, writable: true }]);
+        const objc = createObjc(guest, {});
+        const canvas = new OffscreenCanvas(8, 8);
+        const gl = canvas.getContext('webgl2', { alpha: false, depth: true, stencil: true, antialias: false });
+        const color = new Uint8Array(4);
+        const bridge = bindEagl(guest, objc, { canvas,
+          onFrame: () => gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color) });
+        const cls = objc.hostClass('EAGLContext');
+        const context = objc.newObject(cls);
+        await objc.invoke(context, 'initWithAPI:', 2);
+        await objc.invoke(cls, 'setCurrentContext:', context);
+        const layer = objc.newObject(objc.hostClass('CAEAGLLayer'), {
+          view: objc.newObject(objc.hostClass('UIView'), { bounds: [0, 0, wordFromFloat(8), wordFromFloat(8)] }),
+        });
+        const call = (name, ...args) => {
+          const stack = 0xffffff00;
+          args.slice(4).forEach((word, i) => guest.writeWord(stack + i * 4, word));
+          const registers = [];
+          registers[13] = stack;
+          const result = guest.call(bridge.resolve('_gl' + name), args.slice(0, 4), 0x10, registers);
+          if (result.stop !== 'return') throw new Error(JSON.stringify(result));
+          return result.value;
+        };
+        const createName = (kind) => {
+          call('Gen' + kind, 1, 0x2000);
+          return guest.readWord(0x2000);
+        };
+        const colorBuffer = createName('Renderbuffers');
+        const destination = createName('Framebuffers');
+        const drawBuffer = createName('Renderbuffers');
+        const source = createName('Framebuffers');
+        call('BindRenderbuffer', gl.RENDERBUFFER, colorBuffer);
+        if ((await objc.invoke(context, 'renderbufferStorage:fromDrawable:', gl.RENDERBUFFER, layer)).value !== 1) {
+          throw new Error('Drawable creation failed');
+        }
+        call('BindFramebuffer', gl.FRAMEBUFFER, destination);
+        call('FramebufferRenderbuffer', gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorBuffer);
+        call('BindRenderbuffer', gl.RENDERBUFFER, drawBuffer);
+        call('RenderbufferStorageMultisampleAPPLE', gl.RENDERBUFFER, 4, gl.RGBA8, 8, 8);
+        call('BindFramebuffer', gl.FRAMEBUFFER, source);
+        call('FramebufferRenderbuffer', gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, drawBuffer);
+        const shader = (type, source) => {
+          const bytes = new TextEncoder().encode(source + '\0');
+          guest.bytes(0x2100, bytes.length).set(bytes);
+          guest.writeWord(0x2004, 0x2100);
+          const id = call('CreateShader', type);
+          call('ShaderSource', id, 1, 0x2004, 0);
+          call('CompileShader', id);
+          return id;
+        };
+        const program = call('CreateProgram');
+        call('AttachShader', program, shader(gl.VERTEX_SHADER, `
+          attribute vec2 p;
+          void main() {
+            vec2 offsets[2];
+            offsets[0] = vec2(0.);
+            offsets[1] = vec2(0.);
+            gl_Position = vec4(p + offsets[int(p.x > 0.)], 0., 1.);
+          }
+        `));
+        call('AttachShader', program, shader(gl.FRAGMENT_SHADER, 'precision mediump float; void main(){gl_FragColor=vec4(0.,1.,0.,1.);}'));
+        call('LinkProgram', program);
+        call('UseProgram', program);
+        guest.bytes(0x2110, 2).set([112, 0]);
+        const position = call('GetAttribLocation', program, 0x2110);
+        [-1, -1, 3, -1, -1, 3].forEach((v, i) => guest.writeWord(0x2200 + i * 4, wordFromFloat(v)));
+        call('BindBuffer', gl.ARRAY_BUFFER, createName('Buffers'));
+        call('BufferData', gl.ARRAY_BUFFER, 24, 0x2200, gl.STATIC_DRAW);
+        call('EnableVertexAttribArray', position);
+        call('VertexAttribPointer', position, 2, gl.FLOAT, 0, 0, 0);
+        call('Viewport', 0, 0, 8, 8);
+        call('DrawArrays', gl.TRIANGLES, 0, 3);
+        const indexBuffer = createName('Buffers');
+        guest.bytes(0x2240, 3).set([1, 2, 3]);
+        call('BindBuffer', gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+        call('BufferData', gl.ELEMENT_ARRAY_BUFFER, 3, 0x2240, gl.STATIC_DRAW);
+        call('BindBuffer', gl.ARRAY_BUFFER, 0);
+        call('VertexAttribPointer', position, 2, gl.FLOAT, 0, 0, 0x2218);
+        [0, 0, -1, -1, 3, -1, -1, 3].forEach((value, index) =>
+          guest.writeWord(0x2218 + index * 4, wordFromFloat(value)));
+        function readClientDraw(draw) {
+          call('Clear', gl.COLOR_BUFFER_BIT);
+          draw();
+          const pixels = new Uint8Array(4);
+          call('BindFramebuffer', gl.READ_FRAMEBUFFER, source);
+          call('BindFramebuffer', gl.DRAW_FRAMEBUFFER, destination);
+          call('ResolveMultisampleFramebufferAPPLE');
+          call('BindFramebuffer', gl.READ_FRAMEBUFFER, destination);
+          gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+          call('BindFramebuffer', gl.FRAMEBUFFER, source);
+          return [...pixels];
+        }
+        const clientDraws = [
+          readClientDraw(() => call('DrawArrays', gl.TRIANGLES, 1, 3)),
+          readClientDraw(() => call('DrawElements', gl.TRIANGLES, 3, gl.UNSIGNED_BYTE, 0)),
+        ];
+        call('BindBuffer', gl.ELEMENT_ARRAY_BUFFER, 0);
+        clientDraws.push(readClientDraw(() => call('DrawElements', gl.TRIANGLES, 3, gl.UNSIGNED_BYTE, 0x2240)));
+        const restoredBindings = [gl.ARRAY_BUFFER_BINDING, gl.ELEMENT_ARRAY_BUFFER_BINDING]
+          .every((binding) => gl.getParameter(binding) === null);
+        call('BindFramebuffer', gl.READ_FRAMEBUFFER, source);
+        call('BindFramebuffer', gl.DRAW_FRAMEBUFFER, destination);
+        call('ResolveMultisampleFramebufferAPPLE');
+        call('BindFramebuffer', gl.READ_FRAMEBUFFER, destination);
+        call('ReadPixels', 4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0x2280);
+        call('GetBooleanv', gl.COLOR_WRITEMASK, 0x2284);
+        const guestRead = [...guest.bytes(0x2280, 8)];
+        call('BindRenderbuffer', gl.RENDERBUFFER, colorBuffer);
+        for (let frame = 0; frame < 2; frame++) {
+          const presented = await objc.invoke(context, 'presentRenderbuffer:', gl.RENDERBUFFER);
+          if (presented.value !== 1) throw new Error(JSON.stringify(presented));
+        }
+        bridge.close();
+        guest.close();
+        return { rgba: [...color], guestRead, clientDraws, restoredBindings };
+      });
+      assert.deepEqual(pixel, {
+        rgba: [0, 255, 0, 255], guestRead: [0, 255, 0, 255, 1, 1, 1, 1],
+        clientDraws: Array.from({ length: 3 }, () => [0, 255, 0, 255]), restoredBindings: true,
+      });
+    });
+  });
+
+test('retries a movie with the same bytes after a blob playback error and sends one completion notification',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const [{ bindIosMovies }, { createGuest }, { createObjc }] = await Promise.all([
+          import('./engine/ios-movies.mjs'), import('./engine/guest.mjs'), import('./engine/objc.mjs'),
+        ]);
+        const { instance } = await WebAssembly.instantiate(await (await fetch('./engine/runtime.wasm')).arrayBuffer());
+        const guest = createGuest(instance.exports, []);
+        const objc = createObjc(guest, {});
+        const root = document.createElement('div');
+        const canvas = document.createElement('canvas');
+        root.append(canvas);
+        document.body.append(root);
+        let video;
+        let replayed;
+        const playback = new Promise((resolve) => { replayed = resolve; });
+        const create = document.createElement.bind(document);
+        const schemes = [];
+        document.createElement = (tag, options) => {
+          const node = create(tag, options);
+          if (tag !== 'video') return node;
+          video = node;
+          Object.defineProperty(video, 'src', { writable: true });
+          video.play = () => {
+            const scheme = video.src.split(':')[0];
+            schemes.push(scheme);
+            if (scheme === 'blob') return Promise.reject(new DOMException('Decode failed', 'NotSupportedError'));
+            replayed(video.src);
+            return Promise.resolve();
+          };
+          return video;
+        };
+        const completed = [];
+        const movies = bindIosMovies(objc, {
+          bundleMember: (path) => path,
+          has: (path) => path === 'intro.mp4',
+          read: () => Uint8Array.of(1, 2, 3),
+        }, canvas, (name) => completed.push(name));
+        try {
+          const address = objc.newObject(objc.hostClass('MPMoviePlayerController'));
+          const url = objc.newObject(objc.hostClass('NSURL'), { path: 'intro.mp4' });
+          await objc.invoke(address, 'initWithContentURL:', url);
+          await objc.invoke(address, 'play');
+          const source = await playback;
+          video.dispatchEvent(new Event('ended'));
+          video.dispatchEvent(new Event('ended'));
+          await movies.drain();
+          await movies.drain();
+          return { schemes, source, completed, failures: movies.failures, attached: root.contains(video) };
+        } finally {
+          document.createElement = create;
+          movies.close();
+          guest.close();
+          root.remove();
+        }
+      });
+      assert.deepEqual(result, {
+        schemes: ['blob', 'data'], source: 'data:video/mp4;base64,AQID',
+        completed: ['MPMoviePlayerPlaybackDidFinishNotification'], failures: 0, attached: false,
+      });
+    });
+  });
 
 test('wraps the original battle tile edges into texture padding without changing sprite padding',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {

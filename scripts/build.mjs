@@ -16,7 +16,7 @@ const assets = ['app.js', 'diagnostics.js', 'game-audio.js', 'game-icon.js', 'in
   'runtime.js', 'storage.js', 'style.css', 'sw.js', 'touch.js'];
 const engine = ['android-bootstrap.mjs', 'boot-worker.mjs', 'cartoon-wars-save.mjs', 'core-graphics.mjs', 'dyld.mjs', 'eagl.mjs', 'elf32.mjs', 'gles1.mjs',
   'gsm-wave.mjs', 'guest.mjs', 'ios-alerts.mjs', 'ios-audio.mjs', 'ios-blocks.mjs', 'ios-bootstrap.mjs', 'ios-cxx.mjs',
-  'ios-files.mjs', 'ios-foundation.mjs', 'ios-gamekit.mjs', 'ios-native.mjs', 'ios-openal.mjs', 'ios-png.mjs',
+  'ios-files.mjs', 'ios-foundation.mjs', 'ios-gamekit.mjs', 'ios-movies.mjs', 'ios-native.mjs', 'ios-openal.mjs', 'ios-png.mjs',
   'ios-run-loop.mjs', 'ios-storekit.mjs', 'ios-text.mjs',
   'ios-touches.mjs', 'ios-tree.mjs', 'mach-o.mjs', 'nib.mjs', 'objc.mjs',
   'plist.mjs', 'uikit-boot.mjs'];
@@ -46,6 +46,8 @@ if (process.env.NEXIA_ENGINE_WASM_FILE) {
   for (const name of engine) {
     if (!source.has('engine/' + name)) source.set('engine/' + name, await readFile(new URL(name, probe), 'utf8'));
   }
+  const textureNotice = await readFile(new URL('texture-decoder-license.txt', probe), 'utf8');
+  source.set('engine/eagl.mjs', `/*\n${textureNotice}*/\n` + source.get('engine/eagl.mjs'));
   const codec = new URL('../node_modules/@audio/decode-gsm/', import.meta.url);
   const decoder = await readFile(new URL('decode-gsm.js', codec), 'utf8');
   const notice = await readFile(new URL('LICENSE', codec), 'utf8');

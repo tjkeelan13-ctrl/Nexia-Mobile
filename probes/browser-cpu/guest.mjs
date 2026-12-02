@@ -5,6 +5,8 @@ const STACK_TOP = 0xfffffff0;
 const HOST_BASE = 0x70000000;
 const HOST_SIZE = 64 * 1024;
 const THUNK_SIZE = 8;
+const THREAD_BASE = 0x50000000;
+const MAX_THREADS = 8;
 const tailCall = Symbol('guest method');
 const registerResult = Symbol('guest result registers');
 
@@ -41,15 +43,35 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   const maps = [];
   const services = [];
   const names = new Map();
+  const threads = new Map();
+  const slots = new Set();
+  let nextThread = 1;
+  let currentThread = 0;
+  let threadFailure;
+  let wake;
   wasm.reset_guest();
 
-  function map(address, length, writable, contents = []) {
+  function tryMap(address, length, writable, contents = []) {
     const offset = wasm.reserve_guest_region(address, length, Number(writable)) >>> 0;
-    if (!offset) throw new Error('Guest mapping overlaps or exceeds the mapped-memory budget');
+    if (!offset) return;
     const region = { address, length, offset };
     maps.push(region);
     new Uint8Array(wasm.memory.buffer, offset, contents.length).set(contents);
     return region;
+  }
+
+  function map(...args) {
+    const region = tryMap(...args);
+    if (!region) throw new Error('Guest mapping overlaps or exceeds the mapped-memory budget');
+    return region;
+  }
+
+  function unmap(region) {
+    const index = maps.indexOf(region);
+    if (index < 0 || !wasm.release_guest_region(region.address, region.length)) {
+      throw new Error('Unknown guest region');
+    }
+    maps.splice(index, 1);
   }
 
   function bytes(address, length) {
@@ -86,9 +108,14 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   const returnAddress = hostFunction('guest-return');
 
   function string(address, limit = 4096) {
-    for (let i = 0; i < limit; i++) {
-      if (bytes(address + i, 1)[0] === 0) return new TextDecoder().decode(bytes(address, i));
-    }
+    const map = maps.find((region) => address >= region.address && address < region.address + region.length);
+    if (!map || !Number.isInteger(address)) throw new GuestMemoryError(address, 1);
+    const offset = address - map.address;
+    const length = Math.min(limit, map.length - offset);
+    const data = new Uint8Array(wasm.memory.buffer, map.offset + offset, length);
+    const end = data.indexOf(0);
+    if (end >= 0) return new TextDecoder().decode(data.subarray(0, end));
+    if (length < limit) throw new GuestMemoryError(address + length, 1);
     throw new Error('Guest string is not terminated');
   }
 
@@ -107,7 +134,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     }
   }
 
-  function* execute(entry, args = [], status = 0x10, initialRegisters = [], cooperative = false) {
+  function* execute(entry, args = [], status = 0x10, initialRegisters = [], cooperative = false, background = false) {
     if (args.length > 4) throw new Error('This entry probe accepts up to four register arguments');
     for (let i = 0; i < 16; i++) wasm.set_guest_register(i, initialRegisters[i] ?? 0);
     args.forEach((value, i) => wasm.set_guest_register(i, value));
@@ -122,13 +149,15 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     // Original asset loaders can make over a million byte-sized reads from a timer callback.
     // Only asynchronous callbacks can yield reliably during that much host work.
     const hostLimit = cooperative ? 2 * 1024 * 1024 : 512 * 1024;
-    while (instructionSlices < 1024 && hostCalls < hostLimit) {
+    while (background || (instructionSlices < 1024 && hostCalls < hostLimit)) {
       if (signal?.aborted) return { stop: 'cancelled' };
       const stop = STOPS[wasm.probe_guest(cpsr, 16384)];
       const pc = register(15);
       if (stop === 'budget') {
         cpsr = wasm.get_guest_cpsr();
-        if (++instructionSlices % 32 === 0 && cooperative) yield new Promise((resolve) => setTimeout(resolve, 0));
+        if (++instructionSlices % (background ? 4 : 32) === 0 && cooperative) {
+          yield new Promise((resolve) => setTimeout(resolve, 0));
+        }
         continue;
       }
       if (stop !== 'supervisor-call') return { stop, link: register(14), ...faultInstruction() };
@@ -176,20 +205,84 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     return result.value;
   }
 
-  async function callAsync(entry, args, status, initialRegisters) {
-    const execution = execute(entry, args, status, initialRegisters, true);
-    let result = execution.next();
-    while (!result.done) {
-      let value;
-      try {
-        value = await result.value;
-      } catch (error) {
-        result = execution.throw(error);
-        continue;
-      }
-      result = execution.next(value);
+  function selectThread(id) {
+    if (id === currentThread) return;
+    wasm.switch_guest_thread(id);
+    currentThread = id;
+  }
+
+  function advance(task) {
+    selectThread(task.id);
+    task.ready = false;
+    const result = task.failed ? task.execution.throw(task.input) : task.execution.next(task.input);
+    if (result.done) {
+      task.result = result.value;
+      return;
     }
-    return result.value;
+    function resume(value, failed) {
+      task.input = value;
+      task.failed = failed;
+      task.ready = true;
+      wake?.();
+    }
+    Promise.resolve(result.value).then((value) => resume(value, false), (error) => resume(error, true));
+  }
+
+  function spawn(entry, args, exited) {
+    if (slots.size >= MAX_THREADS) return 0;
+    let slot = 0;
+    while (slots.has(slot)) slot++;
+    const region = tryMap(THREAD_BASE + (STACK_SIZE + 4096) * slot + 4096, STACK_SIZE, true);
+    if (!region) return 0;
+    const registers = [];
+    registers[13] = region.address + region.length - 16;
+    const id = nextThread++;
+    slots.add(slot);
+    threads.set(id, { id, slot, region, exited, execution: execute(entry, args, 0x10, registers, true, true), ready: true });
+    wake?.();
+    return id;
+  }
+
+  function drainThreads() {
+    try {
+      for (const task of threads.values()) {
+        if (!task.ready) continue;
+        advance(task);
+        if (!task.result) continue;
+        threads.delete(task.id);
+        slots.delete(task.slot);
+        selectThread(0);
+        wasm.forget_guest_thread(task.id);
+        unmap(task.region);
+        task.exited?.(task.result.value);
+        if (task.result.stop !== 'return' && task.result.stop !== 'cancelled') {
+          threadFailure = { ...task.result, guestThread: task.id };
+          break;
+        }
+      }
+      return threadFailure;
+    } finally {
+      selectThread(0);
+    }
+  }
+
+  async function callAsync(entry, args, status, initialRegisters) {
+    const task = { id: 0, execution: execute(entry, args, status, initialRegisters, true), ready: true };
+    while (!signal?.aborted) {
+      if (task.ready) advance(task);
+      if (task.result) return task.result;
+      const failure = drainThreads();
+      if (failure) return failure;
+      if (![...threads.values()].some((thread) => thread.ready) && !task.ready) {
+        await new Promise((resolve) => {
+          wake = resolve;
+          signal?.addEventListener('abort', resolve, { once: true });
+        });
+        signal?.removeEventListener('abort', wake);
+        wake = undefined;
+      }
+    }
+    return { stop: 'cancelled' };
   }
 
   function callFromHost(entry, args, stack) {
@@ -205,6 +298,22 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     }
   }
 
-  return { map, bytes, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
-    close: () => wasm.reset_guest() };
+  return { map, tryMap, unmap, bytes, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
+    spawn, drainThreads, get hasThreads() { return threads.size > 0; }, get currentThread() { return currentThread; },
+    withPvrtcPixels(address, length, width, height, twoBpp, rgb, usePixels) {
+      bytes(address, length);
+      const offset = wasm.decode_guest_pvrtc(address, length, width, height, twoBpp, rgb) >>> 0;
+      if (!offset) throw new MissingGuestService('OpenGL PVRTC decode');
+      try {
+        usePixels(new Uint8Array(wasm.memory.buffer, offset, width * height * 4));
+      } finally {
+        wasm.release_guest_texture();
+      }
+    },
+    memoryUsage: () => maps.reduce((sum, { length }) => sum + length, 0),
+    memoryLimit: () => wasm.guest_memory_limit(),
+    setMemoryLimit(length) {
+      if (!wasm.set_guest_memory_limit(length)) throw new Error('Invalid guest memory limit');
+    },
+    close() { threads.clear(); maps.length = 0; wasm.reset_guest(); } };
 }

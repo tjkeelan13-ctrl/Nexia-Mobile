@@ -40,6 +40,12 @@ export function bindIosFoundation(guest, objc, currentRunLoop) {
     items.splice(0).forEach((item) => objc.release(item));
   });
   const pendingConnections = new Set();
+  const pendingReachability = new Set();
+  function reachability() {
+    const target = objc.newObject(objc.hostClass('NSObject'), { offlineReachability: new Set() });
+    objc.objects.get(target).dispose = () => pendingReachability.delete(target);
+    return target;
+  }
   let notificationCenter;
   let observers = [];
   objc.on('NSNotificationCenter', '+defaultCenter', (receiver) =>
@@ -356,10 +362,33 @@ export function bindIosFoundation(guest, objc, currentRunLoop) {
       if (reader) guest.writeWord(reader, 0);
       if (writer) guest.writeWord(writer, 0);
     },
-    _SCNetworkReachabilityCreateWithAddress: () => objc.newObject(objc.hostClass('NSObject')),
+    _SCNetworkReachabilityCreateWithAddress: ([, address]) => address ? reachability() : 0,
+    _SCNetworkReachabilityCreateWithName: ([, name]) => name && guest.string(name, 1024) ? reachability() : 0,
     _SCNetworkReachabilityGetFlags([target, flags]) {
       if (!target || !flags) return 0;
       guest.writeWord(flags, 0);
+      return 1;
+    },
+    _SCNetworkReachabilitySetCallback([target, callback, context]) {
+      const state = objc.objects.get(target);
+      if (!state?.offlineReachability || (context && guest.readWord(context) !== 0)) return 0;
+      state.reachabilityCallback = callback;
+      state.reachabilityContext = context ? guest.readWord(context + 4) : 0;
+      if (callback && state.offlineReachability.size) pendingReachability.add(target);
+      return 1;
+    },
+    _SCNetworkReachabilityScheduleWithRunLoop([target, loop, mode]) {
+      const state = objc.objects.get(target);
+      if (!state?.offlineReachability || !loop || !mode) return 0;
+      state.offlineReachability.add(loop + ':' + objc.readString(mode));
+      if (state.reachabilityCallback) pendingReachability.add(target);
+      return 1;
+    },
+    _SCNetworkReachabilityUnscheduleFromRunLoop([target, loop, mode]) {
+      const state = objc.objects.get(target);
+      if (!state?.offlineReachability || !mode) return 0;
+      if (!state.offlineReachability.delete(loop + ':' + objc.readString(mode))) return 0;
+      if (!state.offlineReachability.size) pendingReachability.delete(target);
       return 1;
     },
     _CFArrayGetCount: ([array]) => items(array).length,
@@ -430,6 +459,13 @@ export function bindIosFoundation(guest, objc, currentRunLoop) {
     notify,
     resolve: (name) => Object.hasOwn(services, name) ? guest.hostFunction(name, services[name]) : undefined,
     async drain() {
+      for (const target of [...pendingReachability]) {
+        if (!pendingReachability.delete(target)) continue;
+        const state = objc.objects.get(target);
+        if (!state?.reachabilityCallback) continue;
+        const result = await guest.callAsync(state.reachabilityCallback, [target, 0, state.reachabilityContext]);
+        if (result.stop !== 'return') return result;
+      }
       for (const connection of [...pendingConnections]) {
         if (!pendingConnections.delete(connection)) continue;
         const receiver = objc.objects.get(connection).delegate;

@@ -11,6 +11,10 @@ const PCM_FLAGS = 12; // signed integer and packed, little-endian interleaved sa
 const MAX_BUFFERS = 128;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const FORMATS = new Map([[0x1100, [1, 8]], [0x1101, [1, 16]], [0x1102, [2, 8]], [0x1103, [2, 16]]]);
+const FORMAT_ENUMS = new Map([
+  ['AL_FORMAT_MONO8', 0x1100], ['AL_FORMAT_MONO16', 0x1101],
+  ['AL_FORMAT_STEREO8', 0x1102], ['AL_FORMAT_STEREO16', 0x1103],
+]);
 const AL_INVALID_NAME = 0xa001;
 const AL_INVALID_ENUM = 0xa002;
 const AL_INVALID_VALUE = 0xa003;
@@ -110,6 +114,12 @@ export function bindIosOpenAl(guest, load, play, stop) {
       const result = error;
       error = 0;
       return result;
+    },
+    _alGetEnumValue: ([name]) => name ? FORMAT_ENUMS.get(guest.string(name, 128)) ?? 0 : 0,
+    _alDistanceModel([model]) {
+      if (!current) return alError(AL_INVALID_OPERATION);
+      // The bridge plays non-spatial PCM, matching the game's AL_NONE model.
+      if (model !== 0) throw new MissingGuestService('Audio distance model');
     },
     _alGenBuffers: ([count, dest]) => generate(buffers, count, dest, () => ({})),
     _alGenSources: ([count, dest]) => generate(sources, count, dest, () => ({ buffer: 0, loop: false })),
