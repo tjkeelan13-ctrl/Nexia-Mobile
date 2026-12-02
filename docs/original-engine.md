@@ -101,7 +101,7 @@ NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
   NEXIA_TEST_INFINITY_BLADE_IPA=/private/path/Infinity-Blade.ipa npm run test:gameplay
 ```
 
-Infinity Blade I remains in the startup check. The original title, combat, input, audio, and save progression require gameplay verification before enabling Play.
+After the intro, the original engine reaches its first private dispatch queue and the probe stops at `_dispatch_queue_create`. The original title, combat, input, audio, and save progression require gameplay verification before enabling Play.
 
 ## Feature-complete release gate
 
