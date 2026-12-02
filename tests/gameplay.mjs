@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { waitForUpdatedWorker, withLauncher } from './browser-harness.mjs';
 
 const gameFile = process.env.NEXIA_TEST_IPA;
 const gameFile2 = process.env.NEXIA_TEST_CW2_IPA;
 const bladeFile = process.env.NEXIA_TEST_BLADE_IPA;
+const infinityBladeFile = process.env.NEXIA_TEST_INFINITY_BLADE_IPA;
 const GAME = Object.freeze({
   menu: '43,102,36',
   stage: '19,76,97',
@@ -114,6 +118,56 @@ async function importGame(page, file = gameFile) {
   await page.waitForFunction(() => document.querySelector('#offline-status').textContent.includes('available offline.'));
   await page.waitForFunction(() => document.querySelector('#package-status').textContent.includes('Stored on this device'));
 }
+
+test('starts the original Infinity Blade I and completes its intro offline',
+  { skip: !infinityBladeFile, timeout: 240000 }, async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'nexia-infinity-test-'));
+    t.after(() => rm(profile, { recursive: true, force: true }));
+    await withLauncher(t, async ({ context, page }) => {
+      await page.locator('#import-file').setInputFiles(infinityBladeFile);
+      await page.waitForFunction(() => document.querySelector('#game-title').textContent === 'Infinity Blade I' ||
+        document.querySelector('#import-error').textContent, undefined, { timeout: 60000 });
+      assert.equal(await page.locator('#import-error').textContent(), '');
+      await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+      await context.setOffline(true);
+
+      const execution = page.evaluate(async () => {
+        const [{ openStorage }, { openIosBundle }, { runIosBundle }, module] = await Promise.all([
+          import('./storage.js'), import('./package.js'), import('./engine/ios-bootstrap.mjs'),
+          fetch('./engine/runtime.wasm').then((response) => WebAssembly.instantiateStreaming(response)),
+        ]);
+        const { file } = await (await openStorage()).activePackage();
+        const bundle = await openIosBundle(file);
+        const canvas = document.createElement('canvas');
+        const stage = document.createElement('div');
+        stage.style.cssText = 'position:relative;width:480px;height:320px';
+        stage.append(canvas);
+        document.body.replaceChildren(stage);
+        const stop = new AbortController();
+        const timeout = setTimeout(() => stop.abort(), 150000);
+        let movieSeconds = 0;
+        stage.addEventListener('ended', (event) => {
+          movieSeconds = event.target.currentTime;
+          setTimeout(() => stop.abort(), 250);
+        }, { capture: true, once: true });
+        try {
+          const report = await runIosBundle(module.instance.exports, bundle, {
+            graphics: { canvas }, signal: stop.signal,
+          });
+          return { ...report, movieSeconds };
+        } finally {
+          clearTimeout(timeout);
+        }
+      });
+      void page.getByRole('button', { name: 'Play intro video' }).click({ timeout: 45000 }).catch(() => {});
+      const report = await execution;
+      assert.equal(report.initializers, 64);
+      assert.equal(report.completed, report.initializers);
+      assert.ok(report.launch?.graphics, JSON.stringify(report));
+      assert.ok(report.movieSeconds >= 66 && report.movieSeconds < 67, JSON.stringify(report));
+      assert.equal(report.launch.videoFailures ?? 0, 0);
+    }, { landscape: true, storageDirectory: profile });
+  });
 
 test('runs the original Cartoon Wars 2 new game, hero purchase, Act I combat and offline relaunch',
   { skip: !gameFile2, timeout: 260000 }, async (t) => {

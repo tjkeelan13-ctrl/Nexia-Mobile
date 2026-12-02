@@ -199,19 +199,27 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     return languagesObject;
   }
   objc.on('NSLocale', '+preferredLanguages', preferredLanguages);
+  let documentWrites = Promise.resolve();
+  function queueDocumentWrite(write) {
+    const next = documentWrites.then(write);
+    documentWrites = next.catch(() => {});
+    return next;
+  }
   async function commitDocuments(updated) {
     if (resources?.commit) await resources.commit(updated);
     else encodeFiles(updated);
   }
-  async function storeDefault(key, value) {
-    const next = new Map(defaults);
-    if (value === undefined) next.delete(key);
-    else next.set(key, value);
-    const updated = new Map(documents);
-    updated.set(DEFAULTS_FILE, new TextEncoder().encode(JSON.stringify([...next])));
-    await commitDocuments(updated);
-    defaults = next;
-    documents.set(DEFAULTS_FILE, updated.get(DEFAULTS_FILE));
+  function storeDefault(key, value) {
+    return queueDocumentWrite(async () => {
+      const next = new Map(defaults);
+      if (value === undefined) next.delete(key);
+      else next.set(key, value);
+      const updated = new Map(documents);
+      updated.set(DEFAULTS_FILE, new TextEncoder().encode(JSON.stringify([...next])));
+      await commitDocuments(updated);
+      defaults = next;
+      documents.set(DEFAULTS_FILE, updated.get(DEFAULTS_FILE));
+    });
   }
   const defaultValue = (key) => defaults.get(objc.readString(key));
   objc.on('NSUserDefaults', '+standardUserDefaults', (receiver) => {
@@ -331,24 +339,48 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
       }));
       return 0;
     });
-  objc.on('NSFileManager', '-removeItemAtPath:error:', async (_receiver, value, error) => {
+  objc.on('NSFileManager', '-createFileAtPath:contents:attributes:', (_receiver, value, contents) => {
+    const path = normalizePath(objc.readString(value));
+    const name = storedName(path);
+    const data = contents ? objc.objects.get(contents)?.data?.slice() : new Uint8Array();
+    if (!name || name === DEFAULTS_FILE || !data || data.length > SAVE_LIMIT) return 0;
+    return queueDocumentWrite(async () => {
+      const parent = statPath(path.slice(0, path.lastIndexOf('/')));
+      if (!parent?.directory || !parent.writable || statPath(path)?.directory) return 0;
+      const updated = new Map(documents).set(name, data);
+      try {
+        if ([...updated.values()].some((value) => value.length)) await commitDocuments(updated);
+        else encodeFiles(updated); // Track an empty marker during this session until there is save data.
+      } catch {
+        return 0;
+      }
+      documents.set(name, data);
+      return 1;
+    });
+  });
+  objc.on('NSFileManager', '-removeItemAtPath:error:', (_receiver, value, error) => {
     const path = objc.readString(value).replace(/\/+$/, '');
     const name = storedName(path);
-    const entries = name && name !== DEFAULTS_FILE ? [...documents.keys()].filter((key) => key === name || key.startsWith(name + '/')) : [];
-    const folders = name ? [...createdDirectories].filter((key) => key === path || key.startsWith(path + '/')) : [];
     function fail(code) {
       if (error) guest.writeWord(error, objc.newObject(objc.hostClass('NSError'), { domain: 'NSCocoaErrorDomain', code }));
       return 0;
     }
-    if (!entries.length && !folders.length) return fail(4);
-    if (entries.length) {
-      const updated = new Map(documents);
-      entries.forEach((key) => updated.delete(key));
-      try { await commitDocuments(updated); } catch { return fail(512); }
-      entries.forEach((key) => documents.delete(key));
-    }
-    folders.forEach((key) => createdDirectories.delete(key));
-    return 1;
+    if (!name || name === DEFAULTS_FILE) return fail(4);
+    return queueDocumentWrite(async () => {
+      const entries = [...documents.keys()].filter((key) => key === name || key.startsWith(name + '/'));
+      const folders = [...createdDirectories].filter((key) => key === path || key.startsWith(path + '/'));
+      if (!entries.length && !folders.length) return fail(4);
+      if (entries.length) {
+        const updated = new Map(documents);
+        entries.forEach((key) => updated.delete(key));
+        if ([...documents.values()].some((value) => value.length)) {
+          try { await commitDocuments(updated); } catch { return fail(512); }
+        }
+        entries.forEach((key) => documents.delete(key));
+      }
+      folders.forEach((key) => createdDirectories.delete(key));
+      return 1;
+    });
   });
   objc.on('NSKeyedUnarchiver', '+unarchiveObjectWithFile:', (_receiver, value) => {
     if (!value) return 0;
@@ -362,6 +394,7 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     const path = value && objc.readString(value);
     // Legacy analytics has no service in the offline environment. Its cache is optional.
     if (path && /^\/Documents\/\.?(?:flurry(?:Cache|Stored|Current|Sent|AdStateCallbacks)[^/]*|initialTimestamp\d+)\.archive$/.test(path)) return 0;
+    if (path && /^\/Library\/Application Support\/FlurryFiles\/\.?flurry[^/]*\.archive$/.test(path)) return 0;
     throw new MissingGuestService('UIKit keyed archive format');
   });
 
@@ -371,6 +404,12 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
   objc.on('NSBundle', '-infoDictionary', infoDictionary);
   objc.on('NSBundle', '-bundleIdentifier', () => readInfoValue('CFBundleIdentifier'));
   objc.on('NSBundle', '-objectForInfoDictionaryKey:', (_receiver, key) => readInfoValue(objc.readString(key)));
+  function fileUrl(receiver, path, directory = false) {
+    return objc.newObject(receiver, { path: objc.readString(path), directory });
+  }
+  objc.on('NSURL', '+fileURLWithPath:', (receiver, path) => fileUrl(receiver, path));
+  objc.on('NSURL', '+fileURLWithPath:isDirectory:', (receiver, path, directory) =>
+    fileUrl(receiver, path, Boolean(directory)));
   function resourcePath(name, extension, directory = 0) {
     if (!name) return 0;
     let folder = directory ? objc.readString(directory).replace(/\/+$/, '') : '';
@@ -657,15 +696,14 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
       stream.dirty = true;
       return count;
     },
-    async _fclose([handle]) {
+    _fclose([handle]) {
       const stream = streams.get(handle);
       if (!stream) return 0xffffffff;
       streams.delete(handle);
       if (stream.failed) return 0xffffffff;
-      if (stream.dirty) {
-        if (!stream.bytes.length) return 0;
-        const updated = new Map(documents);
-        updated.set(stream.name, stream.bytes);
+      if (!stream.dirty || !stream.bytes.length) return 0;
+      return queueDocumentWrite(async () => {
+        const updated = new Map(documents).set(stream.name, stream.bytes);
         // Check the same bound during diagnostics, which use a temporary filesystem.
         try {
           await commitDocuments(updated);
@@ -673,12 +711,13 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
           return 0xffffffff;
         }
         documents.set(stream.name, stream.bytes);
-      }
-      return 0;
+        return 0;
+      });
     },
   };
   const resolve = (name) => Object.hasOwn(calls, name) ? guest.hostFunction(name, calls[name]) : undefined;
   resolve.close = async () => {
+    await documentWrites;
     if (!sessionFiles) return;
     try {
       await Promise.allSettled([...staged.values()].map(({ file }) => file));

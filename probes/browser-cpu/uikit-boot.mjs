@@ -385,8 +385,11 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
     try { return objc.stringObject(decodeURIComponent(pathname)); } catch { return objc.stringObject(pathname); }
   });
   objc.on('NSURL', '-absoluteString', (receiver) => {
-    const { path, href } = objc.objects.get(receiver);
-    return href ? objc.stringObject(href) : path ? objc.stringObject('file://' + encodeURI(path)) : 0;
+    const { path, href, directory } = objc.objects.get(receiver);
+    if (href) return objc.stringObject(href);
+    if (!path) return 0;
+    const suffix = directory && !path.endsWith('/') ? '/' : '';
+    return objc.stringObject('file://' + encodeURI(path) + suffix);
   });
   objc.on('NSURL', '-isFileURL', (receiver) => {
     const { path, href } = objc.objects.get(receiver);

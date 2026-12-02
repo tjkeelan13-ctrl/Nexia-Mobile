@@ -142,9 +142,6 @@ export function bindIosAudio(guest, objc, resources, output) {
     objc.objects.get(receiver).active = Boolean(active);
     return 1;
   });
-  objc.on('NSURL', '+fileURLWithPath:', (receiver, path) =>
-    objc.newObject(receiver, { path: objc.readString(path) }));
-
   async function load(url) {
     const path = objc.objects.get(url)?.path;
     const name = path && resources?.bundleMember(path);

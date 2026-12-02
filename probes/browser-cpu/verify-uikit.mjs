@@ -219,15 +219,28 @@ async function verifyServices(guest, objc) {
   assert.equal(objc.readString(destination), '/Library/Application Support');
   const folder = objc.readString(destination) + '/progress';
   assert.equal(guest.call(files('_mkdir'), [objc.cString(folder), 0o700]).value, 0);
+  const folderUrl = guest.call(objc.message, [urlClass, objc.cString('fileURLWithPath:isDirectory:'),
+    objc.stringObject(folder), 1]).value;
+  assert.equal(objc.objects.get(folderUrl).path, folder);
+  assert.equal(objc.objects.get(folderUrl).directory, true);
   const manager = guest.call(objc.message, [objc.hostClass('NSFileManager'), objc.cString('defaultManager')]).value;
   assert.equal(guest.call(objc.message, [manager, objc.cString('fileExistsAtPath:'), objc.stringObject(folder)]).value, 1);
+  const marker = objc.stringObject(folder + '/marker');
+  assert.equal((await objc.invoke(manager, 'createFileAtPath:contents:attributes:', marker, 0)).value, 1);
+  assert.equal((await objc.invoke(manager, 'fileExistsAtPath:', marker)).value, 1);
   const support = objc.cString(folder + '/save.dat');
   const supportFile = (await guest.callAsync(open, [support, objc.cString('wb')])).value;
   assert.equal(guest.call(files('_fwrite'), [0x2700, 1, 3, supportFile]).value, 3);
   assert.equal((await guest.callAsync(files('_fclose'), [supportFile])).value, 0);
   const savedFiles = iosResources(undefined, saved).documents;
   assert.deepEqual([...savedFiles.get('__nexia_library/application-support/progress/save.dat')], [9, 3, 7]);
+  assert.equal(savedFiles.get('__nexia_library/application-support/progress/marker').length, 0);
   assert.deepEqual([...savedFiles.get('save.dat')], [9, 3, 7]);
+  const archiver = objc.hostClass('NSKeyedArchiver');
+  const archive = 'archiveRootObject:toFile:';
+  const analytics = objc.stringObject('/Library/Application Support/FlurryFiles/.flurryPropertiesData-fixture.archive');
+  assert.equal((await objc.invoke(archiver, archive, 0, analytics)).value, 0);
+  assert.equal((await objc.invoke(archiver, archive, 0, objc.stringObject(folder + '/game.archive'))).stop, 'missing-service');
 
   const loop = bindIosRunLoop(guest, objc);
   let ticks = 0;

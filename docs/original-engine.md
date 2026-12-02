@@ -94,6 +94,13 @@ The iPhone diagnostic from build `1e5b1f598e73` confirmed IPA import and recorde
 
 The original 66-second intro played to its end in a private iPhone-profile WebKit run. When the browser rejected the blob URL, the media bridge retried with the same audio and video bytes from the local IPA. The game executed GLES2 draw calls and uploaded textures during startup.
 
+The private startup test imports the package, goes offline, and checks that the original intro reaches its end. It requires a H.264/AAC-capable WebKit build and the local Infinity Blade I v1.4.3 IPA.
+
+```sh
+NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
+  NEXIA_TEST_INFINITY_BLADE_IPA=/private/path/Infinity-Blade.ipa npm run test:gameplay
+```
+
 Infinity Blade I remains in the startup check. The original title, combat, input, audio, and save progression require gameplay verification before enabling Play.
 
 ## Feature-complete release gate
