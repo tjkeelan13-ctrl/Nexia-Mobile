@@ -1,7 +1,7 @@
 const ARM = 12;
 const MACH32 = 0xfeedface;
 const FAT32 = 0xcafebabe;
-const MAX_EXECUTABLE = 8 * 1024 * 1024;
+const MAX_EXECUTABLE = 32 * 1024 * 1024;
 const ARM_VARIANTS = [9, 11, 6, 0];
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
@@ -46,6 +46,8 @@ export function parseExecutable(bytes) {
   let categoryList;
   let initializerList;
   let dyld;
+  let mainOffset;
+  let headerSegment;
   let registers;
   let cpsr;
   let offset = 28;
@@ -68,10 +70,12 @@ export function parseExecutable(bytes) {
       regions.push({ address, length, mapped: Boolean(permissions && length) });
       if (permissions && length) {
         requireImage(address >= 0x1000, 'Mach-O segment overlaps the null page');
-        segments.push({
+        const segment = {
           address, length, writable: Boolean(permissions & 2), executable: Boolean(permissions & 4),
           contents: new Uint8Array(view.buffer, view.byteOffset + fileOffset, fileLength),
-        });
+        };
+        segments.push(segment);
+        if (fileOffset === 0 && segment.executable && fileLength >= commandEnd) headerSegment = segment;
         for (let section = offset + 56; section < offset + size; section += 68) {
           const name = new Uint8Array(view.buffer, view.byteOffset + section, 16);
           const sectionName = utf8.decode(name.subarray(0, name.indexOf(0) < 0 ? 16 : name.indexOf(0)));
@@ -93,6 +97,10 @@ export function parseExecutable(bytes) {
         'Invalid ARM thread state');
       registers = Array.from({ length: 16 }, (_, r) => word(offset + 16 + 4 * r));
       cpsr = word(offset + 80);
+    } else if (cmd === 0x80000028) {
+      requireImage(size === 24 && mainOffset === undefined && word(offset + 12) === 0 &&
+        word(offset + 16) === 0 && word(offset + 20) === 0, 'Unsupported Mach-O main entry');
+      mainOffset = word(offset + 8);
     } else if (cmd === 0x21) {
       requireImage(size === 20 && word(offset + 16) === 0, 'The Mach-O executable is encrypted');
     } else if ([0xc, 0x80000018, 0x8000001f, 0x20].includes(cmd)) {
@@ -115,7 +123,16 @@ export function parseExecutable(bytes) {
     }
     offset += size;
   }
-  requireImage(offset === commandEnd && registers, 'Missing ARM thread entry');
+  requireImage(offset === commandEnd, 'Invalid Mach-O load-command table length');
+  const startsAtMain = mainOffset !== undefined;
+  if (startsAtMain) {
+    requireImage(!registers && headerSegment && mainOffset >= commandEnd &&
+      mainOffset < headerSegment.contents.length, 'Invalid Mach-O main entry');
+    registers = Array(16).fill(0);
+    registers[15] = headerSegment.address + mainOffset;
+    cpsr = 0;
+  }
+  requireImage(registers, 'Missing ARM entry');
   segments.sort((a, b) => a.address - b.address);
   requireImage(segments.every((segment, i) => i === 0 ||
     segments[i - 1].address + segments[i - 1].length <= segment.address), 'Overlapping Mach-O segments');
@@ -125,7 +142,7 @@ export function parseExecutable(bytes) {
   'ARM entry is outside its executable segment');
   if (registers[15] & 1) cpsr |= 32;
   registers[15] = entry;
-  return { segments, registers, cpsr, libraries, regions, dyld, classList, categoryList, initializerList };
+  return { segments, registers, cpsr, startsAtMain, libraries, regions, dyld, classList, categoryList, initializerList };
 }
 
 const STOP = ['budget', 'supervisor-call', 'memory-fault', 'undefined-instruction', 'breakpoint'];

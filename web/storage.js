@@ -1,3 +1,5 @@
+import { MAX_LEGACY_ARCHIVE } from './package.js';
+
 const DATABASE = 'nexia-mobile';
 const STORES = ['packages', 'saves', 'settings'];
 
@@ -30,6 +32,15 @@ export async function openStorage() {
   const put = (name, key, value) => run(db, [name], 'readwrite', (tx) => tx.objectStore(name).put(value, key));
   let useByteStorage = false;
 
+  async function removePackageFile(name) {
+    if (!name) return;
+    try {
+      await (await navigator.storage.getDirectory()).removeEntry(name);
+    } catch {
+      // The metadata transaction has already finished. Cleanup is best effort.
+    }
+  }
+
   function withPackageList(tx, change) {
     const packages = tx.objectStore('packages');
     const settings = tx.objectStore('settings');
@@ -47,8 +58,18 @@ export async function openStorage() {
 
   const packageSlot = ({ game = 'cartoon-wars-1', kind }) => `${game}:${kind}`;
 
-  function materialize(record) {
+  async function materialize(record) {
     if (!record) return undefined;
+    if (record.fileName) {
+      const directory = await navigator.storage.getDirectory();
+      try {
+        const handle = await directory.getFileHandle(record.fileName);
+        return { metadata: record.metadata, file: await handle.getFile() };
+      } catch (error) {
+        if (error.name === 'NotFoundError') return undefined;
+        throw error;
+      }
+    }
     useByteStorage ||= !record.file;
     return { metadata: record.metadata, file: record.file ?? new Blob([record.bytes]) };
   }
@@ -56,14 +77,20 @@ export async function openStorage() {
   function putActivePackage(record) {
     const id = record.metadata.id;
     return run(db, ['packages', 'settings'], 'readwrite', (tx) => {
+      const result = {};
       withPackageList(tx, (packages, settings, roster) => {
         const slot = packageSlot(record.metadata);
         const previous = roster.find((entry) => packageSlot(entry) === slot);
-        if (previous && previous.id !== id) packages.delete(previous.id);
+        if (previous) {
+          const replaced = packages.get(previous.id);
+          replaced.onsuccess = () => { result.result = replaced.result?.fileName; };
+          if (previous.id !== id) packages.delete(previous.id);
+        }
         packages.put(record, id);
         settings.put([...roster.filter((entry) => packageSlot(entry) !== slot), record.metadata], 'package-list');
         settings.put(id, 'active-package');
       });
+      return result;
     });
   }
 
@@ -150,9 +177,27 @@ export async function openStorage() {
 
   return {
     async importPackage(metadata, file) {
+      if (file.size > MAX_LEGACY_ARCHIVE) {
+        const directory = await navigator.storage.getDirectory();
+        const fileName = 'package-' + crypto.randomUUID() + '.ipa';
+        let replaced;
+        let stored;
+        try {
+          const handle = await directory.getFileHandle(fileName, { create: true });
+          await file.stream().pipeTo(await handle.createWritable());
+          stored = await handle.getFile();
+          if (stored.size !== file.size) throw new Error('Incomplete package copy');
+          replaced = await putActivePackage({ metadata, fileName });
+        } catch (error) {
+          await removePackageFile(fileName);
+          throw error;
+        }
+        await removePackageFile(replaced);
+        return { metadata, file: stored };
+      }
       if (!useByteStorage) {
         try {
-          await putActivePackage({ metadata, file });
+          await removePackageFile(await putActivePackage({ metadata, file }));
           return;
         } catch (error) {
           if (!['UnknownError', 'DataCloneError'].includes(error.name)) throw error;
@@ -160,7 +205,7 @@ export async function openStorage() {
         }
       }
       const bytes = await file.arrayBuffer();
-      await putActivePackage({ metadata, bytes });
+      await removePackageFile(await putActivePackage({ metadata, bytes }));
     },
     async activePackage() {
       const record = await run(db, ['packages', 'settings'], 'readonly', (tx) => {
@@ -192,8 +237,11 @@ export async function openStorage() {
       return materialize(record);
     },
     async removePackage(id) {
-      await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
+      const removed = await run(db, ['packages', 'settings'], 'readwrite', (tx) => {
+        const result = {};
         withPackageList(tx, (packages, settings, roster, active) => {
+          const entry = packages.get(id);
+          entry.onsuccess = () => { result.result = entry.result?.fileName; };
           packages.delete(id);
           const remaining = roster.filter((entry) => entry.id !== id);
           settings.put(remaining, 'package-list');
@@ -202,7 +250,9 @@ export async function openStorage() {
           if (next) settings.put(next.id, 'active-package');
           else settings.delete('active-package');
         });
+        return result;
       });
+      await removePackageFile(removed);
     },
     saveSlot,
     loadDiagnostics: async () => (await get('settings', 'diagnostics')) ?? [],

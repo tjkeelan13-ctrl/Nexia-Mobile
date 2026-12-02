@@ -1,13 +1,24 @@
+import { parseBundlePlist } from '../probes/browser-cpu/plist.mjs';
+
 const LOCAL = 0x04034b50;
 const CENTRAL = 0x02014b50;
 const END = 0x06054b50;
-const MAX_ARCHIVE = 64 * 1024 * 1024;
+const MIB = 1024 * 1024;
+export const MAX_LEGACY_ARCHIVE = 64 * MIB;
+const MAX_ARCHIVE = 1024 * MIB;
 const MAX_DIRECTORY = 2 * 1024 * 1024;
+const MAX_MEMBER = 8 * MIB;
+const crcTable = Uint32Array.from({ length: 256 }, (_, byte) => {
+  for (let bit = 0; bit < 8; bit++) byte = (byte >>> 1) ^ ((byte & 1) ? 0xedb88320 : 0);
+  return byte;
+});
 const ENGINE = 'lib/armeabi/libgameDSO.so';
 const titles = [
   { game: 'cartoon-wars-1', app: 'Cartoon-Wars', android: 'com.gamevil.cartoonwars.one.global' },
   { game: 'cartoon-wars-2', app: 'CW2', android: 'com.gamevil.cartoonwars.two.global' },
   { game: 'cartoon-wars-blade', app: 'CW_Blade' },
+  { game: 'infinity-blade-1', app: 'SwordGame', bundleId: 'com.chairentertainment.birthright',
+    maxArchive: MAX_ARCHIVE, maxExecutable: 32 * MIB },
 ];
 const bundleRoot = ({ app }) => `Payload/${app}.app/`;
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -180,9 +191,9 @@ function androidManifest(view) {
   throw new PackageError('invalid-archive');
 }
 
-async function iosEngine(file, zip, name) {
+async function iosEngine(file, zip, name, maxExecutable = MAX_MEMBER) {
   const executableSize = zip.entries.get(name).unpacked;
-  requireZip(executableSize <= 8 * 1024 * 1024, 'unsupported-engine');
+  requireZip(executableSize <= maxExecutable, 'unsupported-engine');
   const header = await entryPrefix(file, zip, name, 8);
   let slice = { offset: 0, size: executableSize };
   if (header.getUint32(0, true) !== 0xfeedface) {
@@ -228,13 +239,22 @@ async function iosEngine(file, zip, name) {
   return encrypted;
 }
 
-function iosTitle(zip) {
+async function iosTitle(file, zip) {
   const profiles = titles.filter((title) => zip.entries.has(bundleRoot(title) + 'Info.plist') &&
     zip.entries.has(bundleRoot(title) + title.app));
-  return profiles.length === 1 ? profiles[0] : undefined;
+  if (profiles.length !== 1) return undefined;
+  const title = profiles[0];
+  requireZip(file.size <= (title.maxArchive ?? MAX_LEGACY_ARCHIVE), 'archive-size');
+  if (!title.bundleId) return title;
+  const bytes = await checkedMember(file, zip, bundleRoot(title) + 'Info.plist', 1, 256 * 1024);
+  const info = parseBundlePlist(bytes);
+  if (info.CFBundleIdentifier !== title.bundleId || info.CFBundleExecutable !== title.app) return undefined;
+  const version = info.CFBundleShortVersionString;
+  return { ...title, version: typeof version === 'string' && /^\d+(\.\d+){1,3}$/.test(version) ? version : null };
 }
 
 export function gameName(game) {
+  if (game === 'infinity-blade-1') return 'Infinity Blade I';
   if (game === 'cartoon-wars-blade') return 'Cartoon Wars Blade';
   return game === 'cartoon-wars-2' ? 'Cartoon Wars 2' : 'Cartoon Wars 1';
 }
@@ -244,6 +264,7 @@ export async function inspectPackage(file) {
     requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
     const zip = await directory(file);
     if (zip.entries.has('AndroidManifest.xml') && zip.entries.has('classes.dex') && zip.entries.has(ENGINE)) {
+      requireZip(file.size <= MAX_LEGACY_ARCHIVE, 'archive-size');
       const size = zip.entries.get('AndroidManifest.xml').unpacked;
       requireZip(size <= 256 * 1024);
       const manifest = androidManifest(await entryPrefix(file, zip, 'AndroidManifest.xml', size));
@@ -255,10 +276,11 @@ export async function inspectPackage(file) {
       return { kind: 'apk', game: title.game, architecture: 'ARM32',
         version: /^\d+(\.\d+){1,3}$/.test(manifest.versionName) ? manifest.versionName : null };
     }
-    const title = iosTitle(zip);
+    const title = await iosTitle(file, zip);
     if (title) {
-      const encrypted = await iosEngine(file, zip, bundleRoot(title) + title.app);
-      return { kind: 'ipa', game: title.game, architecture: 'ARM32', version: null, ...(encrypted ? { encrypted } : {}) };
+      const encrypted = await iosEngine(file, zip, bundleRoot(title) + title.app, title.maxExecutable);
+      return { kind: 'ipa', game: title.game, architecture: 'ARM32', version: title.version ?? null,
+        ...(encrypted ? { encrypted } : {}) };
     }
     throw new PackageError('unsupported-package');
   } catch (error) {
@@ -268,20 +290,23 @@ export async function inspectPackage(file) {
 }
 
 export async function fingerprint(file) {
-  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const [{ sha256 }, { bytesToHex }] = await Promise.all([
+    import('@noble/hashes/sha2.js'), import('@noble/hashes/utils.js'),
+  ]);
+  const hash = sha256.create();
+  for (let start = 0; start < file.size; start += MIB) {
+    hash.update(new Uint8Array(await file.slice(start, start + MIB).arrayBuffer()));
+  }
+  return bytesToHex(hash.digest());
 }
 
-async function checkedMember(file, zip, name, minimum = 1) {
+async function checkedMember(file, zip, name, minimum = 1, maximum = MAX_MEMBER) {
   const entry = zip.entries.get(name);
   requireZip(entry, 'unsupported-package');
-  requireZip(entry.unpacked >= minimum && entry.unpacked <= 8 * 1024 * 1024, 'unsupported-engine');
+  requireZip(entry.unpacked >= minimum && entry.unpacked <= maximum, 'unsupported-engine');
   const contents = new Uint8Array((await entryPrefix(file, zip, name, entry.unpacked)).buffer);
   let crc = 0xffffffff;
-  for (const byte of contents) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-  }
+  for (const byte of contents) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
   requireZip((~crc >>> 0) === entry.crc);
   return contents;
 }
@@ -289,7 +314,7 @@ async function checkedMember(file, zip, name, minimum = 1) {
 export async function openIosBundle(file) {
   requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
   const zip = await directory(file);
-  const title = iosTitle(zip);
+  const title = await iosTitle(file, zip);
   requireZip(title, 'unsupported-package');
   const root = bundleRoot(title);
   return {
@@ -300,7 +325,7 @@ export async function openIosBundle(file) {
     read(name, minimum = 1) {
       requireZip(typeof name === 'string' && name.split('/').every((part) =>
         part && part !== '.' && part !== '..' && !part.includes('\\')), 'unsupported-package');
-      return checkedMember(file, zip, root + name, minimum);
+      return checkedMember(file, zip, root + name, minimum, name === title.app ? title.maxExecutable : undefined);
     },
   };
 }
@@ -311,7 +336,7 @@ export async function readIosExecutable(file) {
 }
 
 export async function readAndroidEngine(file) {
-  requireZip(file.size >= 30 && file.size <= MAX_ARCHIVE, 'archive-size');
+  requireZip(file.size >= 30 && file.size <= MAX_LEGACY_ARCHIVE, 'archive-size');
   const zip = await directory(file);
   const metadata = zip.entries.get('AndroidManifest.xml');
   requireZip(metadata && metadata.unpacked <= 256 * 1024, 'unsupported-package');

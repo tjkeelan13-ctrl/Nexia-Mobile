@@ -134,19 +134,21 @@ export async function runLinkedIos(wasm, image, bindServices = () => () => undef
       });
     }
     binding.prepare?.();
-    const report = { relocations, bindings, dependencies: image.libraries.length, completed: 0 };
+    const args = image.startsAtMain ? binding.mainArguments?.() ?? [] : [];
     const list = image.initializerList;
-    for (let index = 0; index < (list?.count ?? 0); index++) {
+    const report = { relocations, bindings, dependencies: image.libraries.length,
+      initializers: list?.count ?? 0, completed: 0 };
+    for (let index = 0; index < report.initializers; index++) {
       const entry = guest.readWord(list.address + index * WORD);
       const pc = (entry & 0xfffffffe) >>> 0;
       const size = (entry & 1) ? 2 : 4;
       if (!image.segments.some((segment) => segment.executable && pc >= segment.address &&
           pc + size <= segment.address + segment.contents.length)) throw new Error('Invalid Mach-O initializer address');
-      const result = await guest.callAsync(entry);
+      const result = await guest.callAsync(entry, args);
       if (result.stop !== 'return') return { ...report, boot: { ...result, phase: 'native-initializer' } };
       report.completed++;
     }
-    const boot = await guest.callAsync(image.registers[15], [], image.cpsr | 0x10, image.registers);
+    const boot = await guest.callAsync(image.registers[15], args, image.cpsr | 0x10, image.registers);
     const launch = boot.service === '_UIApplicationMain' ? await binding.launch?.() : undefined;
     return { ...report, boot, ...(launch && { launch }) };
   } finally {

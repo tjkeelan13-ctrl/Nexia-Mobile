@@ -143,7 +143,7 @@ function stringPlist(properties) {
   return Buffer.concat([Buffer.from('bplist00'), ...records, Buffer.from(offsets), trailer]);
 }
 
-export function linkedIpaFixture({ playable = false } = {}) {
+export function linkedIpaFixture({ playable = false, infinityBlade = false, padding = 0, bundleId } = {}) {
   const bytes = Buffer.alloc(320);
   const word = (offset, value) => bytes.writeUInt32LE(value, offset);
   word(0, 0xfeedface);
@@ -151,7 +151,7 @@ export function linkedIpaFixture({ playable = false } = {}) {
   word(8, 9);
   word(12, 2);
   word(16, 3);
-  word(20, 188);
+  word(20, infinityBlade ? 128 : 188);
   word(28, 1);
   word(32, 56);
   bytes.write('__TEXT', 36);
@@ -160,20 +160,43 @@ export function linkedIpaFixture({ playable = false } = {}) {
   word(64, bytes.length);
   word(68, 5);
   word(72, 5);
-  word(84, 5);
-  word(88, 84);
-  word(92, 1);
-  word(96, 17);
-  word(160, 0x1100);
-  word(168, 0x80000022);
-  word(172, 48);
+  if (infinityBlade) {
+    word(84, 0x80000028); // LC_MAIN with a Thumb entry point
+    word(88, 24);
+    word(92, 257);
+  } else {
+    word(84, 5);
+    word(88, 84);
+    word(92, 1);
+    word(96, 17);
+    word(160, 0x1100);
+  }
+  const dyld = infinityBlade ? 108 : 168;
+  word(dyld, 0x80000022);
+  word(dyld + 4, 48);
   const binding = Buffer.concat([
     Buffer.from([0x40]), Buffer.from('_UIApplicationMain\0'),
     Buffer.from([0x70, 0x88, 0x02, 0x90, 0]),
   ]);
-  word(184, 272);
-  word(188, binding.length);
+  word(dyld + 16, 272);
+  word(dyld + 20, binding.length);
   binding.copy(bytes, 272);
+  if (infinityBlade) {
+    bytes.writeUInt16LE(0x4b01, 256); // ldr r3, [pc, #4]
+    bytes.writeUInt16LE(0x4718, 258); // bx r3
+    const root = 'Payload/SwordGame.app/';
+    const plist = Buffer.from([
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0"><dict>',
+      '<key>CFBundleIdentifier</key><string>' + (bundleId ?? 'com.chairentertainment.birthright') + '</string>',
+      '<key>CFBundleExecutable</key><string>SwordGame</string>',
+      '<key>CFBundleShortVersionString</key><string>1.4.3</string>',
+      '</dict></plist>',
+    ].join('\n'));
+    return makeZip([[root + 'Info.plist', plist], [root + 'SwordGame', bytes],
+      ...(padding ? [[root + 'content.bin', Buffer.alloc(padding)]] : [])], { compress: !padding });
+  }
   word(256, 0xe59fc000); // ldr ip, [pc]
   word(260, 0xe12fff1c); // bx ip
   const files = [

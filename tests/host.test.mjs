@@ -13,7 +13,7 @@ import { runtimeFor } from '../web/runtime.js';
 import { toGameViewport, toViewport } from '../web/touch.js';
 import { drawableScale } from '../web/ios-runtime.js';
 import { layoutIosText } from '../probes/browser-cpu/ios-text.mjs';
-import { apkFixture, ipaFixture, makeZip } from './fixtures.mjs';
+import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
 
 test('first audio activation skips expired intro sounds and starts music at the current position', async (t) => {
   let time = 0;
@@ -142,6 +142,29 @@ test('recognizes an original Blade iOS bundle without treating it as either numb
 test('rejects ZIP archives with duplicate member names', async () => {
   const entry = ['duplicate', Buffer.from('fixture')];
   await assert.rejects(() => inspectPackage(new Blob([makeZip([entry, entry])])), { code: 'invalid-archive' });
+});
+
+test('validates the Infinity Blade bundle identifier and reads the IPA version', async () => {
+  const ipa = new Blob([linkedIpaFixture({ infinityBlade: true })]);
+  assert.deepEqual(await inspectPackage(ipa), {
+    kind: 'ipa', game: 'infinity-blade-1', architecture: 'ARM32', version: '1.4.3',
+  });
+  const other = new Blob([linkedIpaFixture({ infinityBlade: true, bundleId: 'example.sword-game' })]);
+  await assert.rejects(() => inspectPackage(other), { code: 'unsupported-package' });
+});
+
+test('preserves the SHA-256 package ID using bounded reads', async () => {
+  const data = Buffer.alloc(2 * 1024 * 1024 + 1, 49);
+  data[data.length - 1] = 63;
+  const blob = new Blob([data]);
+  const file = {
+    size: blob.size,
+    slice(start, end) {
+      assert.ok(end - start <= 1024 * 1024);
+      return blob.slice(start, end);
+    },
+  };
+  assert.equal(await fingerprint(file), createHash('sha256').update(data).digest('hex'));
 });
 
 test('maps viewport coordinates without stretching and excludes letterbox touch starts', () => {

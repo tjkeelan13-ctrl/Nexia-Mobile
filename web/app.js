@@ -25,11 +25,11 @@ if (installed) {
 }
 
 const messages = {
-  'archive-size': 'Choose an APK or IPA under 64 MB.',
+  'archive-size': 'Cartoon Wars files can be up to 64 MiB. Infinity Blade I IPAs can be up to 1 GiB.',
   'invalid-archive': 'The archive could not be read. Try a fresh copy.',
   'missing-zip-directory': 'The archive is incomplete or missing its ZIP directory.',
   'truncated-ios-executable': 'This IPA cuts off inside the iOS executable. A complete copy is required.',
-  'unsupported-package': 'This file does not match the supported Cartoon Wars package layouts.',
+  'unsupported-package': 'This file does not match a supported game package.',
   'unsupported-engine': 'The file contains an unexpected executable format.',
 };
 
@@ -158,6 +158,7 @@ picker.addEventListener('change', async () => {
   if (!file || busy || !storage) return;
   busy = true;
   render();
+  element('package-status').textContent = 'Reading game file…';
   const feedback = element('import-error');
   feedback.textContent = '';
   try {
@@ -166,8 +167,8 @@ picker.addEventListener('change', async () => {
     if (active?.metadata.id !== metadata.id) {
       active = await storage.selectPackage(metadata.id) ?? active;
       if (active?.metadata.id !== metadata.id) {
-        await storage.importPackage(metadata, file);
-        active = { metadata, file };
+        element('package-status').textContent = 'Saving game file on this device…';
+        active = await storage.importPackage(metadata, file) ?? { metadata, file };
         diagnostics.add('package-imported');
         if (metadata.encrypted) diagnostics.add('encrypted-ios-executable');
       }

@@ -27,8 +27,19 @@ if (sourceFiles.some((entry) => !entry.isFile() || !assets.includes(entry.name))
 }
 const source = new Map();
 for (const name of assets) source.set(name, await readFile(new URL(name, web), name.endsWith('.png') ? undefined : 'utf8'));
-const iconAndSaveModules = ['guest.mjs', 'ios-png.mjs', 'save-data.mjs'];
+const iconAndSaveModules = ['guest.mjs', 'ios-png.mjs', 'plist.mjs', 'save-data.mjs'];
 for (const name of iconAndSaveModules) source.set('engine/' + name, await readFile(new URL(name, probe), 'utf8'));
+const hashes = new URL('../node_modules/@noble/hashes/', import.meta.url);
+const hashLicense = await readFile(new URL('LICENSE', hashes), 'utf8');
+for (const name of ['sha2', '_md', '_u64', 'utils']) {
+  const module = await readFile(new URL(`${name}.js`, hashes), 'utf8');
+  source.set(`engine/${name.replace(/^_/, '')}.mjs`, `/*\n${hashLicense}\n*/\n` +
+    module.replace(/from "\.\/_?(\w+)\.js"/g, 'from "./$1.mjs"'));
+}
+source.set('package.js', source.get('package.js')
+  .replace('@noble/hashes/sha2.js', './engine/sha2.mjs')
+  .replace('@noble/hashes/utils.js', './engine/utils.mjs')
+  .replace('../probes/browser-cpu/plist.mjs', './engine/plist.mjs'));
 if (process.env.NEXIA_ENGINE_WASM_FILE) {
   const runtime = await readFile(process.env.NEXIA_ENGINE_WASM_FILE);
   if (!WebAssembly.validate(runtime)) throw new Error('Invalid WebAssembly CPU module');

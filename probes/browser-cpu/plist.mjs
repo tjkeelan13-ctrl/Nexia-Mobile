@@ -2,7 +2,90 @@ const ascii = new TextDecoder('utf-8', { fatal: true });
 const utf16 = new TextDecoder('utf-16be', { fatal: true });
 const MAX_OBJECTS = 16384;
 
+function parseXmlPlist(bytes) {
+  const xml = ascii.decode(bytes);
+  let cursor = 0;
+  let objects = 0;
+  function take(pattern) {
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(xml);
+    if (match) cursor = pattern.lastIndex;
+    return match;
+  }
+  function requireXml(condition) {
+    if (!condition) throw new Error('Invalid XML property list');
+  }
+  function whitespace() {
+    take(/(?:\s|<!--[\s\S]*?-->)*/y);
+  }
+  const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  function readText(tag) {
+    const text = take(/[^<]*/y)[0];
+    requireXml(xml.startsWith('</' + tag + '>', cursor));
+    cursor += tag.length + 3;
+    return text.replace(/&(?:([a-z]+)|#([0-9]+)|#x([\da-fA-F]+));|&/g, (_, named, decimal, hex) => {
+      if (Object.hasOwn(entities, named)) return entities[named];
+      const code = decimal ? Number(decimal) : Number.parseInt(hex, 16);
+      requireXml(code === 9 || code === 10 || code === 13 ||
+        (code >= 32 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)));
+      return String.fromCodePoint(code);
+    });
+  }
+  function value(depth) {
+    whitespace();
+    const start = take(/<(dict|array|string|integer|real|data|date|true|false)\s*(\/?)>/y);
+    requireXml(start && depth < 64 && ++objects <= MAX_OBJECTS);
+    const [, tag, empty] = start;
+    if (tag === 'true' || tag === 'false') {
+      requireXml(empty);
+      return tag === 'true';
+    }
+    if (tag === 'array' || tag === 'dict') {
+      const result = tag === 'array' ? [] : Object.create(null);
+      if (empty) return result;
+      const close = tag === 'array' ? /<\/array>/y : /<\/dict>/y;
+      whitespace();
+      while (!take(close)) {
+        if (tag === 'array') result.push(value(depth + 1));
+        else {
+          requireXml(take(/<key>/y));
+          const key = readText('key');
+          requireXml(!Object.hasOwn(result, key));
+          result[key] = value(depth + 1);
+        }
+        whitespace();
+      }
+      return result;
+    }
+    const text = empty ? '' : readText(tag);
+    if (tag === 'data') return Uint8Array.from(atob(text), (character) => character.charCodeAt(0));
+    if (tag === 'integer' || tag === 'real') {
+      const number = Number(text.trim());
+      requireXml(text.trim() && (tag === 'integer' ? Number.isSafeInteger(number) : Number.isFinite(number)));
+      return number;
+    }
+    return text;
+  }
+
+  whitespace();
+  take(/<\?xml\s+[^<>?]*\?>/y);
+  whitespace();
+  // Accept a declaration for Apple's plist format without processing external entities.
+  take(/<!DOCTYPE\s+plist\s+(?:PUBLIC\s+"[^"<>]*"\s+|SYSTEM\s+)"[^"<>]*"\s*>/y);
+  whitespace();
+  requireXml(take(/<plist(?:\s+version="1\.0")?\s*>/y));
+  whitespace();
+  requireXml(xml.startsWith('<dict', cursor));
+  const result = value(0);
+  whitespace();
+  requireXml(take(/<\/plist>/y));
+  whitespace();
+  requireXml(cursor === xml.length);
+  return result;
+}
+
 export function parseBundlePlist(bytes) {
+  if (ascii.decode(bytes.subarray(0, 8)) !== 'bplist00') return parseXmlPlist(bytes);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   function check(ok) {
     if (!ok) throw new Error('Invalid binary property list');
@@ -15,7 +98,7 @@ export function parseBundlePlist(bytes) {
     return result;
   }
   const trailer = bytes.length - 32;
-  check(trailer >= 8 && ascii.decode(bytes.subarray(0, 8)) === 'bplist00');
+  check(trailer >= 8);
   const offsetSize = bytes[trailer + 6];
   const referenceSize = bytes[trailer + 7];
   const count = uint(trailer + 8, 8, bytes.length);

@@ -16,7 +16,8 @@ self.onmessage = async ({ data: { kind, file } }) => {
       else if (result.launch?.graphics) code = 'engine-ios-graphics';
       else if (result.launch?.phase === 'nib-initialization') code = 'engine-ios-nib';
       else if (result.boot.service === '_UIApplicationMain') code = 'engine-ios-uikit';
-      const engine = result.launch ?? { phase: 'entry', ...result.boot };
+      const { boot, launch, ...loader } = result;
+      const engine = { ...loader, ...(launch ?? { phase: 'entry', ...boot }) };
       self.postMessage({ code, engine });
     } else if (kind === 'apk') {
       const { elf, dex } = await readAndroidEngine(file);

@@ -29,7 +29,8 @@ function oldLauncherWorker(source) {
   `;
 }
 
-export async function withLauncher(t, execute, { landscape = false, standalone = false, observe, previousBladeBuild = false } = {}) {
+export async function withLauncher(t, execute, { landscape = false, standalone = false, observe, previousBladeBuild = false,
+  storageDirectory } = {}) {
   let newBuild = false;
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
@@ -58,11 +59,14 @@ export async function withLauncher(t, execute, { landscape = false, standalone =
   t.after(() => { server.close(); server.closeAllConnections(); });
   const browserType = process.env.NEXIA_BROWSER === 'webkit' ? webkit : chromium;
   const executablePath = browserType === chromium ? process.env.NEXIA_CHROMIUM_PATH : undefined;
-  const browser = await browserType.launch({ executablePath });
-  t.after(() => browser.close());
+  const browser = storageDirectory ? null : await browserType.launch({ executablePath });
+  if (browser) t.after(() => browser.close());
   const profile = landscape ? 'iPhone 15 landscape' : 'iPhone 15';
   async function openContext() {
-    const context = await browser.newContext({ ...devices[profile], defaultBrowserType: browserType.name() });
+    const options = { ...devices[profile], defaultBrowserType: browserType.name() };
+    const context = browser ? await browser.newContext(options)
+      : await browserType.launchPersistentContext(storageDirectory, { ...options, executablePath });
+    if (!browser) t.after(() => context.close());
     if (standalone) await context.addInitScript(() => Object.defineProperty(navigator, 'standalone', { value: true }));
     if (observe) await context.addInitScript(observe);
     context.setDefaultTimeout(5000);

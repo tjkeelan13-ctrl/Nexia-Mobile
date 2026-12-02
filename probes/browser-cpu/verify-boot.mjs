@@ -48,6 +48,11 @@ export async function verifyBoot(wasm) {
   const ios = await runLinkedIos(wasm, image, bindIosBootstrap);
   assert.equal(ios.bindings, 1);
   assert.equal(ios.boot.service, '_UIApplicationMain');
+  const mainImage = parseExecutable(await readIosExecutable(new Blob([linkedIpaFixture({ infinityBlade: true })])));
+  assert.equal(mainImage.startsAtMain, true);
+  assert.equal(mainImage.cpsr & 32, 32);
+  const main = await runLinkedIos(wasm, mainImage, bindIosBootstrap);
+  assert.equal(main.boot.service, '_UIApplicationMain');
 
   const addresses = [];
   const backwards = Uint8Array.from([0x40, 97, 0, 0x70, 4, 0x90, 0x80,

@@ -8,6 +8,7 @@ const CAPACITY = 4 * 1024 * 1024;
 const MD5_CONSTANTS = Int32Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000));
 const MD5_SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 const floatingWords = new DataView(new ArrayBuffer(8));
+const STATIC_MUTEX_TYPES = new Map([[0x32aaaba7, 0], [0x32aaaba1, 1], [0x32aaaba2, 2]]);
 
 function doubleFromWords(low, high) {
   floatingWords.setUint32(0, low, true);
@@ -49,7 +50,34 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
   let randomSeed = 1;
   let errno;
   let terminate = 0;
+  let mainThread;
   const signalActions = new Map();
+  const mutexAttributes = new Map();
+  const mutexes = new Map();
+  const threadValues = new Map();
+
+  function mutex(address) {
+    if (!address) return;
+    const current = mutexes.get(address);
+    if (current) return current;
+    const type = STATIC_MUTEX_TYPES.get(guest.readWord(address));
+    if (type === undefined) return;
+    const lock = { type, depth: 0 };
+    mutexes.set(address, lock);
+    return lock;
+  }
+
+  function lockMutex(address, tryOnly) {
+    const lock = mutex(address);
+    if (!lock) return 22; // EINVAL
+    if (lock.depth && lock.type !== 2) {
+      if (tryOnly) return 16; // EBUSY
+      if (lock.type === 1) return 11; // EDEADLK
+      throw new MissingGuestService('iOS mutex wait');
+    }
+    lock.depth++;
+    return 0;
+  }
 
   function allocate(request) {
     if (!Number.isSafeInteger(request) || request > heapCapacity) {
@@ -219,6 +247,77 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       return seconds;
     },
     ___error: () => errno ??= allocate(4),
+    _sysconf([name]) {
+      if (name === 29) return 4096; // _SC_PAGESIZE for the ARMv7 guest
+      throw new MissingGuestService('_sysconf');
+    },
+    _mmap([, size]) {
+      throw new MissingGuestService('_mmap', { allocationBytes: size });
+    },
+    _pthread_self: () => mainThread ??= staticAllocate(4),
+    _pthread_equal: ([a, b]) => Number(a === b),
+    _pthread_main_np: () => 1,
+    _pthread_mach_thread_np: ([thread]) => thread && thread === mainThread ? 1 : 0,
+    _mach_thread_self: () => 1,
+    _pthread_key_create([output]) {
+      if (!output) return 22;
+      if (threadValues.size === 512) return 35; // EAGAIN
+      let key = 0;
+      while (threadValues.has(key)) key++;
+      guest.writeWord(output, key);
+      threadValues.set(key, 0);
+      return 0;
+    },
+    _pthread_key_delete: ([key]) => threadValues.delete(key) ? 0 : 22,
+    _pthread_getspecific: ([key]) => threadValues.get(key) ?? 0,
+    _pthread_setspecific([key, value]) {
+      if (!threadValues.has(key)) return 22;
+      threadValues.set(key, value);
+      return 0;
+    },
+    _mach_absolute_time: () => int64Result(BigInt(Math.floor(performance.now() * 1e6))),
+    _mach_timebase_info([info]) {
+      if (!info) return 4; // KERN_INVALID_ARGUMENT
+      guest.writeWord(info, 1);
+      guest.writeWord(info + 4, 1);
+      return 0;
+    },
+    _pthread_mutexattr_init([address]) {
+      if (!address) return 22;
+      guest.bytes(address, 4);
+      mutexAttributes.set(address, 0);
+      return 0;
+    },
+    _pthread_mutexattr_settype([address, type]) {
+      if (type > 2 || !mutexAttributes.has(address)) return 22;
+      mutexAttributes.set(address, type);
+      return 0;
+    },
+    _pthread_mutexattr_destroy: ([address]) => mutexAttributes.delete(address) ? 0 : 22,
+    _pthread_mutex_init([address, attributes]) {
+      const type = attributes ? mutexAttributes.get(attributes) : 0;
+      if (!address || type === undefined) return 22;
+      guest.bytes(address, 4);
+      mutexes.set(address, { type, depth: 0 });
+      return 0;
+    },
+    _pthread_mutex_lock: ([address]) => lockMutex(address, false),
+    _pthread_mutex_trylock: ([address]) => lockMutex(address, true),
+    _pthread_mutex_unlock([address]) {
+      const lock = mutex(address);
+      if (!lock) return 22;
+      if (!lock.depth) return 1; // EPERM
+      lock.depth--;
+      return 0;
+    },
+    _pthread_mutex_destroy([address]) {
+      const lock = mutex(address);
+      if (!lock) return 22;
+      if (lock.depth) return 16;
+      guest.writeWord(address, 0);
+      mutexes.delete(address);
+      return 0;
+    },
     _sigaction([number, action, previous]) {
       if (number < 1 || number > 31 || number === 9 || number === 17) {
         errno ??= allocate(4);
@@ -348,6 +447,14 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     },
     ___divsi3: ([a, b]) => Math.trunc((a | 0) / (b | 0)),
     ___modsi3: ([a, b]) => (a | 0) % (b | 0),
+    ___floatdidf: ([low, high]) => doubleResult((high | 0) * 0x100000000 + low),
+    ___floatundidf: ([low, high]) => doubleResult(high * 0x100000000 + low),
+    _wcslen([address]) {
+      for (let length = 0; length < 16384; length++) {
+        if (guest.readWord(address + 4 * length) === 0) return length;
+      }
+      throw new MissingGuestService('iOS wide string capacity');
+    },
     ___fixdfdi([low, high]) {
       const value = doubleFromWords(low, high);
       if (!Number.isFinite(value) || Math.abs(value) >= 2 ** 63) {

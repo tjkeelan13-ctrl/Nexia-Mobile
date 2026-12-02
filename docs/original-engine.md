@@ -86,6 +86,12 @@ NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
   NEXIA_TEST_BLADE_IPA=/private/path/Cartoon-Wars-Blade.ipa npm run test:gameplay
 ```
 
+## Infinity Blade I startup check
+
+The launcher recognizes the Infinity Blade I bundle identifier and accepts its IPA up to 1 GiB. Large archives are stored in the browser's private file system, linked to IndexedDB metadata by the same SHA-256 package ID used for smaller archives. A private test of v1.4.3 build 7982.136 imported the full 593,961,856-byte IPA and reopened it offline in a persistent iPhone-profile WebKit context.
+
+The startup check loads the unencrypted ARMv7 executable, applies its Mach-O bindings, and runs six of 64 native initializers before the engine requests a 64 KiB anonymous mapping through `mmap`. The diagnostic export records the caller, phase, and requested size. The game has yet to reach UIKit or playable state and has yet to be tested on a physical iPhone.
+
 ## Feature-complete release gate
 
 - Boot the original binary through the complete introductory sequence and original menus in the fullscreen landscape Home Screen app on a physical ARM64 iPhone running iOS 27.0.1. Verify both landscape directions, safe areas, and rotation during play.

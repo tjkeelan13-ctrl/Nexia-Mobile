@@ -336,7 +336,7 @@ index 3f8f4cf..d4a46de 100644
          let rt = ((insn >> 12) & 0xf) as usize;
          let l = (insn >> 20) & 1 != 0;
 diff --git a/src/interpreter/vfp.rs b/src/interpreter/vfp.rs
-index 6482e6d..bac1fda 100644
+index 6482e6d..7805611 100644
 --- a/src/interpreter/vfp.rs
 +++ b/src/interpreter/vfp.rs
 @@ -21,7 +21,7 @@
@@ -366,7 +366,120 @@ index 6482e6d..bac1fda 100644
          let next = pc.wrapping_add(4);
          let p = (insn >> 24) & 1;
          let u = (insn >> 23) & 1;
-@@ -717,7 +717,7 @@ impl InterpreterCpu {
+@@ -437,6 +437,27 @@ impl InterpreterCpu {
+     /// VFP 8/16/32-bit transfer between core and FP registers (bits[27:24]==1110,
+     /// bit4==1): VMOV core↔single, VMSR/VMRS (system regs), VMOV.32 core↔scalar.
+     fn vfp_xfer(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++        // VDUP transfers the low 8, 16, or 32 bits of a core register to
++        // every lane of a D or Q register.
++        if insn & 0x0f90_0f5f == 0x0e80_0b10 {
++            let q = (insn >> 21) & 1;
++            let size = ((insn >> 22) & 1) * 2 + ((insn >> 5) & 1);
++            let rt = ((insn >> 12) & 0xf) as usize;
++            let rd = (((insn >> 7) & 1) << 4 | (insn >> 16) & 0xf) as usize;
++            if size == 3 || rt == 15 || (q == 1 && rd & 1 != 0) {
++                return None;
++            }
++            let bits = 32 >> size;
++            let mask = (1u64 << bits) - 1;
++            let repeated = (u64::from(self.get_reg(rt)) & mask) * (u64::MAX / mask);
++            self.set_dreg(rd, repeated);
++            if q == 1 {
++                self.set_dreg(rd + 1, repeated);
++            }
++            self.regs[15] = pc.wrapping_add(4);
++            return Some(CpuState::Normal);
++        }
++
+         let next = pc.wrapping_add(4);
+         let l = (insn >> 20) & 1; // 1 = to core (read), 0 = from core (write)
+         let rt = ((insn >> 12) & 0xf) as usize;
+@@ -572,12 +593,84 @@ impl InterpreterCpu {
+         let rd = (((insn >> 22) & 1) << 4 | (insn >> 12) & 0xf) as usize; // (D:Vd)
+         let rn = (((insn >> 7) & 1) << 4 | (insn >> 16) & 0xf) as usize; // (N:Vn)
+         let rm = (((insn >> 5) & 1) << 4 | insn & 0xf) as usize; // (M:Vm)
++        let mul_lanes = |a: u64, b: u64, bits: u32, acc: u64, subtract: bool| {
++            let mask = (1u64 << bits) - 1;
++            let mut result = 0;
++            for shift in (0..64).step_by(bits as usize) {
++                let product = ((a >> shift) & mask).wrapping_mul((b >> shift) & mask);
++                let accumulator = (acc >> shift) & mask;
++                let lane = if subtract { accumulator.wrapping_sub(product) } else { accumulator.wrapping_add(product) };
++                result |= (lane & mask) << shift;
++            }
++            result
++        };
++
++        // VEXT extracts a byte window from the two input vectors. Read both
++        // vectors before writing because the destination can alias either one.
++        if u == 0 && insn & 0x00b0_0010 == 0x00b0_0000 {
++            let shift = ((insn >> 8) & 0xf) * 8;
++            let left = self.get_dreg(rn) as u128;
++            let right = self.get_dreg(rm) as u128;
++            if q == 0 {
++                if shift >= 64 { return None; }
++                self.set_dreg(rd, ((left | (right << 64)) >> shift) as u64);
++            } else {
++                if (rd | rn | rm) & 1 != 0 { return None; }
++                let left = left | ((self.get_dreg(rn + 1) as u128) << 64);
++                let right = right | ((self.get_dreg(rm + 1) as u128) << 64);
++                let result = if shift == 0 { left } else { (left >> shift) | (right << (128 - shift)) };
++                self.set_dreg(rd, result as u64);
++                self.set_dreg(rd + 1, (result >> 64) as u64);
++            }
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
++
++        // Integer VMUL by scalar. Here the Q bit is in the prefix, and M
++        // selects the lane of the scalar source instead of extending Vm.
++        let size = (insn >> 20) & 3;
++        if insn & 0x0080_0f50 == 0x0080_0840 && (size == 1 || size == 2) {
++            if u == 1 && (rd | rn) & 1 != 0 {
++                return None;
++            }
++            let vm = (insn & 0xf) as usize;
++            let m = (insn >> 5) & 1;
++            let (scalar_reg, lane) = if size == 1 {
++                (vm & 7, (m << 1) | (vm >> 3) as u32)
++            } else {
++                (vm, m)
++            };
++            let bits = 8 << size;
++            let mask = (1u64 << bits) - 1;
++            let scalar = (self.get_dreg(scalar_reg) >> (lane * bits)) & mask;
++            let repeated = scalar * (u64::MAX / mask);
++            for k in 0..=u as usize {
++                let a = self.get_dreg(rn + k);
++                self.set_dreg(rd + k, mul_lanes(a, repeated, bits, 0, false));
++            }
++            self.regs[15] = next;
++            return Some(CpuState::Normal);
++        }
+
+         // ---- 3-register same length, F32 (bit23==0, B=1101/1111) ----
+         if (insn >> 23) & 1 == 0 {
+             let b = (insn >> 8) & 0xf;
+             let bit21 = (insn >> 21) & 1;
+             let bit4 = (insn >> 4) & 1;
++            // VMUL.I (bit4=1, U=0) and VMLA/VMLS.I (bit4=0, U selects subtract).
++            if b == 9 && (bit4 == 0 || u == 0) && size < 3 {
++                if q == 1 && (rd | rn | rm) & 1 != 0 {
++                    return None;
++                }
++                for k in 0..=q as usize {
++                    let a = self.get_dreg(rn + k);
++                    let b = self.get_dreg(rm + k);
++                    let acc = if bit4 == 0 { self.get_dreg(rd + k) } else { 0 };
++                    self.set_dreg(rd + k, mul_lanes(a, b, 8 << size, acc, u == 1));
++                }
++                self.regs[15] = next;
++                return Some(CpuState::Normal);
++            }
+             let fp_op: Option<fn(f32, f32) -> f32> = match (b, bit4, u, bit21) {
+                 (0b1101, 0, 0, 0) => Some(|a, b| a + b), // VADD.F32
+                 (0b1101, 0, 0, 1) => Some(|a, b| a - b), // VSUB.F32
+@@ -717,7 +810,7 @@ impl InterpreterCpu {
      /// (the {dN} / {dN-dM} register-list forms the game uses for f32 vectors).
      /// Encoding (A7.7): 1111 0100 0D L0 Rn Vd type sz align Rm, type∈{0111,1010,
      /// 0110,0010} = 1/2/3/4 registers.

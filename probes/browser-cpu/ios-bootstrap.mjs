@@ -77,6 +77,13 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   return {
     close: graphics.close,
     prepare: objc.loadClasses,
+    mainArguments() {
+      const argv = objc.allocate(20);
+      const path = resources?.executablePath ?? '';
+      guest.writeWord(argv, objc.cString(path));
+      guest.writeWord(argv + 12, objc.cString('executable_path=' + path));
+      return [1, argv, argv + 8, argv + 12];
+    },
     resolve(name) {
       if (name === '___stack_chk_guard') return canary;
       if (name === '_dladdr') return guest.hostFunction(name, ([address, info]) => {

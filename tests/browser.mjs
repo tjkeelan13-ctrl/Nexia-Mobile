@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
 
@@ -20,7 +22,7 @@ test('opens an unrestricted file picker and validates files after selection', as
       mimeType: 'application/octet-stream',
       buffer: makeZip([['notes.txt', Buffer.from('unrelated file')]]),
     });
-    await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars package layouts/).waitFor();
+    await page.getByRole('alert').getByText(/does not match a supported game package/).waitFor();
     await page.getByText('Choose a game file to check compatibility.').waitFor();
 
     await picker.setInputFiles({ name: 'game.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture() });
@@ -36,7 +38,7 @@ test('updates a cached pre-Blade launcher without closing its tabs or losing the
     const blade = { name: 'Blade.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture({ app: 'CW_Blade' }) };
     await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
     await picker.setInputFiles(blade);
-    await page.getByRole('alert').getByText(/does not match the supported Cartoon Wars package layouts/).waitFor();
+    await page.getByRole('alert').getByText(/does not match a supported game package/).waitFor();
     await picker.setInputFiles({ name: 'one.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture() });
     await page.getByText('IPA · ARM32 · Stored on this device', { exact: true }).waitFor();
 
@@ -105,6 +107,25 @@ test('detects imports on one launcher and restores the last import offline witho
     await page.getByRole('button', { name: 'Remove file' }).click();
     await heading('Cartoon Wars 2').waitFor();
   });
+});
+
+test('stores an Infinity Blade IPA above the legacy limit and restores it offline', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'nexia-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ipa = join(directory, 'synthetic.ipa');
+  await writeFile(ipa, linkedIpaFixture({ infinityBlade: true, padding: 64 * 1024 * 1024 }));
+  await withLauncher(t, async ({ context, page }) => {
+    await page.locator('#import-file').setInputFiles(ipa);
+    await page.getByRole('heading', { name: 'Infinity Blade I' }).waitFor({ timeout: 15000 });
+    const status = page.getByText('IPA 1.4.3 · ARM32 · Stored on this device');
+    await status.waitFor();
+    assert.equal(await page.locator('#play').isVisible(), false);
+    await page.getByText('The Nexia launcher is available offline.').waitFor();
+    await context.setOffline(true);
+    await page.reload();
+    await status.waitFor();
+    await page.getByRole('heading', { name: 'Infinity Blade I' }).waitFor();
+  }, { storageDirectory: join(directory, 'profile') });
 });
 
 test('requests fullscreen landscape for the Home Screen app', async (t) => {
