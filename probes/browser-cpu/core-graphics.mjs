@@ -149,6 +149,7 @@ export function bindCoreGraphics(guest, objc, resources) {
       tiled: BATTLE_TILES.has(path) });
     const object = objc.objects.get(receiver);
     object.image = image;
+    object.decodedImage = decoded;
     object.scale = scale;
     object.imageSize = [decoded.width / scale, decoded.height / scale].map(wordFromFloat);
     object.dispose = () => {
@@ -195,7 +196,9 @@ export function bindCoreGraphics(guest, objc, resources) {
   }
   objc.on('UIImageView', '-initWithImage:', (receiver, image) => {
     const size = objc.objects.get(image)?.imageSize ?? [0, 0];
-    objc.objects.get(receiver).bounds = [0, 0, ...size];
+    const view = objc.objects.get(receiver);
+    view.bounds = [0, 0, ...size];
+    view.interaction ??= false;
     setViewImage(receiver, image);
     return receiver;
   });

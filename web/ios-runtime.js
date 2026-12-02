@@ -5,6 +5,7 @@ const playableBuilds = {
   'cartoon-wars-1': { id: 'Cartoon-Wars', build: '1.1.4' },
   'cartoon-wars-2': { id: 'CW2', build: '111' },
   'cartoon-wars-blade': { id: 'com.gamevil.cartoonwarsblade', build: '1.0.1' },
+  'infinity-blade-1': { id: 'com.chairentertainment.birthright', build: '7982.136' },
 };
 
 export function drawableScale(viewport, pixelRatio) {
@@ -18,8 +19,9 @@ export async function isPlayableIpa(file) {
     const bundle = await openIosBundle(file);
     const info = parseBundlePlist(await bundle.read('Info.plist'));
     const playable = playableBuilds[bundle.game];
-    return info.CFBundleIdentifier === playable?.id && String(info.CFBundleVersion) === playable?.build &&
-      info.NSMainNibFile === 'MainWindow' && bundle.has('MainWindow.nib');
+    if (info.CFBundleIdentifier !== playable?.id || String(info.CFBundleVersion) !== playable?.build) return false;
+    if (bundle.game === 'infinity-blade-1') return bundle.has('Start.png') && bundle.has('CookedIPhone/SwordGame.xxx');
+    return info.NSMainNibFile === 'MainWindow' && bundle.has('MainWindow.nib');
   } catch {
     return false;
   }
@@ -36,6 +38,7 @@ export const iosRuntime = {
     }
   },
   async start({ canvas, packageFile, saves, presentAlert, presentLink, onStop, onEnd, gameAudio, audioFailed, signal }) {
+    canvas.removeAttribute('data-native-landscape');
     const stop = new AbortController();
     const closeFromHost = () => stop.abort();
     signal?.addEventListener('abort', closeFromHost, { once: true });
@@ -49,6 +52,29 @@ export const iosRuntime = {
     let background = false;
     let pendingVisibility;
     let logicalSize;
+    let idleTimerDisabled = false;
+    let wakeLock;
+    let requestedWakeLock = false;
+    const shouldKeepScreenAwake = () => idleTimerDisabled && !background && !hostPaused && !stop.signal.aborted;
+    async function updateWakeLock() {
+      if (!shouldKeepScreenAwake()) {
+        const held = wakeLock;
+        wakeLock = undefined;
+        await held?.release().catch(() => {});
+        return;
+      }
+      if (requestedWakeLock || (wakeLock && !wakeLock.released) || !window.navigator.wakeLock) return;
+      requestedWakeLock = true;
+      try {
+        const granted = await window.navigator.wakeLock.request('screen');
+        if (shouldKeepScreenAwake()) wakeLock = granted;
+        else await granted.release();
+      } catch {
+        // Browser or power settings can deny a screen wake lock.
+      } finally {
+        requestedWakeLock = false;
+      }
+    }
     function updateAudio() {
       if (background || hostPaused) gameAudio?.suspend();
       else gameAudio?.resume();
@@ -61,8 +87,10 @@ export const iosRuntime = {
       }
       if (hidden) void saves.flush();
       updateAudio();
+      void updateWakeLock();
     }
     const events = { signal: stop.signal };
+    stop.signal.addEventListener('abort', updateWakeLock, { once: true });
     document.addEventListener('visibilitychange', onVisibility, events);
     window.addEventListener('pagehide', () => {
       pageSuspended = true;
@@ -86,10 +114,11 @@ export const iosRuntime = {
     const onAbort = () => rejectFrame(new Error('Game closed'));
     stop.signal.addEventListener('abort', onAbort, { once: true });
     if (stop.signal.aborted) onAbort();
-    const timeout = setTimeout(() => {
+    function abortStartup() {
       rejectFrame(new Error('Game startup timed out'));
       stop.abort();
-    }, 30000);
+    }
+    let timeout = setTimeout(abortStartup, 30000);
 
     const execution = (async () => {
       try {
@@ -102,6 +131,12 @@ export const iosRuntime = {
           }).then((bytes) => WebAssembly.instantiate(bytes)),
         ]);
         if (stop.signal.aborted) return;
+        const infinityBlade = bundle.game === 'infinity-blade-1';
+        if (infinityBlade) {
+          // The original intro and Unreal package loading precede the first interactive frame.
+          clearTimeout(timeout);
+          timeout = setTimeout(abortStartup, 420000);
+        }
         const report = await runIosBundle(wasm.instance.exports, bundle, {
           saves, audio: gameAudio, signal: stop.signal, paused: () => background || hostPaused,
           visibility() {
@@ -109,14 +144,19 @@ export const iosRuntime = {
             pendingVisibility = undefined;
             return next;
           },
+          setIdleTimerDisabled(disabled) {
+            idleTimerDisabled = disabled;
+            void updateWakeLock();
+          },
           presentAlert, presentLink,
           input: () => pending.splice(0, 32),
           graphics: {
             canvas,
-            scale: drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
+            scale: infinityBlade ? 1 : drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
             onFrame(size) {
               logicalSize = size;
               if (ready) return;
+              canvas.toggleAttribute('data-native-landscape', size.width > size.height);
               ready = true;
               resolveFrame();
             },
@@ -152,11 +192,12 @@ export const iosRuntime = {
     }
 
     return {
-      rotation: 'left',
+      rotation: logicalSize.width > logicalSize.height ? undefined : 'left',
       dimensions: () => logicalSize,
       pause(paused) {
         hostPaused = paused;
         updateAudio();
+        void updateWakeLock();
       },
       touch(event) {
         if (stop.signal.aborted) return;

@@ -1,4 +1,4 @@
-import { dispatchGuest, doubleResult, MissingGuestService } from './guest.mjs';
+import { dispatchGuest, doubleResult, int64Result, MissingGuestService } from './guest.mjs';
 
 const HEAP = 0x71000000;
 const HEAP_SIZE = 512 * 1024;
@@ -28,17 +28,20 @@ const parents = new Map([
   ['NSSet', 'NSObject'], ['UIEvent', 'NSObject'], ['UITouch', 'NSObject'],
   ['NSMutableSet', 'NSSet'],
   ['UIAccelerometer', 'NSObject'], ['UIDevice', 'NSObject'], ['UIAlertView', 'NSObject'],
+  ['CMMotionManager', 'NSObject'],
   ['NSError', 'NSObject'], ['GKLocalPlayer', 'NSObject'], ['GKScore', 'NSObject'], ['CTTelephonyNetworkInfo', 'NSObject'],
+  ['GKAchievement', 'NSObject'], ['GKAchievementDescription', 'NSObject'],
   ['SKPaymentQueue', 'NSObject'], ['SKRequest', 'NSObject'],
   ['SKProductsRequest', 'SKRequest'],
 ]);
 
-export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {}) {
+export function createObjc(guest, image, { referenceDateOffset = () => 0, nativeAutoreleasePools = true } = {}) {
   guest.map(HEAP, HEAP_SIZE, true);
   let next = HEAP;
   const objects = new Map();
   const reusable = new Map();
-  let autoreleased = [];
+  const autoreleased = new Map();
+  const autoreleasePools = new Map();
   const classes = new Map();
   const classNames = new Map();
   const selectors = new Map();
@@ -47,6 +50,7 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   const handlers = new Map();
   const structures = new Map();
   const dispatchCache = new Map();
+  const initializedClasses = new Set();
   const categoryMethods = new Map();
   const hostImplementations = new Map();
   const hostImplementationOwners = new Map();
@@ -107,10 +111,13 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
 
   function loadClasses() {
     const { classList, categoryList } = image;
+    const instanceClasses = [];
     for (let i = 0; i < (classList?.count ?? 0); i++) {
       const cls = classAt(guest.readWord(classList.address + 4 * i));
       classNames.set(cls.name, cls.address);
+      instanceClasses.push(cls);
     }
+    instanceClasses.forEach((cls) => reconcileLayout(cls, new Set()));
     for (let i = 0; i < (categoryList?.count ?? 0); i++) {
       const category = guest.readWord(categoryList.address + 4 * i);
       const cls = classAt(guest.readWord(category + 4));
@@ -136,6 +143,43 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
       ? (parents.get(cls.name) ? hostClass(parents.get(cls.name)) : 0)
       : guest.readWord(cls.address + 4);
     return classAt(address);
+  }
+
+  function reconcileLayout(cls, visiting) {
+    if (!cls || cls.host || cls.layoutReady) return;
+    if (visiting.has(cls.address) || visiting.size >= 64) {
+      throw new MissingGuestService('Objective-C superclass layout');
+    }
+    visiting.add(cls.address);
+    const parent = superclass(cls);
+    reconcileLayout(parent, visiting);
+    visiting.delete(cls.address);
+    cls.layoutReady = true;
+    // Framework instances use bridge-owned storage. The executable's own superclasses
+    // determine the layout of their subclasses' native instance variables.
+    const start = guest.readWord(cls.data + 4);
+    if (!parent || parent.host || parent.size <= start) return;
+    const list = guest.readWord(cls.data + 28);
+    const offsets = [];
+    let alignment = 1;
+    if (list) {
+      const stride = guest.readWord(list) & 0xffff;
+      const count = guest.readWord(list + 4);
+      if (stride !== 20 || count > 4096) throw new MissingGuestService('Objective-C ivar layout');
+      for (let index = 0; index < count; index++) {
+        const entry = list + 8 + index * stride;
+        const offset = guest.readWord(entry);
+        const power = guest.readWord(entry + 12);
+        if (power !== 0xffffffff && power > 16) throw new MissingGuestService('Objective-C ivar alignment');
+        alignment = Math.max(alignment, power === 0xffffffff ? 4 : 2 ** power);
+        if (offset) offsets.push(offset);
+      }
+    }
+    const displacement = Math.ceil((parent.size - start) / alignment) * alignment;
+    if (cls.size + displacement > 65536) throw new MissingGuestService('Objective-C instance size');
+    // ARM field accesses load these offset variables directly.
+    offsets.forEach((offset) => guest.writeWord(offset, guest.readWord(offset) + displacement));
+    cls.size += displacement;
   }
 
   function listRecord(list, name, stride, nameOffset) {
@@ -238,16 +282,50 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
 
   function autorelease(receiver) {
     const object = objects.get(receiver);
-    if (object && !object.immortal) autoreleased.push([receiver, object]);
+    if (object && !object.immortal) {
+      const thread = nativeAutoreleasePools ? guest.currentThread : 0;
+      const pool = autoreleasePools.get(thread)?.at(-1);
+      if (!pool && !autoreleased.has(thread)) autoreleased.set(thread, []);
+      (pool?.pending ?? autoreleased.get(thread)).push([receiver, object]);
+    }
     return receiver;
   }
 
-  function drainAutoreleased() {
-    if (!autoreleased.length) return;
-    const pending = autoreleased;
-    autoreleased = [];
+  function releasePending(pending) {
     for (const [receiver, object] of pending) {
       if (objects.get(receiver) === object) release(receiver);
+    }
+  }
+  function drainAutoreleased(thread = 0) {
+    const pending = autoreleased.get(thread);
+    if (!pending) return;
+    autoreleased.delete(thread);
+    releasePending(pending);
+  }
+  if (nativeAutoreleasePools) guest.onThreadExit((thread) => {
+    const pools = autoreleasePools.get(thread)?.splice(0).reverse() ?? [];
+    autoreleasePools.delete(thread);
+    for (const pool of pools) {
+      releasePending(pool.pending);
+      release(pool.receiver);
+    }
+    drainAutoreleased(thread);
+  });
+
+  function initializeClass(cls, stack) {
+    if (!cls || cls.host || initializedClasses.has(cls.address)) return;
+    initializedClasses.add(cls.address);
+    try {
+      initializeClass(superclass(cls), stack);
+      const implementation = find(cls, 'initialize', true);
+      if (implementation?.address) {
+        guest.callFromHost(implementation.address, [cls.address, cString('initialize')], stack);
+      } else {
+        implementation?.fn(cls.address, 0, 0, stack);
+      }
+    } catch (error) {
+      initializedClasses.delete(cls.address);
+      throw error;
     }
   }
 
@@ -262,7 +340,9 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
     if (!receiver) return 0;
     const method = selectorName(selector);
     const isClass = classes.has(receiver);
-    const cls = start ?? (isClass ? classAt(receiver) : (objects.get(receiver)?.cls ?? classAt(guest.readWord(receiver))));
+    const dynamicClass = isClass ? classAt(receiver) : (objects.get(receiver)?.cls ?? classAt(guest.readWord(receiver)));
+    initializeClass(dynamicClass, stack);
+    const cls = start ?? dynamicClass;
     const implementation = find(cls, method, isClass);
     if (implementation?.address) return dispatchGuest(implementation.address, [receiver, selector, a, b]);
     if (implementation?.fn) return implementation.fn(receiver, a, b, stack);
@@ -274,6 +354,7 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
     const name = selectorName(selector);
     const object = objects.get(receiver);
     const cls = object?.cls ?? classAt(guest.readWord(receiver));
+    initializeClass(cls, stack);
     const implementation = find(cls, name);
     if (implementation?.address) return dispatchGuest(implementation.address, [result, receiver, selector, argument]);
     let candidate = cls;
@@ -366,8 +447,27 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSObject', '-retain', retain);
   on('NSObject', '-release', (receiver) => release(receiver, true));
   on('NSObject', '-dealloc', dispose);
-  on('NSObject', '-autorelease', (receiver) => receiver);
+  on('NSObject', '-autorelease', nativeAutoreleasePools ? autorelease : (receiver) => receiver);
   on('NSObject', '-awakeFromNib', () => 0);
+  on('NSAutoreleasePool', '-init', (receiver) => {
+    if (!nativeAutoreleasePools) return receiver;
+    const thread = guest.currentThread;
+    if (!autoreleasePools.has(thread)) autoreleasePools.set(thread, []);
+    const pools = autoreleasePools.get(thread);
+    const pool = { receiver, pending: [] };
+    pools.push(pool);
+    objects.get(receiver).dispose = () => {
+      const index = pools.indexOf(pool);
+      if (index === -1) return;
+      const nested = pools.splice(index).reverse();
+      if (!pools.length) autoreleasePools.delete(thread);
+      for (const entry of nested) {
+        releasePending(entry.pending);
+        if (entry !== pool) release(entry.receiver);
+      }
+    };
+    return receiver;
+  });
   on('NSAutoreleasePool', '-drain', (receiver) => release(receiver));
   on('NSThread', '+isMainThread', () => 1); // All guest callbacks run on the emulated UIKit thread.
   on('CTTelephonyNetworkInfo', '-subscriberCellularProvider', () => 0);
@@ -458,23 +558,47 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSNumber', '-initWithUnsignedInt:', initializeNumber);
   on('NSNumber', '-initWithBool:', (receiver, value) => initializeNumber(receiver, Number(Boolean(value))));
   on('NSNumber', '-boolValue', (receiver) => Number(Boolean(objects.get(receiver).number)));
-  on('NSNumber', '-intValue', (receiver) => objects.get(receiver).number | 0);
+  const numberAsInt = (receiver) => objects.get(receiver).number | 0;
+  on('NSNumber', '-intValue', numberAsInt);
+  on('NSNumber', '-integerValue', numberAsInt);
+  on('NSNumber', '-unsignedLongLongValue', (receiver) => {
+    const value = objects.get(receiver).number;
+    return int64Result(Number.isFinite(value) ? BigInt(Math.trunc(value)) : 0n);
+  });
   const describeNumber = (receiver) => stringObject(String(objects.get(receiver).number));
   on('NSNumber', '-stringValue', describeNumber);
   on('NSNumber', '-description', describeNumber);
+  on('NSNumber', '-copyWithZone:', retain);
   on('NSNumber', '-doubleValue', (receiver) => doubleResult(objects.get(receiver).number));
   const keyFor = (key) => objects.get(key)?.number ?? readString(key);
   const valuesFor = (receiver) => objects.get(receiver).values;
+  function initializeDictionaryCopy(receiver, source, copyItems, stack) {
+    const entries = source ? objects.get(source)?.values : [];
+    if (!entries) throw new MissingGuestService('NSDictionary copy source');
+    const values = new Map();
+    try {
+      for (const [key, item] of entries) {
+        const value = copyItems ? guest.callFromHost(message, [item, cString('copyWithZone:'), 0], stack) : retain(item);
+        if (!value) throw new MissingGuestService('NSDictionary item copy');
+        values.set(key, value);
+      }
+    } catch (error) {
+      values.forEach((value) => release(value));
+      throw error;
+    }
+    Object.assign(objects.get(receiver), { values, dispose: () => values.forEach((value) => release(value)) });
+    return receiver;
+  }
   function copyDictionary(receiver, type) {
-    const values = new Map(valuesFor(receiver));
-    values.forEach((value) => retain(value));
-    return newObject(hostClass(type), { values, dispose: () => values.forEach((value) => release(value)) });
+    return initializeDictionaryCopy(newObject(hostClass(type)), receiver, false);
   }
   on('NSDictionary', '-copyWithZone:', (receiver) => retain(receiver));
   on('NSMutableDictionary', '-copyWithZone:', (receiver) => copyDictionary(receiver, 'NSDictionary'));
   on('NSDictionary', '-mutableCopyWithZone:', (receiver) => copyDictionary(receiver, 'NSMutableDictionary'));
   on('NSDictionary', '+dictionaryWithDictionary:', (receiver, source) =>
     autorelease(copyDictionary(source, classAt(receiver).name)));
+  on('NSDictionary', '-initWithDictionary:', (receiver, source) => initializeDictionaryCopy(receiver, source, false));
+  on('NSDictionary', '-initWithDictionary:copyItems:', initializeDictionaryCopy);
   on('NSDictionary', '-initWithObjects:forKeys:', (receiver, objectsHandle, keysHandle) => {
     const entries = objects.get(objectsHandle)?.items ?? [];
     const keys = objects.get(keysHandle)?.items ?? [];
@@ -498,10 +622,17 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSMutableDictionary', '-initWithCapacity:', emptyDictionary);
   on('NSMutableDictionary', '+dictionaryWithCapacity:', (receiver) => emptyDictionary(newObject(receiver)));
   on('NSDictionary', '-count', (receiver) => valuesFor(receiver).size);
+  const dictionaryKeys = (receiver) => [...valuesFor(receiver).keys()].map((key) => typeof key === 'number' ?
+    newObject(hostClass('NSNumber'), { number: key }) : stringObject(key));
   on('NSDictionary', '-allKeys', (receiver) => {
-    const items = [...valuesFor(receiver).keys()].map((key) => typeof key === 'number' ?
-      newObject(hostClass('NSNumber'), { number: key }) : stringObject(key));
+    const items = dictionaryKeys(receiver);
     return newObject(hostClass('NSArray'), { items, dispose: () => items.forEach((item) => release(item)) });
+  });
+  on('NSDictionary', '-keyEnumerator', (receiver) => {
+    const items = dictionaryKeys(receiver);
+    return autorelease(newObject(hostClass('NSEnumerator'), {
+      items, index: 0, dispose: () => items.forEach((item) => release(item)),
+    }));
   });
   on('NSDictionary', '-allValues', (receiver) => {
     const items = [...valuesFor(receiver).values()].map(retain);
@@ -532,15 +663,16 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSDictionary', '+dictionaryWithObjectsAndKeys:', (receiver, firstValue, firstKey, stack) =>
     initializeDictionary(newObject(receiver), firstValue, firstKey, stack));
   on('NSDictionary', '-objectForKey:', (receiver, key) => valuesFor(receiver).get(keyFor(key)) ?? 0);
-  function setDictionaryValue(receiver, value, key) {
-    if (!key || !value) throw new MissingGuestService('NSDictionary nil key or value');
-    const target = valuesFor(receiver);
-    const id = keyFor(key);
-    const previous = target.get(id);
+  function setDictionaryEntry(target, key, value) {
+    const previous = target.get(key);
     if (previous === value) return;
     retain(value);
-    target.set(id, value);
+    target.set(key, value);
     release(previous);
+  }
+  function setDictionaryValue(receiver, value, key) {
+    if (!key || !value) throw new MissingGuestService('NSDictionary nil key or value');
+    setDictionaryEntry(valuesFor(receiver), keyFor(key), value);
   }
   function removeDictionaryValue(receiver, key) {
     const target = valuesFor(receiver);
@@ -554,6 +686,12 @@ export function createObjc(guest, image, { referenceDateOffset = () => 0 } = {})
   on('NSMutableDictionary', '-setValue:forKey:', (receiver, value, key) => {
     if (value) setDictionaryValue(receiver, value, key);
     else removeDictionaryValue(receiver, key);
+  });
+  on('NSMutableDictionary', '-setValuesForKeysWithDictionary:', (receiver, source) => {
+    const target = valuesFor(receiver);
+    const entries = source ? objects.get(source)?.values : [];
+    if (!entries) throw new MissingGuestService('NSDictionary merge source');
+    for (const [key, value] of entries) setDictionaryEntry(target, key, value);
   });
   on('NSMutableDictionary', '-removeAllObjects', (receiver) => {
     const target = valuesFor(receiver);

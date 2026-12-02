@@ -28,9 +28,13 @@ export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
 }
 
 export function bindIosBootstrap(guest, image, startup, resources, host = {}, autoUpgrade = false) {
-  if (resources?.game === 'infinity-blade-1') guest.setMemoryLimit(96 * 1024 * 1024);
+  const infinityBlade = resources?.game === 'infinity-blade-1';
+  // The first castle map overlaps the previous scene while Unreal loads it.
+  if (infinityBlade) guest.setMemoryLimit(192 * 1024 * 1024);
   let skippedSeconds = 0;
-  const objc = createObjc(guest, image, { referenceDateOffset: () => skippedSeconds });
+  const objc = createObjc(guest, image, {
+    referenceDateOffset: () => skippedSeconds, nativeAutoreleasePools: infinityBlade,
+  });
   bindIosText(guest, objc);
   const coreGraphics = bindCoreGraphics(guest, objc, resources);
   // Blade needs a contiguous 4 MiB texture scratch buffer after loading its base assets and sounds.
@@ -42,7 +46,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
     selector: 'mainLoop',
     skip(seconds) { skippedSeconds += seconds; },
   } : undefined;
-  const runLoop = bindIosRunLoop(guest, objc, { frameClock, concurrent: resources?.game === 'infinity-blade-1' });
+  const runLoop = bindIosRunLoop(guest, objc, { frameClock, concurrent: infinityBlade });
   const foundation = bindIosFoundation(guest, objc, runLoop.current);
   const movies = bindIosMovies(objc, resources, host.graphics?.canvas, foundation.notify);
   const graphics = bindEagl(guest, objc, host.graphics);
@@ -55,10 +59,11 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   const canary = objc.allocate(4);
   guest.writeWord(canary, crypto.getRandomValues(new Uint32Array(1))[0]);
   const constants = new Map();
+  let invalidBackgroundTask;
   const constantValues = {
     _kEAGLDrawablePropertyColorFormat: 'ColorFormat', _kEAGLDrawablePropertyRetainedBacking: 'RetainedBacking',
     _kEAGLColorFormatRGBA8: 'RGBA8', _kEAGLColorFormatRGB565: 'RGB565',
-    _kCFBundleVersionKey: 'CFBundleVersion',
+    _kCFBundleVersionKey: 'CFBundleVersion', _kCFBundleIdentifierKey: 'CFBundleIdentifier',
     _NSRunLoopCommonModes: 'NSRunLoopCommonModes', _NSDefaultRunLoopMode: 'NSDefaultRunLoopMode',
     _kCFRunLoopDefaultMode: 'NSDefaultRunLoopMode',
     _kSecClass: 'class', _kSecClassGenericPassword: 'genp',
@@ -67,6 +72,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
     _kSecMatchLimit: 'm_Limit', _kSecMatchLimitOne: 'm_LimitOne',
     _kSecReturnAttributes: 'r_Attributes', _kSecReturnData: 'r_Data', _kSecValueData: 'v_Data',
     _NSLocalizedDescriptionKey: 'NSLocalizedDescription',
+    _NSFileSystemSize: 'NSFileSystemSize', _NSFileSystemFreeSize: 'NSFileSystemFreeSize',
     _NSLocaleCountryCode: 'NSLocaleCountryCode', _NSLocaleLanguageCode: 'NSLocaleLanguageCode',
     _NSLocaleVariantCode: 'NSLocaleVariantCode',
     _UIApplicationDidBecomeActiveNotification: 'UIApplicationDidBecomeActiveNotification',
@@ -80,6 +86,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   };
   const unavailableKeychain = new Set(['_SecItemAdd', '_SecItemCopyMatching', '_SecItemUpdate', '_SecItemDelete']);
   let mainClasses;
+  let ui;
   function setProperty(receiver, offset, value, copy, stack) {
     const previous = guest.readWord(receiver + offset);
     if (!copy && previous === value) return;
@@ -97,7 +104,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       objcHeapBytes: objc.heapBytes, objcLiveObjects: objc.objects.size };
   }
   return {
-    async close() { native.close(); movies.close(); graphics.close(); await files.close(); },
+    async close() { ui?.close(); native.close(); blocks.close(); movies.close(); graphics.close(); await files.close(); },
     prepare: objc.loadClasses,
     mainArguments() {
       const argv = objc.allocate(20);
@@ -115,6 +122,13 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
         throw new MissingGuestService(name);
       });
       if (name === '___stack_chk_guard') return canary;
+      if (name === '_UIBackgroundTaskInvalid') {
+        if (!invalidBackgroundTask) {
+          invalidBackgroundTask = objc.allocate(4);
+          guest.writeWord(invalidBackgroundTask, 0xffffffff);
+        }
+        return invalidBackgroundTask;
+      }
       if (name === '_dladdr') return guest.hostFunction(name, ([address, info]) => {
         if (!info) return 0;
         const segment = image.segments.find((entry) => address >= entry.address && address < entry.address + entry.length);
@@ -156,8 +170,13 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       if (!startup) return undefined;
       let phase = 'uikit';
       try {
-        const ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify);
-        let result = await ui.launch(mainClasses);
+        ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify, {
+          orientedScreen: infinityBlade, imageCanvas: infinityBlade ? host.graphics?.canvas : undefined,
+          // Infinity Blade's landscape game view uses its original Retina input scale.
+          pixelsPerPoint: infinityBlade ? 2 : 1,
+          setIdleTimerDisabled: host.setIdleTimerDisabled,
+        });
+        let result = await ui.launch(mainClasses, !host.paused?.());
         if (result.stop === 'return' && result.phase === 'delegate') {
           phase = 'run-loop';
           result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
@@ -180,10 +199,13 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             if (connection) return connection;
             const movie = await movies.drain();
             if (movie) return movie;
+            const sound = await audio.drain();
+            if (sound) return sound;
             const dispatch = await blocks.drain();
             if (dispatch) return dispatch;
             const choice = await alerts.drain();
             if (choice) return choice;
+            ui.drawImageViews();
             for (const event of (host.input?.() ?? []).slice(0, 32)) {
               if (alerts.open && event.phase !== 'cancel' && event.phase !== 'up') continue;
               const delivered = await ui.touch(event);

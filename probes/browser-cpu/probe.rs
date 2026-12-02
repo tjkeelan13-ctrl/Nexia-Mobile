@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::{BTreeMap, BTreeSet}, ops::Range};
 use touchhle_arm_interpreter::{ConstVoidPtr, Cpu, CpuState, GuestMem, MutPtr};
 
 const CPSR_THUMB: u32 = 1 << 5;
@@ -50,7 +50,7 @@ pub extern "C" fn probe_thumb() -> i32 {
 }
 
 const DEFAULT_GUEST_BYTES: usize = 24 * 1024 * 1024;
-const MAX_GUEST_BYTES: usize = 96 * 1024 * 1024;
+const MAX_GUEST_BYTES: usize = 192 * 1024 * 1024;
 const MAX_GUEST_BUDGET: u64 = 65_536;
 
 struct Region {
@@ -80,6 +80,7 @@ struct GuestProbe {
     frames: Vec<GuestFrame>,
     thread: u32,
     threads: BTreeMap<u32, (GuestFrame, Vec<GuestFrame>)>,
+    copy_services: BTreeSet<u32>,
 }
 
 struct GuestFrame {
@@ -107,6 +108,29 @@ impl GuestProbe {
         self.supervisor_call = frame.supervisor_call;
         self.cpsr = frame.cpsr;
         self.cpu = frame.cpu;
+    }
+
+    fn copy(&mut self, dest: u32, source: u32, count: u32) -> Option<()> {
+        if count == 0 { return Some(()); }
+        let index = |address| self.regions.partition_point(|region| region.start <= address).checked_sub(1);
+        let from = index(source)?;
+        let to = index(dest)?;
+        let source_range = self.regions[from].range(source, count)?;
+        let dest_range = self.regions[to].range(dest, count)?;
+        if !self.regions[to].writable { return None; }
+
+        match to.cmp(&from) {
+            std::cmp::Ordering::Equal => self.regions[to].bytes.copy_within(source_range, dest_range.start),
+            std::cmp::Ordering::Less => {
+                let (left, right) = self.regions.split_at_mut(from);
+                left[to].bytes[dest_range].copy_from_slice(&right[0].bytes[source_range]);
+            }
+            std::cmp::Ordering::Greater => {
+                let (left, right) = self.regions.split_at_mut(to);
+                right[0].bytes[dest_range].copy_from_slice(&left[from].bytes[source_range]);
+            }
+        }
+        Some(())
     }
 }
 
@@ -290,6 +314,11 @@ pub extern "C" fn get_guest_fault_thumb() -> bool {
 }
 
 #[no_mangle]
+pub extern "C" fn register_guest_copy(thunk: u32) {
+    GUEST.with_borrow_mut(|guest| { guest.copy_services.insert(thunk); });
+}
+
+#[no_mangle]
 pub extern "C" fn push_guest_frame() -> bool {
     GUEST.with_borrow_mut(|guest| {
         if guest.frames.len() >= 16 {
@@ -318,7 +347,20 @@ pub extern "C" fn probe_guest(cpsr: u32, budget: u32) -> u32 {
         cpu.regs_mut().copy_from_slice(&guest.registers);
         cpu.set_cpsr(cpsr);
         let mut budget = u64::from(budget).min(MAX_GUEST_BUDGET);
-        let result = cpu.run_or_step(guest, Some(&mut budget));
+        let result = loop {
+            let result = cpu.run_or_step(guest, Some(&mut budget));
+            let CpuState::Svc(number) = result else { break result; };
+            // Only consume a copy call at the registered ARM bridge trampoline.
+            // A guest SVC elsewhere must still go through the regular checks.
+            let thunk = 0x7000_0000 + number * 8;
+            let regs = cpu.regs();
+            if cpu.cpsr() & CPSR_THUMB != 0 || regs[15] != thunk + 4 ||
+                !guest.copy_services.contains(&thunk) || guest.copy(regs[0], regs[1], regs[2]).is_none()
+            {
+                break result;
+            }
+            if budget == 0 { break CpuState::Normal; }
+        };
         guest.registers.copy_from_slice(cpu.regs());
         guest.cpsr = cpu.cpsr();
         guest.cpu = Some(cpu);

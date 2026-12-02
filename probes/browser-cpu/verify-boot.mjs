@@ -163,7 +163,7 @@ export async function verifyBoot(wasm) {
     assert.throws(() => mapped.readWord(address), /unmapped/);
     assert.equal(mmap(), address);
     assert.equal(mapped.readWord(address + 4096), 0);
-    mapped.setMemoryLimit(96 * 1024 * 1024);
+    mapped.setMemoryLimit(192 * 1024 * 1024);
     const regions = Array.from({ length: 128 }, mmap);
     assert.equal(new Set(regions).size, regions.length);
     for (const region of regions) assert.equal(mapped.call(native('_munmap'), [region, 4097]).value, 0);
@@ -177,12 +177,66 @@ export async function verifyBoot(wasm) {
         assert.deepEqual([...pixels], Array.from({ length: 8 }, () => [255, 0, 0, 255]).flat());
       });
     }
-    const audio = bindIosOpenAl(mapped, () => {}, () => {}, () => {});
+    const listener = [];
+    const playback = [];
+    const audio = bindIosOpenAl(mapped, () => {}, (sound, settings) => playback.push({ sound, settings }), () => {}, {
+      setListener: (value) => listener.push(value),
+      currentTime: () => 0.000125,
+    });
     const alCall = (name, args = []) => mapped.call(audio(name), args);
     const device = alCall('_alcOpenDevice').value;
     const context = alCall('_alcCreateContext', [device]).value;
     assert.equal(alCall('_alcMakeContextCurrent', [context]).value, 1);
     assert.equal(alCall('_alDistanceModel', [0]).stop, 'return');
+    const orientation = [1, 0, 0, 0, 1, 0];
+    const coordinates = new Float32Array(mapped.bytes(scratch + 192, 24).buffer,
+      mapped.bytes(scratch + 192, 24).byteOffset, 6);
+    coordinates.set(orientation);
+    assert.equal(alCall('_alListenerfv', [0x100f, scratch + 192]).stop, 'return');
+    assert.deepEqual(listener, [{ orientation }]);
+    assert.equal(alCall('_alGetError').value, 0);
+    const queue = scratch + 224;
+    const valueOut = scratch + 232;
+    const sampleData = scratch + 236;
+    alCall('_alGenBuffers', [2, queue]);
+    const bufferIds = [mapped.readWord(queue), mapped.readWord(queue + 4)];
+    mapped.writeWord(scratch, 8000);
+    bufferIds.forEach((id, index) => {
+      mapped.writeWord(sampleData, index + 1);
+      assert.equal(mapped.call(audio('_alBufferData'), [id, 0x1101, sampleData, 4], 0x10, registers).stop, 'return');
+    });
+    alCall('_alGenSources', [1, valueOut]);
+    const source = mapped.readWord(valueOut);
+    const query = (parameter) => {
+      assert.equal(alCall('_alGetSourcei', [source, parameter, valueOut]).stop, 'return');
+      return mapped.readWord(valueOut);
+    };
+    alCall('_alSourceQueueBuffers', [source, 2, queue]);
+    assert.equal(query(0x1015), 2);
+    alCall('_alSourcePlay', [source]);
+    assert.equal(query(0x1010), 0x1012);
+    assert.equal(playback.at(-1).sound.samples[0], 1);
+    alCall('_alSourcePause', [source]);
+    playback.at(-1).settings.onEnded();
+    assert.equal(query(0x1010), 0x1013);
+    alCall('_alSourcePlay', [source]);
+    assert.equal(playback.at(-1).settings.offset, 0.000125);
+    playback.at(-1).settings.onEnded();
+    assert.equal(query(0x1016), 1);
+    assert.equal(playback.at(-1).sound.samples[0], 2);
+    alCall('_alSourceUnqueueBuffers', [source, 1, valueOut]);
+    assert.equal(mapped.readWord(valueOut), bufferIds[0]);
+    assert.equal(query(0x1015), 1);
+    playback.at(-1).settings.onEnded();
+    assert.equal(query(0x1010), 0x1014);
+    assert.equal(alCall('_alGetError').value, 0);
+    const preloaded = scratch + 4096;
+    mapped.map(preloaded, 176 * 4, true);
+    alCall('_alGenBuffers', [176, preloaded]);
+    assert.equal(alCall('_alGetError').value, 0);
+    assert.equal(new Set(Array.from({ length: 176 }, (_, index) => mapped.readWord(preloaded + index * 4))).size, 176);
+    alCall('_alDeleteBuffers', [176, preloaded]);
+    assert.equal(alCall('_alGetError').value, 0);
     for (const [name, value] of [['AL_FORMAT_STEREO16', 0x1103], ['AL_FORMAT_51CHN16', 0]]) {
       const bytes = new TextEncoder().encode(name + '\0');
       mapped.bytes(scratch + 192, bytes.length).set(bytes);

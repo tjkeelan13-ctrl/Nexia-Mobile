@@ -53,7 +53,8 @@ export function bindTouches(canvas, send, rotation, dimensions = () => canvas) {
     if (phase === 'down') canvas.setPointerCapture(event.pointerId);
     if (phase === 'up' || phase === 'cancel') active.delete(event.pointerId);
     else active.set(event.pointerId, point ?? previous);
-    send({ id: event.pointerId, phase, x: (point ?? previous).x, y: (point ?? previous).y });
+    const time = Number.isFinite(event.timeStamp) ? event.timeStamp : performance.now();
+    send({ id: event.pointerId, phase, x: (point ?? previous).x, y: (point ?? previous).y, timestamp: time / 1000 });
   }
   function cancelAll() {
     for (const [id] of active) dispatch('cancel', { pointerId: id });

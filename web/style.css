@@ -100,6 +100,11 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   touch-action: none;
   -webkit-user-drag: none;
 }
+#game[data-native-landscape] {
+  width: 100%;
+  height: 100%;
+  transform: translate(-50%, -50%);
+}
 #game-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none; }
 #play-options {
   position: absolute;

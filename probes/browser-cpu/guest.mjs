@@ -49,6 +49,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   let currentThread = 0;
   let threadFailure;
   let wake;
+  const threadExitCallbacks = [];
   wasm.reset_guest();
 
   function tryMap(address, length, writable, contents = []) {
@@ -228,7 +229,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     Promise.resolve(result.value).then((value) => resume(value, false), (error) => resume(error, true));
   }
 
-  function spawn(entry, args, exited) {
+  function spawn(entry, args, exited, cleanupEntry) {
     if (slots.size >= MAX_THREADS) return 0;
     let slot = 0;
     while (slots.has(slot)) slot++;
@@ -238,7 +239,13 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     registers[13] = region.address + region.length - 16;
     const id = nextThread++;
     slots.add(slot);
-    threads.set(id, { id, slot, region, exited, execution: execute(entry, args, 0x10, registers, true, true), ready: true });
+    function* run() {
+      const result = yield* execute(entry, args, 0x10, registers, true, true);
+      if (!cleanupEntry || result.stop !== 'return') return result;
+      const cleanup = yield* execute(cleanupEntry, args, 0x10, registers, true, true);
+      return cleanup.stop === 'return' ? result : cleanup;
+    }
+    threads.set(id, { id, slot, region, exited, execution: run(), ready: true });
     wake?.();
     return id;
   }
@@ -254,7 +261,8 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
         selectThread(0);
         wasm.forget_guest_thread(task.id);
         unmap(task.region);
-        task.exited?.(task.result.value);
+        for (const callback of threadExitCallbacks) callback(task.id);
+        task.exited?.(task.result.value, task.result);
         if (task.result.stop !== 'return' && task.result.stop !== 'cancelled') {
           threadFailure = { ...task.result, guestThread: task.id };
           break;
@@ -299,7 +307,9 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   }
 
   return { map, tryMap, unmap, bytes, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
-    spawn, drainThreads, get hasThreads() { return threads.size > 0; }, get currentThread() { return currentThread; },
+    useNativeCopy: (thunk) => wasm.register_guest_copy?.(thunk),
+    spawn, drainThreads, onThreadExit(callback) { threadExitCallbacks.push(callback); },
+    get hasThreads() { return threads.size > 0; }, get currentThread() { return currentThread; },
     withPvrtcPixels(address, length, width, height, twoBpp, rgb, usePixels) {
       bytes(address, length);
       const offset = wasm.decode_guest_pvrtc(address, length, width, height, twoBpp, rgb) >>> 0;

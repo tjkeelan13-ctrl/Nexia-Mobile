@@ -11,6 +11,12 @@ const SUPPORT_PREFIX = LIBRARY_STORAGE_ROOT + '/application-support/';
 const DEFAULTS_FILE = '__nexia_user_defaults.json';
 const INLINE_FILE = 8 * 1024 * 1024;
 const MAX_STAGED_BYTES = 128 * 1024 * 1024;
+const INFINITY_BLADE_STAGED_BYTES = 640 * 1024 * 1024;
+const OPEN_APPEND = 0x0008;
+const OPEN_CREATE = 0x0200;
+const OPEN_TRUNCATE = 0x0400;
+const OPEN_EXCLUSIVE = 0x0800;
+const fileNameDecoder = new TextDecoder('utf-8', { fatal: true });
 export function iosResources(bundle, saveData = null, saves, info = {}) {
   const bundlePath = bundle?.applicationPath ?? BUNDLE;
   return {
@@ -34,18 +40,22 @@ export function iosResources(bundle, saveData = null, saves, info = {}) {
 export function bindIosFiles(guest, objc, resources, setErrno, signal) {
   const bundlePath = resources?.bundlePath ?? BUNDLE;
   const streams = new Map();
+  const standardStreams = new Map();
   const descriptors = new Map();
   const directories = new Map();
   const createdDirectories = new Set();
   const directoryBuffers = [];
   const staged = new Map();
+  // Unreal can retain readers across a level transition. Stage those package
+  // members on disk, with room for the supported game's large archives.
+  const stageLimit = resources?.game === 'infinity-blade-1' ? INFINITY_BLADE_STAGED_BYTES : MAX_STAGED_BYTES;
   let stagedBytes = 0;
   let sessionFiles;
   const stageName = 'nexia-assets-' + crypto.randomUUID();
   async function stage(name, size) {
     let entry = staged.get(name);
     if (!entry) {
-      if (stagedBytes + size > MAX_STAGED_BYTES) {
+      if (stagedBytes + size > stageLimit) {
         throw new MissingGuestService('iOS staged file capacity', { allocationBytes: size });
       }
       stagedBytes += size;
@@ -209,6 +219,54 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     if (resources?.commit) await resources.commit(updated);
     else encodeFiles(updated);
   }
+  function standardStream(name) {
+    if (!standardStreams.has(name)) {
+      const slot = objc.allocate(4);
+      const handle = objc.allocate(4);
+      guest.writeWord(slot, handle);
+      standardStreams.set(name, { slot, handle });
+    }
+    return standardStreams.get(name).slot;
+  }
+  function flushStream(stream) {
+    if (stream.failed) return 0xffffffff;
+    if (!stream.dirty || !stream.bytes.length) return 0;
+    const bytes = stream.bytes.slice();
+    const revision = stream.revision;
+    return queueDocumentWrite(async () => {
+      const updated = new Map(documents).set(stream.name, bytes);
+      try {
+        await commitDocuments(updated);
+      } catch {
+        return 0xffffffff;
+      }
+      documents.set(stream.name, bytes);
+      if (stream.revision === revision) stream.dirty = false;
+      return 0;
+    });
+  }
+  function writeBytes(stream, source, length) {
+    const offset = stream.append ? stream.bytes.length : stream.offset;
+    const end = offset + length;
+    if (!Number.isSafeInteger(end) || end > SAVE_LIMIT) {
+      stream.failed = true;
+      return false;
+    }
+    const value = guest.bytes(source, length);
+    if (end > stream.bytes.length) {
+      const bytes = new Uint8Array(end);
+      bytes.set(stream.bytes);
+      stream.bytes = bytes;
+    } else if (!stream.dirty) {
+      // Keep committed bytes readable if the next write cannot be persisted.
+      stream.bytes = stream.bytes.slice();
+    }
+    stream.bytes.set(value, offset);
+    stream.offset = end;
+    stream.dirty = true;
+    stream.revision++;
+    return true;
+  }
   function storeDefault(key, value) {
     return queueDocumentWrite(async () => {
       const next = new Map(defaults);
@@ -326,8 +384,38 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
   });
 
   objc.on('NSFileManager', '+defaultManager', () => fileManager);
+  objc.on('NSFileManager', '-stringWithFileSystemRepresentation:length:', (_receiver, address, length) => {
+    if (length > 4096) throw new MissingGuestService('iOS filesystem representation capacity');
+    const name = length ? fileNameDecoder.decode(guest.bytes(address, length)) : '';
+    return objc.autorelease(newString(name));
+  });
   objc.on('NSFileManager', '-fileExistsAtPath:', (receiver, value) => fileExists(receiver, value, 0));
   objc.on('NSFileManager', '-fileExistsAtPath:isDirectory:', fileExists);
+  objc.on('NSFileManager', '-attributesOfFileSystemForPath:error:', (_receiver, value, error) => {
+    if (!statPath(normalizePath(objc.readString(value)))) {
+      if (error) guest.writeWord(error, objc.autorelease(objc.newObject(objc.hostClass('NSError'), {
+        domain: 'NSPOSIXErrorDomain', code: 2,
+      })));
+      return 0;
+    }
+    const used = [...documents.values()].reduce((sum, contents) => sum + contents.length, 0);
+    return objc.autorelease(dictionary([
+      ['NSFileSystemSize', SAVE_LIMIT],
+      ['NSFileSystemFreeSize', Math.max(0, SAVE_LIMIT - used)],
+    ]));
+  });
+  objc.on('NSFileManager', '-contentsOfDirectoryAtPath:error:', (_receiver, value, error) => {
+    const path = normalizePath(objc.readString(value));
+    const info = statPath(path);
+    if (!info?.directory) {
+      if (error) guest.writeWord(error, objc.autorelease(objc.newObject(objc.hostClass('NSError'), {
+        domain: 'NSPOSIXErrorDomain', code: info ? 20 : 2,
+      })));
+      return 0;
+    }
+    const items = readDirectory(path).map(({ name }) => objc.stringObject(name));
+    return objc.autorelease(initializeArray(objc.newObject(objc.hostClass('NSArray')), items));
+  });
   objc.on('NSFileManager', '-createDirectoryAtPath:withIntermediateDirectories:attributes:error:',
     (_receiver, value, intermediate, stack) => {
       const path = normalizePath(objc.readString(value));
@@ -430,6 +518,12 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     const child = objc.readString(component);
     return newString(parent.replace(/\/+$/, '') + '/' + child.replace(/^\/+/, ''));
   });
+  objc.on('NSString', '-lastPathComponent', (receiver) => {
+    const value = objc.readString(receiver);
+    const path = value.replace(/\/+$/, '');
+    if (!path) return objc.stringObject(value ? '/' : '');
+    return objc.stringObject(path.slice(path.lastIndexOf('/') + 1));
+  });
   function initializeArray(receiver, items = []) {
     items.forEach((item) => objc.retain(item));
     Object.assign(objc.objects.get(receiver), { items, dispose: () => items.forEach((item) => objc.release(item)) });
@@ -471,6 +565,12 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     if (!item) throw new MissingGuestService('UIKit array nil object');
     objc.objects.get(receiver).items.push(objc.retain(item));
   });
+  objc.on('NSMutableArray', '-removeObjectAtIndex:', (receiver, index) => {
+    const { items } = objc.objects.get(receiver);
+    if (index >= items.length) throw new MissingGuestService('UIKit array index');
+    const [removed] = items.splice(index, 1);
+    objc.release(removed);
+  });
   objc.on('NSMutableArray', '-removeAllObjects', (receiver) => {
     const items = objc.objects.get(receiver).items;
     items.forEach((item) => objc.release(item));
@@ -483,6 +583,14 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     return item;
   });
   objc.on('NSArray', '-lastObject', (receiver) => objc.objects.get(receiver).items.at(-1) ?? 0);
+  objc.on('NSArray', '-copyWithZone:', (receiver) => objc.retain(receiver));
+  objc.on('NSMutableArray', '-copyWithZone:', (receiver) =>
+    initializeArray(objc.newObject(objc.hostClass('NSArray')), [...objc.objects.get(receiver).items]));
+  objc.on('NSArray', '-sortedArrayUsingSelector:', (receiver, selector, _unused, stack) => {
+    const items = [...objc.objects.get(receiver).items];
+    items.sort((left, right) => guest.callFromHost(objc.message, [left, selector, right], stack) | 0);
+    return objc.autorelease(initializeArray(objc.newObject(objc.hostClass('NSArray')), items));
+  });
   objc.on('NSArray', '-componentsJoinedByString:', (receiver, separator, _unused, stack) => {
     const selector = objc.cString('description');
     const parts = objc.objects.get(receiver).items.map((item) =>
@@ -546,43 +654,70 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     },
     async _open([pointer, flags]) {
       if (!pointer) return fileError(22);
-      if ((flags & ~0x1104) !== 0) throw new MissingGuestService('_open');
+      if ((flags & ~0x01001f0f) !== 0) throw new MissingGuestService('_open');
+      const access = flags & 3;
+      if (access === 3) return fileError(22);
+      const writing = access !== 0;
+      const create = Boolean(flags & OPEN_CREATE);
+      const truncate = writing && Boolean(flags & OPEN_TRUNCATE);
       const path = normalizePath(guest.string(pointer));
       if (descriptors.size >= openCapacity) return fileError(24); // EMFILE
       const info = statPath(path);
-      if (!info || info.directory) return fileError(info ? 21 : 2);
-      const name = !info.writable && info.size > INLINE_FILE ? resources.bundleMember(path) : undefined;
-      const bytes = name ? await stage(name, info.size) : await readFile(path);
+      if (!info && !create) return fileError(2);
+      if (info?.directory) return fileError(21);
+      if (info && create && (flags & OPEN_EXCLUSIVE)) return fileError(17);
+      const name = storedName(path);
+      if ((writing || create) && !name) return fileError(30);
+      if (!info && !statPath(path.slice(0, path.lastIndexOf('/')))?.directory) return fileError(2);
+      if (!info && documents.size >= FILE_LIMIT) return fileError(28);
+      const asset = info && !info.writable && info.size > INLINE_FILE ? resources.bundleMember(path) : undefined;
+      const bytes = truncate || !info ? new Uint8Array() : asset ? await stage(asset, info.size) : await readFile(path);
       if (!bytes) return fileError(2);
       if (descriptors.size >= openCapacity) {
-        await unstage(name);
+        if (asset) await unstage(asset);
         return fileError(24);
       }
       let fd = 3;
       while (descriptors.has(fd)) fd++;
-      descriptors.set(fd, { bytes, path, name, size: bytes.byteLength ?? bytes.size, offset: 0 });
+      descriptors.set(fd, { bytes, path, name, asset, offset: 0, revision: 0, writing, readable: access !== 1,
+        append: Boolean(flags & OPEN_APPEND), dirty: Boolean(truncate || !info) });
       return fd;
     },
     _read([fd, destination, count]) {
       const entry = descriptors.get(fd);
-      if (!entry) return fileError(9); // EBADF
-      const length = Math.min(count, Math.max(0, entry.size - entry.offset));
+      if (!entry?.readable) return fileError(9); // EBADF
+      const size = entry.bytes.byteLength ?? entry.bytes.size;
+      const length = Math.min(count, Math.max(0, size - entry.offset));
       if (!length) return 0;
       guest.bytes(destination, length);
       const start = entry.offset;
       entry.offset += length;
-      if (entry.name) return entry.bytes.slice(start, start + length).arrayBuffer().then((buffer) => {
+      if (entry.asset) return entry.bytes.slice(start, start + length).arrayBuffer().then((buffer) => {
         guest.bytes(destination, length).set(new Uint8Array(buffer));
         return length;
       }, () => { throw new MissingGuestService('iOS staged file read', { allocationBytes: length }); });
       guest.bytes(destination, length).set(entry.bytes.subarray(start, start + length));
       return length;
     },
+    _write([fd, source, count]) {
+      if (fd === 1 || fd === 2) {
+        if (count) guest.bytes(source, count);
+        return count;
+      }
+      const entry = descriptors.get(fd);
+      if (!entry?.writing) return fileError(9);
+      return !count || writeBytes(entry, source, count) ? count : fileError(28);
+    },
+    _fsync([fd]) {
+      const entry = descriptors.get(fd);
+      return entry ? flushStream(entry) : fileError(9);
+    },
     _lseek([fd, low, high, origin]) {
       const entry = descriptors.get(fd);
       if (!entry || origin > 2) return int64Result(BigInt(fileError(entry ? 22 : 9)));
       const delta = BigInt.asIntN(64, (BigInt(high) << 32n) | BigInt(low));
-      const target = BigInt([0, entry.offset, entry.size][origin]) + delta;
+      const size = entry.bytes.byteLength ?? entry.bytes.size;
+      const target = BigInt([0, entry.offset, size][origin]) + delta;
       if (target < 0n || target > 0x7fffffffn) return int64Result(BigInt(fileError(22)));
       entry.offset = Number(target);
       return int64Result(target);
@@ -591,12 +726,13 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
       const entry = descriptors.get(fd);
       if (!entry) return fileError(9);
       descriptors.delete(fd);
-      return entry.name ? unstage(entry.name).then(() => 0) : 0;
+      return entry.asset ? unstage(entry.asset).then(() => 0) : flushStream(entry);
     },
     _fstat([fd, destination]) {
       const entry = descriptors.get(fd);
       if (!entry) return fileError(9);
-      return writeStat(destination, { ...statPath(entry.path), size: entry.size });
+      return writeStat(destination, { ...statPath(entry.path), writable: Boolean(entry.name),
+        size: entry.bytes.byteLength ?? entry.bytes.size });
     },
     _stat([pointer, destination]) {
       const info = pointer && statPath(normalizePath(guest.string(pointer)));
@@ -651,7 +787,7 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
         bytes = await resources.read(name);
       }
       const handle = objc.allocate(4);
-      streams.set(handle, { name, writing, append, bytes, offset: append ? bytes.length : 0,
+      streams.set(handle, { name, writing, append, bytes, revision: 0, offset: append ? bytes.length : 0,
         dirty: Boolean(stored && (mode[0] === 'w' || !documents.has(name))), readable: mode[0] === 'r' || mode.endsWith('+') });
       return handle;
     },
@@ -675,47 +811,29 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     _fwrite([source, size, count, handle]) {
       const stream = streams.get(handle);
       if (!stream?.writing || !size || !count) return 0;
-      const length = size * count;
-      const offset = stream.append ? stream.bytes.length : stream.offset;
-      const end = offset + length;
-      if (!Number.isSafeInteger(end) || end > SAVE_LIMIT) {
-        stream.failed = true;
-        return 0;
+      return writeBytes(stream, source, size * count) ? count : 0;
+    },
+    _fflush([handle]) {
+      if (!handle) {
+        const pending = [...streams.values()].filter((stream) => stream.failed || stream.dirty);
+        if (!pending.length) return 0;
+        return Promise.all(pending.map(flushStream)).then((results) => results.some(Boolean) ? 0xffffffff : 0);
       }
-      const value = guest.bytes(source, length);
-      if (end > stream.bytes.length) {
-        const bytes = new Uint8Array(end);
-        bytes.set(stream.bytes);
-        stream.bytes = bytes;
-      } else if (!stream.dirty) {
-        // A failed durable close must leave the previous save bytes readable.
-        stream.bytes = stream.bytes.slice();
-      }
-      stream.bytes.set(value, offset);
-      stream.offset = end;
-      stream.dirty = true;
-      return count;
+      if ([...standardStreams.values()].some((stream) => stream.handle === handle)) return 0;
+      const stream = streams.get(handle);
+      return stream ? flushStream(stream) : fileError(9);
     },
     _fclose([handle]) {
       const stream = streams.get(handle);
       if (!stream) return 0xffffffff;
       streams.delete(handle);
-      if (stream.failed) return 0xffffffff;
-      if (!stream.dirty || !stream.bytes.length) return 0;
-      return queueDocumentWrite(async () => {
-        const updated = new Map(documents).set(stream.name, stream.bytes);
-        // Check the same bound during diagnostics, which use a temporary filesystem.
-        try {
-          await commitDocuments(updated);
-        } catch {
-          return 0xffffffff;
-        }
-        documents.set(stream.name, stream.bytes);
-        return 0;
-      });
+      return flushStream(stream);
     },
   };
-  const resolve = (name) => Object.hasOwn(calls, name) ? guest.hostFunction(name, calls[name]) : undefined;
+  function resolve(name) {
+    if (name === '___stdoutp' || name === '___stderrp') return standardStream(name);
+    return Object.hasOwn(calls, name) ? guest.hostFunction(name, calls[name]) : undefined;
+  }
   resolve.close = async () => {
     await documentWrites;
     if (!sessionFiles) return;

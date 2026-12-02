@@ -367,6 +367,46 @@ test('runs the engine startup check offline in a worker', { skip: !process.env.N
   });
 });
 
+test('draws a native UIKit image in landscape and routes taps within its transformed bounds',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      const observed = await page.evaluate(async () => {
+        const base = new URL('.', document.querySelector('script[type=module]').src);
+        const { bindNativeImageViews } = await import(new URL('engine/ios-image-views.mjs', base));
+        const { wordFromFloat } = await import(new URL('engine/ios-text.mjs', base));
+        const parent = document.createElement('div');
+        const canvas = document.createElement('canvas');
+        parent.append(canvas);
+        document.body.append(parent);
+        const icon = document.createElement('canvas');
+        const pixels = icon.getContext('2d');
+        pixels.fillStyle = '#ff0000';
+        pixels.fillRect(0, 0, icon.width, icon.height);
+        const view = {
+          sourceImage: 3, center: [350, 250].map(wordFromFloat), bounds: [0, 0, 60, 100].map(wordFromFloat),
+          transform: [0, -1, 1, 0, 0, 0].map(wordFromFloat),
+        };
+        const objc = {
+          objects: new Map([[1, { children: [2] }], [2, view], [3, { decodedImage: icon }]]),
+          find: (_class, selector) => selector === 'touchesEnded:withEvent:',
+        };
+        const images = bindNativeImageViews(objc, canvas, 480, 320);
+        images.draw(1);
+        const surface = canvas.nextElementSibling;
+        const sample = Array.from(surface.getContext('2d').getImageData(395, 250, 1, 1).data);
+        const hit = images.hit(395, 250);
+        const missed = images.hit(350, 290) ?? 0;
+        view.hidden = true;
+        images.draw(1);
+        const hidden = surface.hidden;
+        const hiddenHit = images.hit(395, 250) ?? 0;
+        images.close();
+        return { sample, hit, missed, hidden, hiddenHit, removed: !surface.isConnected };
+      });
+      assert.deepEqual(observed, { sample: [255, 0, 0, 255], hit: 2, missed: 0, hidden: true, hiddenHit: 0, removed: true });
+    }, { landscape: true });
+  });
+
 test('uploads a guest texture and presents a fixed-function frame in WebKit', { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
   await withLauncher(t, async ({ page }) => {
     const frame = await page.evaluate(async () => {

@@ -1,6 +1,7 @@
 import { doubleResult, MissingGuestService } from './guest.mjs';
 import { floatFromWord, wordFromFloat } from './ios-text.mjs';
 import { bindIosTouches } from './ios-touches.mjs';
+import { bindNativeImageViews } from './ios-image-views.mjs';
 import { parseNib } from './nib.mjs';
 import { parseBundlePlist } from './plist.mjs';
 
@@ -26,22 +27,28 @@ function coordinates(value, count) {
   return Array.from({ length: count }, (_, i) => view.getUint32(1 + i * 4, true));
 }
 
-export function createUIKit(guest, objc, startup, presentLink, notify) {
+export function createUIKit(guest, objc, startup, presentLink, notify,
+  { imageCanvas, orientedScreen = false, pixelsPerPoint = 1, setIdleTimerDisabled } = {}) {
   const { archive } = startup;
   const handles = new Map();
   let application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
   let initialized = 0;
   let remoteRegistrationPending = false;
-  const touches = bindIosTouches(guest, objc);
+  const touches = bindIosTouches(guest, objc, pixelsPerPoint);
   const screen = objc.newObject(objc.hostClass('UIScreen'), { immortal: true });
   const screenMode = objc.newObject(objc.hostClass('UIScreenMode'), { immortal: true });
-  const screenBounds = [0, 0, wordFromFloat(320), wordFromFloat(480)];
+  const modeSize = [320, 480];
+  const screenSize = [...modeSize];
+  if (startup.orientation?.startsWith('UIInterfaceOrientationLandscape')) screenSize.reverse();
+  const imageViews = bindNativeImageViews(objc, imageCanvas, ...screenSize);
+  let presentedScreen = false;
+  const screenBounds = () => [0, 0, ...(presentedScreen && orientedScreen ? screenSize : modeSize).map(wordFromFloat)];
   objc.on('UIScreen', '+mainScreen', () => screen);
-  objc.onStructure('UIScreen', 'bounds', () => screenBounds);
-  objc.onStructure('UIScreen', 'applicationFrame', () => screenBounds);
+  objc.onStructure('UIScreen', 'bounds', screenBounds);
+  objc.onStructure('UIScreen', 'applicationFrame', screenBounds);
   objc.on('UIScreen', '-scale', () => wordFromFloat(1));
   objc.on('UIScreen', '-currentMode', () => screenMode);
-  objc.onStructure('UIScreenMode', 'size', () => screenBounds.slice(2));
+  objc.onStructure('UIScreenMode', 'size', () => modeSize.map(wordFromFloat));
   const pasteboards = new Map();
   objc.on('UIPasteboard', '+pasteboardWithName:create:', (receiver, name, create) => {
     if (!name) return 0;
@@ -77,6 +84,13 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
   objc.on('UIDevice', '-localizedModel', () => objc.stringObject('iPhone'));
   objc.on('UIDevice', '-userInterfaceIdiom', () => 0);
   objc.on('UIDevice', '-systemName', () => objc.stringObject('iOS'));
+  objc.on('UIDevice', '-isBatteryMonitoringEnabled', (receiver) =>
+    Number(Boolean(objc.objects.get(receiver).batteryMonitoring)));
+  objc.on('UIDevice', '-setBatteryMonitoringEnabled:', (receiver, enabled) => {
+    objc.objects.get(receiver).batteryMonitoring = Boolean(enabled);
+  });
+  objc.on('UIDevice', '-batteryState', () => 0); // UIDeviceBatteryStateUnknown
+  objc.on('UIDevice', '-batteryLevel', () => wordFromFloat(-1));
   objc.on('UIDevice', '-beginGeneratingDeviceOrientationNotifications', (receiver) => {
     const state = objc.objects.get(receiver);
     state.orientationUsers = (state.orientationUsers ?? 0) + 1;
@@ -112,6 +126,9 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
     if (Number.isFinite(interval) && interval > 0) objc.objects.get(receiver).updateInterval = interval;
   });
   objc.on('UIAccelerometer', '-updateInterval', (receiver) => doubleResult(objc.objects.get(receiver).updateInterval));
+  // The guest gets its original touch-only fallback when the browser has no motion stream.
+  objc.on('CMMotionManager', '-isDeviceMotionAvailable', () => 0);
+  objc.on('CMMotionManager', '-isGyroAvailable', () => 0);
 
   function valueText(value) {
     const source = archive[value?.index];
@@ -199,10 +216,39 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
   objc.on('UIView', '-setTransform:', (receiver, a, b, stack) => {
     objc.objects.get(receiver).transform = [a, b, ...Array.from({ length: 4 }, (_, i) => guest.readWord(stack + i * 4))];
   });
+  function detachView(child) {
+    const view = objc.objects.get(child);
+    const parent = objc.objects.get(view?.superview);
+    if (!parent) return;
+    const index = parent.children?.indexOf(child) ?? -1;
+    if (index !== -1) parent.children.splice(index, 1);
+    view.superview = 0;
+    objc.release(child);
+  }
   objc.on('UIView', '-addSubview:', (receiver, child) => {
     const view = objc.objects.get(receiver);
+    const subview = objc.objects.get(child);
+    if (!subview || child === receiver) return;
+    objc.retain(child);
+    detachView(child);
+    subview.superview = receiver;
+    if (!view.ownsSubviews) {
+      const dispose = view.dispose;
+      view.dispose = () => {
+        dispose?.();
+        for (const handle of view.children) {
+          const child = objc.objects.get(handle);
+          if (child?.superview !== receiver) continue;
+          child.superview = 0;
+          objc.release(handle);
+        }
+      };
+      view.ownsSubviews = true;
+    }
     (view.children ??= []).push(child);
   });
+  objc.on('UIView', '-removeFromSuperview', detachView);
+  objc.on('UIView', '-superview', (receiver) => objc.objects.get(receiver).superview ?? 0);
   objc.on('UIView', '-bringSubviewToFront:', (receiver, child) => {
     const children = objc.objects.get(receiver).children;
     const previous = children?.indexOf(child) ?? -1;
@@ -408,6 +454,15 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
   objc.on('UIApplication', '-setStatusBarOrientation:animated:', (receiver, orientation) => {
     objc.objects.get(receiver).orientation = orientation;
   });
+  objc.on('UIApplication', '-setIdleTimerDisabled:', (receiver, disabled) => {
+    const state = objc.objects.get(receiver);
+    const value = Boolean(disabled);
+    if (Boolean(state.idleTimerDisabled) === value) return;
+    state.idleTimerDisabled = value;
+    setIdleTimerDisabled?.(value);
+  });
+  objc.on('UIApplication', '-isIdleTimerDisabled', (receiver) =>
+    Number(Boolean(objc.objects.get(receiver).idleTimerDisabled)));
   objc.on('UIApplication', '-setDelegate:', (receiver, delegate) => {
     objc.objects.get(receiver).delegate = delegate;
   });
@@ -478,7 +533,21 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
     }
   }
 
-  async function launch({ principal, delegate: delegateName } = {}) {
+  async function dispatchLifecycle(callbacks) {
+    const delegate = objc.objects.get(application).delegate;
+    const cls = objc.objects.get(delegate)?.cls;
+    for (const selector of callbacks) {
+      if (objc.find(cls, selector)) {
+        const result = await objc.invoke(delegate, selector, application);
+        if (result.stop !== 'return') return result;
+      }
+      const name = selector.slice('application'.length, -1);
+      const notification = await notify?.('UIApplication' + name + 'Notification', application);
+      if (notification) return notification;
+    }
+  }
+
+  async function launch({ principal, delegate: delegateName } = {}, active = true) {
     async function construct(name) {
       const cls = objc.classNames.get(name);
       if (!cls) throw new MissingGuestService('UIKit application class ' + name);
@@ -515,6 +584,7 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
     const result = await (objc.find(cls, modern) ? objc.invoke(delegate, modern, application, 0)
       : objc.invoke(delegate, legacy, application));
     if (result.stop === 'return') {
+      presentedScreen = true;
       const keyWindow = objc.objects.get(application).keyWindow;
       const pending = keyWindow ? [keyWindow] : [];
       const visited = new Set();
@@ -527,11 +597,17 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
         const children = objc.objects.get(view)?.children ?? [];
         pending.push(...children.filter(Boolean));
       }
+      if (active) {
+        const lifecycle = await dispatchLifecycle(['applicationDidBecomeActive:']);
+        if (lifecycle) return { ...lifecycle, initialized, phase: 'delegate' };
+      }
     }
     return { ...result, initialized, phase: 'delegate' };
   }
   return {
     launch,
+    close: imageViews.close,
+    drawImageViews: () => imageViews.draw(objc.objects.get(application).keyWindow),
     async drainRemoteRegistration() {
       if (!remoteRegistrationPending) return;
       remoteRegistrationPending = false;
@@ -546,21 +622,8 @@ export function createUIKit(guest, objc, startup, presentLink, notify) {
         objc.release(error);
       }
     },
-    touch: (event) => touches.deliver(objc.objects.get(application).keyWindow, event),
-    async visibility(hidden) {
-      const delegate = objc.objects.get(application).delegate;
-      const cls = objc.objects.get(delegate)?.cls;
-      const callbacks = hidden ? ['applicationWillResignActive:', 'applicationDidEnterBackground:']
-        : ['applicationWillEnterForeground:', 'applicationDidBecomeActive:'];
-      for (const selector of callbacks) {
-        if (objc.find(cls, selector)) {
-          const result = await objc.invoke(delegate, selector, application);
-          if (result.stop !== 'return') return result;
-        }
-        const name = selector.slice('application'.length, -1);
-        const notification = await notify?.('UIApplication' + name + 'Notification', application);
-        if (notification) return notification;
-      }
-    },
+    touch: (event) => touches.deliver(objc.objects.get(application).keyWindow, event, imageViews.hit(event.x, event.y)),
+    visibility: (hidden) => dispatchLifecycle(hidden ? ['applicationWillResignActive:', 'applicationDidEnterBackground:']
+      : ['applicationWillEnterForeground:', 'applicationDidBecomeActive:']),
   };
 }

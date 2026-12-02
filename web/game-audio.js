@@ -42,6 +42,7 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
     if (voice.source) {
       try { voice.source.stop(); } catch {}
       voice.source.disconnect();
+      voice.panner?.disconnect();
       voice.gain.disconnect();
     }
   }
@@ -50,16 +51,41 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
     end(voice);
     if (!closed) reportFailure();
   }
+  function complete(voice) {
+    if (!voices.has(voice)) return;
+    end(voice);
+    voice.onEnded?.();
+  }
+
+  function setAxes(node, property, [x, y, z]) {
+    node[property + 'X'].value = x;
+    node[property + 'Y'].value = y;
+    node[property + 'Z'].value = z;
+  }
+
+  function positionVoice(voice) {
+    if (!voice.source || !voice.position) return;
+    if (!voice.panner) {
+      const panner = context.createPanner();
+      panner.rolloffFactor = 0; // OpenAL AL_NONE still allows directional panning.
+      voice.source.disconnect();
+      voice.source.connect(panner);
+      panner.connect(voice.gain);
+      voice.panner = panner;
+    }
+    if (voice.panner.positionX) setAxes(voice.panner, 'position', voice.position);
+    else voice.panner.setPosition(...voice.position);
+  }
 
   function startBuffer(voice) {
     if (closed || !voices.has(voice)) return;
     const { buffer, loops } = voice;
     // The audio clock is frozen before the first permitted playback, while the game keeps playing.
     const elapsed = voice.requested === undefined ? 0 : (performance.now() - voice.requested) / 1000;
-    const position = voice.offset + elapsed;
+    const position = voice.offset + elapsed * voice.pitch;
     const remaining = buffer.duration * (loops + 1) - position;
     if (!buffer.duration || (loops >= 0 && remaining <= 0)) {
-      end(voice);
+      complete(voice);
       return;
     }
     const offset = position % buffer.duration;
@@ -68,13 +94,15 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
     Object.assign(voice, { source, gain, offset });
     source.buffer = buffer;
     source.loop = loops !== 0;
+    if (voice.pitch !== 1) source.playbackRate.value = voice.pitch;
     gain.gain.value = voice.volume;
     source.connect(gain);
     gain.connect(context.destination);
-    source.onended = () => end(voice);
+    positionVoice(voice);
+    source.onended = () => complete(voice);
     voice.started = context.currentTime;
     source.start(0, offset);
-    if (loops > 0) source.stop(context.currentTime + remaining);
+    if (loops > 0) source.stop(context.currentTime + remaining / voice.pitch);
   }
 
   async function start(sound, voice) {
@@ -87,11 +115,12 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
       if (closed) return;
       try { await decode(sound); } catch {}
     },
-    play(sound, { receiver, loops = 0, volume = 1, offset = 0 } = {}) {
+    play(sound, { receiver, loops = 0, volume = 1, offset = 0, pitch = 1, position, onEnded } = {}) {
       if (closed) return;
       if (receiver) end(music.get(receiver));
       if (voices.size >= maxVoices) end([...voices].find((voice) => !voice.receiver) ?? voices.values().next().value);
-      const voice = { receiver, volume, loops, offset, requested: waiting ? performance.now() : undefined };
+      const voice = { receiver, volume, loops, offset, pitch, position, onEnded,
+        requested: waiting ? performance.now() : undefined };
       voices.add(voice);
       if (receiver) music.set(receiver, voice);
       start(sound, voice).catch(() => fail(voice));
@@ -101,7 +130,7 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
     currentTime(receiver) {
       const voice = music.get(receiver);
       if (!voice?.source) return voice?.offset;
-      const time = voice.offset + context.currentTime - voice.started;
+      const time = voice.offset + (context.currentTime - voice.started) * voice.pitch;
       const duration = voice.source.buffer.duration;
       return voice.source.loop ? time % duration : Math.min(time, duration);
     },
@@ -110,6 +139,36 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
       if (voice) {
         voice.volume = volume;
         if (voice.gain) voice.gain.gain.value = volume;
+      }
+    },
+    setPitch(receiver, pitch) {
+      const voice = music.get(receiver);
+      if (!voice) return;
+      if (voice.source) {
+        voice.offset += (context.currentTime - voice.started) * voice.pitch;
+        voice.started = context.currentTime;
+        voice.source.playbackRate.value = pitch;
+      }
+      voice.pitch = pitch;
+    },
+    setPosition(receiver, position) {
+      const voice = music.get(receiver);
+      if (!voice) return;
+      voice.position = position;
+      positionVoice(voice);
+    },
+    setListener({ position, orientation }) {
+      const listener = context.listener;
+      if (!listener) return;
+      if (position) {
+        if (listener.positionX) setAxes(listener, 'position', position);
+        else listener.setPosition(...position);
+      }
+      if (orientation) {
+        if (listener.forwardX) {
+          setAxes(listener, 'forward', orientation.slice(0, 3));
+          setAxes(listener, 'up', orientation.slice(3));
+        } else listener.setOrientation(...orientation);
       }
     },
     resume,

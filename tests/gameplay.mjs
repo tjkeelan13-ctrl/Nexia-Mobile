@@ -119,8 +119,8 @@ async function importGame(page, file = gameFile) {
   await page.waitForFunction(() => document.querySelector('#package-status').textContent.includes('Stored on this device'));
 }
 
-test('starts the original Infinity Blade I and completes its intro offline',
-  { skip: !infinityBladeFile, timeout: 240000 }, async (t) => {
+test('opens the original Infinity Blade I encounter through the offline launcher',
+  { skip: !infinityBladeFile, timeout: 660000 }, async (t) => {
     const profile = await mkdtemp(join(tmpdir(), 'nexia-infinity-test-'));
     t.after(() => rm(profile, { recursive: true, force: true }));
     await withLauncher(t, async ({ context, page }) => {
@@ -131,41 +131,41 @@ test('starts the original Infinity Blade I and completes its intro offline',
       await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
       await context.setOffline(true);
 
-      const execution = page.evaluate(async () => {
-        const [{ openStorage }, { openIosBundle }, { runIosBundle }, module] = await Promise.all([
-          import('./storage.js'), import('./package.js'), import('./engine/ios-bootstrap.mjs'),
-          fetch('./engine/runtime.wasm').then((response) => WebAssembly.instantiateStreaming(response)),
-        ]);
-        const { file } = await (await openStorage()).activePackage();
-        const bundle = await openIosBundle(file);
-        const canvas = document.createElement('canvas');
-        const stage = document.createElement('div');
-        stage.style.cssText = 'position:relative;width:480px;height:320px';
-        stage.append(canvas);
-        document.body.replaceChildren(stage);
-        const stop = new AbortController();
-        const timeout = setTimeout(() => stop.abort(), 150000);
-        let movieSeconds = 0;
-        stage.addEventListener('ended', (event) => {
-          movieSeconds = event.target.currentTime;
-          setTimeout(() => stop.abort(), 250);
-        }, { capture: true, once: true });
-        try {
-          const report = await runIosBundle(module.instance.exports, bundle, {
-            graphics: { canvas }, signal: stop.signal,
-          });
-          return { ...report, movieSeconds };
-        } finally {
-          clearTimeout(timeout);
-        }
+      await page.evaluate(() => {
+        document.addEventListener('ended', (event) => {
+          if (event.target instanceof HTMLVideoElement) window.originalIntroDuration = event.target.currentTime;
+        }, true);
       });
-      void page.getByRole('button', { name: 'Play intro video' }).click({ timeout: 45000 }).catch(() => {});
-      const report = await execution;
-      assert.equal(report.initializers, 64);
-      assert.equal(report.completed, report.initializers);
-      assert.ok(report.launch?.graphics, JSON.stringify(report));
-      assert.ok(report.movieSeconds >= 66 && report.movieSeconds < 67, JSON.stringify(report));
-      assert.equal(report.launch.videoFailures ?? 0, 0);
+      await page.getByRole('button', { name: 'Play', exact: true }).click();
+      void page.getByRole('button', { name: 'Play intro video' }).click({ timeout: 90000 }).catch(() => {});
+      await page.locator('#game[data-native-landscape]').waitFor({ timeout: 420000 });
+      const movieSeconds = await page.evaluate(() => window.originalIntroDuration);
+      assert.ok(movieSeconds >= 66 && movieSeconds < 67, `Unexpected intro playback time ${movieSeconds}`);
+      const start = page.locator('.game-surface canvas[aria-hidden=true]');
+      await start.waitFor({ timeout: 30000 });
+      await page.locator('#play-options').waitFor({ timeout: 30000 });
+      // Wait for the original Start artwork to paint before tapping its center.
+      await page.waitForFunction(() => {
+        const overlay = document.querySelector('.game-surface canvas[aria-hidden=true]');
+        if (!overlay) return false;
+        const pixel = overlay.getContext('2d').getImageData(426, 272, 1, 1).data;
+        return pixel[0] > 175 && pixel[1] > 175 && pixel[2] > 175 && pixel[3] > 200;
+      });
+      await touch(page, 426, 272);
+      await page.waitForFunction(() => {
+        const canvas = new OffscreenCanvas(100, 60);
+        const context = canvas.getContext('2d');
+        context.drawImage(document.querySelector('#game'), 0, 0, canvas.width, canvas.height);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        let lit = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i] + pixels[i + 1] + pixels[i + 2] > 90) lit++;
+        }
+        return lit > 1200;
+      }, undefined, { timeout: 180000, polling: 500 });
+      await start.waitFor({ state: 'hidden', timeout: 30000 });
+      assert.equal(await page.locator('#play-screen').isVisible(), true);
+      assert.equal(await page.locator('#engine-status').textContent(), 'Original engine running.');
     }, { landscape: true, storageDirectory: profile });
   });
 

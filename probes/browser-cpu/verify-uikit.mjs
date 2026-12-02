@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { createGuest } from './guest.mjs';
+import { deflateSync, inflateSync } from 'node:zlib';
+import { createGuest, dispatchGuest } from './guest.mjs';
 import { bindIosAlerts } from './ios-alerts.mjs';
+import { bindIosAudio } from './ios-audio.mjs';
 import { bindIosBlocks } from './ios-blocks.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
 import { bindIosFoundation } from './ios-foundation.mjs';
@@ -8,7 +10,7 @@ import { bindIosGameKit } from './ios-gamekit.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
 import { bindIosStoreKit } from './ios-storekit.mjs';
-import { bindIosText } from './ios-text.mjs';
+import { bindIosText, floatFromWord, wordFromFloat } from './ios-text.mjs';
 import { bindIosTouches } from './ios-touches.mjs';
 import { parseNib } from './nib.mjs';
 import { createObjc } from './objc.mjs';
@@ -35,13 +37,26 @@ async function launchFixture(guest) {
   const metaData = 0x2240;
   const methods = 0x2300;
   const ivars = 0x2350;
+  const child = 0x2160;
+  const childData = 0x2280;
+  const childIvars = 0x23a0;
+  const classMethods = 0x23e0;
   const init = 0x2400;
   const launch = 0x2420;
-  const objc = createObjc(guest, { classList: { address: 0x2000, count: 1 } });
+  const initialize = 0x2440;
+  const initializeCount = 0x2480;
+  const objc = createObjc(guest, { classList: { address: 0x2000, count: 2 } });
   const words = [
-    [0x2000, cls], [cls, meta], [cls + 4, objc.hostClass('UIView')], [cls + 16, data],
+    [0x2000, child], [0x2004, cls], [cls, meta], [cls + 4, objc.hostClass('UIView')], [cls + 16, data],
+    [child + 4, cls], [child + 16, childData],
+    [childData + 4, 4], [childData + 8, 8], [childData + 16, objc.cString('FixtureChild')], [childData + 28, childIvars],
+    [childIvars, 20], [childIvars + 4, 1], [childIvars + 8, 0x23d0], [childIvars + 12, objc.cString('childFlag')],
+    [childIvars + 20, 2], [childIvars + 24, 4], [0x23d0, 4],
     [meta + 4, objc.hostClass('UIView')], [meta + 16, metaData],
     [metaData + 8, 8], [metaData + 16, objc.cString('FixtureView')],
+    [metaData + 20, classMethods],
+    [classMethods, 12], [classMethods + 4, 1],
+    [classMethods + 8, objc.cString('initialize')], [classMethods + 16, initialize],
     [data + 8, 8], [data + 16, objc.cString('FixtureView')], [data + 20, methods], [data + 28, ivars],
     [methods, 12], [methods + 4, 2],
     [methods + 8, objc.cString('initWithCoder:')], [methods + 16, init],
@@ -49,6 +64,8 @@ async function launchFixture(guest) {
     [ivars, 20], [ivars + 4, 1], [ivars + 8, 0x2380], [ivars + 12, objc.cString('fixtureFlag')], [0x2380, 4],
     [init, 0xe3a0102a], [init + 4, 0xe5801004], [init + 8, 0xe12fff1e],
     [launch, 0xe5900004], [launch + 4, 0xe12fff1e],
+    [initialize, 0xe59f100c], [initialize + 4, 0xe5910000], [initialize + 8, 0xe2800001],
+    [initialize + 12, 0xe5810000], [initialize + 16, 0xe12fff1e], [initialize + 20, initializeCount],
   ];
   words.forEach(([address, word]) => guest.writeWord(address, word));
   objc.loadClasses();
@@ -67,15 +84,20 @@ async function launchFixture(guest) {
   ];
   let allocations = 0;
   objc.on('FixtureView', '+alloc', (receiver) => {
+    assert.equal(guest.readWord(initializeCount), 1);
     allocations++;
     return objc.newObject(receiver);
   });
-  const result = await createUIKit(guest, objc, { archive }).launch();
+  const lifecycle = [];
+  objc.on('FixtureView', '-applicationDidBecomeActive:', () => { lifecycle.push('delegate'); });
+  const result = await createUIKit(guest, objc, { archive }, undefined, (name) => { lifecycle.push(name); }).launch();
   assert.equal(allocations, 1);
+  assert.equal(guest.readWord(initializeCount), 1);
+  assert.deepEqual(lifecycle, ['delegate', 'UIApplicationDidBecomeActiveNotification']);
   return { objc, result };
 }
 
-async function verifyServices(guest, objc) {
+async function verifyServices(guest, objc, wasm) {
   bindIosText(guest, objc);
   const resolveClass = objc.resolve('_NSClassFromString');
   const view = objc.classNames.get('FixtureView');
@@ -88,6 +110,10 @@ async function verifyServices(guest, objc) {
   const ivar = guest.call(objc.resolve('_class_getInstanceVariable'), [view, objc.cString('fixtureFlag')]).value;
   assert.equal(guest.string(guest.call(objc.resolve('_ivar_getName'), [ivar]).value), 'fixtureFlag');
   assert.equal(guest.call(objc.resolve('_ivar_getOffset'), [ivar]).value, 4);
+  const child = objc.classNames.get('FixtureChild');
+  const childIvar = guest.call(objc.resolve('_class_getInstanceVariable'), [child, objc.cString('childFlag')]).value;
+  assert.equal(guest.call(objc.resolve('_ivar_getOffset'), [childIvar]).value, 8);
+  assert.equal(guest.call(objc.resolve('_class_getInstanceSize'), [child]).value, 12);
   assert.equal(guest.call(objc.resolve('_class_getIvarLayout'), [view]).value, 0);
   const method = guest.call(objc.resolve('_class_getInstanceMethod'), [view, objc.cString('initWithCoder:')]).value;
   assert.equal(guest.readWord(method + 8), 0x2400);
@@ -111,7 +137,27 @@ async function verifyServices(guest, objc) {
   objc.on('NSObject', '-fixtureValue', () => 20);
   assert.equal((await objc.invoke(fixture, 'fixtureValue')).value, 20);
   let link;
-  createUIKit(guest, objc, { archive: [] }, (href) => { link = href; return true; });
+  const idleTimerChanges = [];
+  createUIKit(guest, objc, { archive: [] }, (href) => { link = href; return true; }, undefined,
+    { setIdleTimerDisabled: (disabled) => idleTimerChanges.push(disabled) });
+  const application = (await objc.invoke(objc.hostClass('UIApplication'), 'sharedApplication')).value;
+  assert.equal((await objc.invoke(application, 'isIdleTimerDisabled')).value, 0);
+  await objc.invoke(application, 'setIdleTimerDisabled:', 1);
+  await objc.invoke(application, 'setIdleTimerDisabled:', 1);
+  assert.equal((await objc.invoke(application, 'isIdleTimerDisabled')).value, 1);
+  await objc.invoke(application, 'setIdleTimerDisabled:', 0);
+  assert.deepEqual(idleTimerChanges, [true, false]);
+  const device = (await objc.invoke(objc.hostClass('UIDevice'), 'currentDevice')).value;
+  assert.equal((await objc.invoke(device, 'isBatteryMonitoringEnabled')).value, 0);
+  await objc.invoke(device, 'setBatteryMonitoringEnabled:', 1);
+  assert.equal((await objc.invoke(device, 'isBatteryMonitoringEnabled')).value, 1);
+  assert.equal((await objc.invoke(device, 'batteryLevel')).value, 0xbf800000);
+  const managerClass = objc.hostClass('CMMotionManager');
+  const motion = (await objc.invoke(managerClass, 'new')).value;
+  assert.ok(motion);
+  assert.equal((await objc.invoke(motion, 'isDeviceMotionAvailable')).value, 0);
+  assert.equal((await objc.invoke(motion, 'isGyroAvailable')).value, 0);
+  objc.release(motion);
   const app = (await objc.invoke(objc.hostClass('UIApplication'), 'sharedApplication')).value;
   const urlClass = objc.hostClass('NSURL');
   const webUrl = (await objc.invoke(urlClass, 'URLWithString:', escaped.value)).value;
@@ -146,6 +192,97 @@ async function verifyServices(guest, objc) {
   assert.deepEqual(storeFailures, [[request, storeError], [queue, storeError]]);
 
   const native = bindIosNative(guest, objc.allocate);
+  const registerUnwind = native('__Unwind_SjLj_Register');
+  const unregisterUnwind = native('__Unwind_SjLj_Unregister');
+  const mainContext = 0x25a0;
+  const childContext = 0x25a4;
+  assert.equal(guest.call(registerUnwind, [mainContext]).stop, 'return');
+  const unwindWorker = guest.hostFunction('fixture-unwind-worker', (args, stack) => {
+    guest.callFromHost(registerUnwind, args.slice(0, 1), stack);
+    assert.equal(guest.readWord(childContext), 0);
+    guest.callFromHost(unregisterUnwind, args.slice(0, 1), stack);
+  });
+  assert.ok(guest.spawn(unwindWorker, [childContext]));
+  assert.equal(guest.drainThreads(), undefined);
+  assert.equal(guest.call(unregisterUnwind, [mainContext]).stop, 'return');
+  const task = guest.readWord(native('_mach_task_self_'));
+  assert.equal(guest.call(native('_task_threads'), [task, 0x25a0, 0x25a4]).value, 46);
+  const getHostname = native('_gethostname');
+  guest.bytes(0x25a0, 12).fill(255);
+  assert.equal(guest.call(getHostname, [0x25a0, 4]).value, 0xffffffff);
+  assert.equal(guest.readWord(guest.call(native('___error')).value), 63);
+  assert.deepEqual([...guest.bytes(0x25a0, 5)], [108, 111, 99, 97, 255]);
+  assert.equal(guest.call(getHostname, [0x25a0, 12]).value, 0);
+  assert.equal(guest.string(0x25a0), 'localhost');
+  const before = Date.now();
+  assert.equal(guest.call(native('_gettimeofday'), [0x25a0, 0x25a8]).value, 0);
+  const micros = guest.readWord(0x25a4);
+  const timestamp = guest.readWord(0x25a0) * 1000 + micros / 1000;
+  assert.ok(micros < 1000000 && timestamp >= before && timestamp <= Date.now());
+  assert.deepEqual([...guest.bytes(0x25a8, 8)], Array(8).fill(0));
+  guest.writeWord(0x25a8, 0x12345678);
+  assert.equal(guest.call(native('_getifaddrs'), [0x25a8]).value | 0, -1);
+  assert.equal(guest.readWord(0x25a8), 0);
+  const zlibInput = 0x2b00;
+  const zlibOutput = 0x2c00;
+  const zlibLength = 0x2d00;
+  const original = Buffer.from('compressed battle asset fixture');
+  const compressed = deflateSync(original);
+  guest.bytes(zlibInput, compressed.length).set(compressed);
+  guest.writeWord(zlibLength, 8);
+  assert.equal((await guest.callAsync(native('_uncompress'),
+    [zlibOutput, zlibLength, zlibInput, compressed.length])).value | 0, -5);
+  guest.writeWord(zlibLength, 256);
+  assert.equal((await guest.callAsync(native('_uncompress'),
+    [zlibOutput, zlibLength, zlibInput, compressed.length])).value, 0);
+  assert.deepEqual(Buffer.from(guest.bytes(zlibOutput, guest.readWord(zlibLength))), original);
+  guest.writeWord(zlibLength, 256);
+  assert.equal((await guest.callAsync(native('_compress'),
+    [zlibInput, zlibLength, zlibOutput, original.length])).value, 0);
+  assert.deepEqual(inflateSync(guest.bytes(zlibInput, guest.readWord(zlibLength))), original);
+  const comparator = guest.hostFunction('fixture-sort', ([left, right]) => guest.readWord(left) - guest.readWord(right));
+  [9, 3, 7, 3].forEach((value, index) => guest.writeWord(zlibInput + index * 4, value));
+  assert.equal(guest.call(native('_qsort'), [zlibInput, 4, 4, comparator]).stop, 'return');
+  assert.deepEqual(Array.from({ length: 4 }, (_, index) => guest.readWord(zlibInput + index * 4)), [3, 3, 7, 9]);
+  const date = new Date(Date.UTC(2024, 6, 1, 12, 34, 56));
+  guest.writeWord(0x25a0, date.getTime() / 1000);
+  assert.equal(guest.call(native('_localtime_r'), [0x25a0, 0x25b0]).value, 0x25b0);
+  assert.deepEqual([0, 4, 8, 12, 16, 20].map((offset) => guest.readWord(0x25b0 + offset)), [
+    date.getSeconds(), date.getMinutes(), date.getHours(), date.getDate(), date.getMonth(), date.getFullYear() - 1900,
+  ]);
+  assert.equal(guest.readWord(0x25d4) | 0, -60 * date.getTimezoneOffset() || 0);
+  assert.ok(guest.string(guest.readWord(0x25d8)));
+  const fmod = native('_fmodf');
+  assert.equal(floatFromWord(guest.call(fmod, [-5.5, 2].map(wordFromFloat)).value), -1.5);
+  assert.equal(floatFromWord(guest.call(fmod, [-2, 2].map(wordFromFloat)).value), -0);
+  assert.equal(floatFromWord(guest.call(native('_roundf'), [wordFromFloat(-1.5)]).value), -2);
+  assert.equal(floatFromWord(guest.call(native('_atan2f'), [1, -1].map(wordFromFloat)).value), Math.fround(3 * Math.PI / 4));
+  assert.equal(floatFromWord(guest.call(native('_exp2f'), [wordFromFloat(-3)]).value), 0.125);
+  assert.equal(floatFromWord(guest.call(native('_ldexpf'), [wordFromFloat(-1), -149]).value), -(2 ** -149));
+  assert.equal(guest.call(native('_ldexp'), [1, 0, 1074]).value, 0);
+  assert.equal(wasm.get_guest_register(1) >>> 0, 0x3ff00000);
+  assert.equal(guest.call(native('_frexp'), [0, 0xc0220000, 0x25a0]).value, 0);
+  assert.equal(wasm.get_guest_register(1) >>> 0, 0xbfe20000);
+  assert.equal(guest.readWord(0x25a0), 4);
+  assert.equal(guest.call(native('___divmodsi4'), [-17, 5, 0x25a0]).value | 0, -3);
+  assert.equal(guest.readWord(0x25a0) | 0, -2);
+  assert.equal(guest.call(native('_atoi'), [objc.cString(' -168p')]).value | 0, -168);
+  const wideCString = (text) => {
+    const words = [...Array.from(text, (character) => character.codePointAt(0)), 0];
+    const address = objc.allocate(words.length * 4);
+    words.forEach((word, index) => guest.writeWord(address + index * 4, word));
+    return address;
+  };
+  const logCount = guest.call(native('_wprintf'), [wideCString('%ls %d'), wideCString('Å𝄞'), -42]);
+  assert.equal(logCount.value, 6);
+  const copy = native('_memcpy');
+  const copySource = objc.allocate(8);
+  guest.bytes(copySource, 4).set([11, 22, 33, 44]);
+  assert.equal(guest.call(copy, [0x25a0, copySource, 4]).value, 0x25a0);
+  assert.deepEqual([...guest.bytes(0x25a0, 4)], [11, 22, 33, 44]);
+  assert.equal(guest.call(native('_memmove'), [0x25a1, 0x25a0, 4]).value, 0x25a1);
+  assert.deepEqual([...guest.bytes(0x25a0, 5)], [11, 11, 22, 33, 44]);
+  assert.equal(guest.call(copy, [0x25a0, 0, 1]).stop, 'memory-fault');
   const message = 0x25a0;
   const digest = 0x25b0;
   guest.bytes(message, 3).set([97, 98, 99]);
@@ -191,11 +328,18 @@ async function verifyServices(guest, objc) {
   const resources = iosResources(undefined, null, { commit: async (value) => { saved = value; } },
     { CFBundleIdentifier: 'example.fixture' });
   const files = bindIosFiles(guest, objc, resources);
+  const stdout = guest.readWord(files('___stdoutp'));
+  assert.ok(stdout);
+  const flush = files('_fflush');
+  assert.equal(guest.call(flush, [stdout]).value, 0);
   const bundle = guest.call(objc.message, [objc.hostClass('NSBundle'), objc.cString('mainBundle')]).value;
   const bundleId = guest.call(objc.message, [bundle, objc.cString('objectForInfoDictionaryKey:'),
     objc.stringObject('CFBundleIdentifier')]);
   assert.equal(bundleId.stop, 'return');
   assert.equal(objc.readString(bundleId.value), 'example.fixture');
+  const negativeNumber = (await objc.invoke(objc.hostClass('NSNumber'), 'numberWithInt:', 0xffffffff)).value;
+  assert.equal((await objc.invoke(negativeNumber, 'integerValue')).value, 0xffffffff);
+  objc.release(negativeNumber);
   const defaults = (await objc.invoke(objc.hostClass('NSUserDefaults'), 'standardUserDefaults')).value;
   const preference = objc.stringObject('fixture-setting');
   const languages = (await objc.invoke(defaults, 'objectForKey:', objc.stringObject('AppleLanguages'))).value;
@@ -208,12 +352,24 @@ async function verifyServices(guest, objc) {
   const writable = (await guest.callAsync(open, [path, objc.cString('wb')])).value;
   guest.bytes(0x2700, 3).set([9, 3, 7]);
   assert.equal(guest.call(files('_fwrite'), [0x2700, 1, 3, writable]).value, 3);
-  assert.equal((await guest.callAsync(files('_fclose'), [writable])).value, 0);
+  assert.equal((await guest.callAsync(flush, [writable])).value, 0);
   assert.deepEqual([...iosResources(undefined, saved).documents.get('save.dat')], [9, 3, 7]);
+  assert.equal((await guest.callAsync(files('_fclose'), [writable])).value, 0);
   const readable = (await guest.callAsync(open, [path, objc.cString('rb')])).value;
   assert.equal(guest.call(files('_fread'), [0x2710, 1, 4, readable]).value, 3);
   assert.deepEqual([...guest.bytes(0x2710, 3)], [9, 3, 7]);
   await guest.callAsync(files('_fclose'), [readable]);
+  const lowLevel = objc.cString('/Documents/low-level.sav');
+  const descriptor = (await guest.callAsync(files('_open'), [lowLevel, 0x0601, 0o600])).value;
+  assert.equal(descriptor, 3);
+  assert.equal(guest.call(files('_write'), [descriptor, 0x2700, 3]).value, 3);
+  assert.equal((await guest.callAsync(files('_fsync'), [descriptor])).value, 0);
+  assert.equal((await guest.callAsync(files('_close'), [descriptor])).value, 0);
+  assert.deepEqual([...iosResources(undefined, saved).documents.get('low-level.sav')], [9, 3, 7]);
+  const reopened = (await guest.callAsync(files('_open'), [lowLevel, 0])).value;
+  assert.equal(guest.call(files('_read'), [reopened, 0x2710, 4]).value, 3);
+  assert.deepEqual([...guest.bytes(0x2710, 3)], [9, 3, 7]);
+  await guest.callAsync(files('_close'), [reopened]);
 
   const paths = guest.call(files('_NSSearchPathForDirectoriesInDomains'), [14, 1, 1]).value;
   const destination = guest.call(objc.message, [paths, objc.cString('objectAtIndex:'), 0]).value;
@@ -225,6 +381,8 @@ async function verifyServices(guest, objc) {
   assert.equal(objc.objects.get(folderUrl).path, folder);
   assert.equal(objc.objects.get(folderUrl).directory, true);
   const manager = guest.call(objc.message, [objc.hostClass('NSFileManager'), objc.cString('defaultManager')]).value;
+  const name = await objc.invoke(manager, 'stringWithFileSystemRepresentation:length:', objc.cString('épée.bin-extra'), 10);
+  assert.equal(objc.readString(name.value), 'épée.bin');
   assert.equal(guest.call(objc.message, [manager, objc.cString('fileExistsAtPath:'), objc.stringObject(folder)]).value, 1);
   const marker = objc.stringObject(folder + '/marker');
   assert.equal((await objc.invoke(manager, 'createFileAtPath:contents:attributes:', marker, 0)).value, 1);
@@ -237,6 +395,43 @@ async function verifyServices(guest, objc) {
   assert.deepEqual([...savedFiles.get('__nexia_library/application-support/progress/save.dat')], [9, 3, 7]);
   assert.equal(savedFiles.get('__nexia_library/application-support/progress/marker').length, 0);
   assert.deepEqual([...savedFiles.get('save.dat')], [9, 3, 7]);
+  const volume = await objc.invoke(manager, 'attributesOfFileSystemForPath:error:', objc.stringObject(folder), 0);
+  const capacity = (await objc.invoke(volume.value, 'objectForKey:', objc.stringObject('NSFileSystemSize'))).value;
+  const available = (await objc.invoke(volume.value, 'objectForKey:', objc.stringObject('NSFileSystemFreeSize'))).value;
+  assert.equal((await objc.invoke(capacity, 'unsignedLongLongValue')).value, 4 * 1024 * 1024);
+  assert.ok((await objc.invoke(available, 'unsignedLongLongValue')).value < 4 * 1024 * 1024);
+  const keys = (await objc.invoke(volume.value, 'keyEnumerator')).value;
+  const firstKey = (await objc.invoke(keys, 'nextObject')).value;
+  const secondKey = (await objc.invoke(keys, 'nextObject')).value;
+  assert.deepEqual(new Set([firstKey, secondKey].map(objc.readString)),
+    new Set(['NSFileSystemSize', 'NSFileSystemFreeSize']));
+  assert.equal((await objc.invoke(keys, 'nextObject')).value, 0);
+  const listing = await objc.invoke(manager, 'contentsOfDirectoryAtPath:error:', objc.stringObject(folder), 0);
+  assert.deepEqual(objc.objects.get(listing.value).items.map(objc.readString).sort(), ['marker', 'save.dat']);
+  const missing = await objc.invoke(manager, 'contentsOfDirectoryAtPath:error:', marker, 0);
+  assert.equal(missing.value, 0);
+  const unsorted = ['z', 'Apple', 'beta'].map(objc.stringObject);
+  const array = objc.newObject(objc.hostClass('NSArray'), { items: unsorted });
+  const sorted = await objc.invoke(array, 'sortedArrayUsingSelector:', objc.cString('caseInsensitiveCompare:'));
+  assert.deepEqual(objc.objects.get(sorted.value).items.map(objc.readString), ['Apple', 'beta', 'z']);
+  assert.deepEqual(unsorted.map(objc.readString), ['z', 'Apple', 'beta']);
+  const shared = objc.newObject(objc.hostClass('NSMutableString'), { text: 'before' });
+  const dictionaryClass = objc.hostClass('NSMutableDictionary');
+  const source = objc.newObject(dictionaryClass, { values: new Map([['key', shared]]) });
+  const copied = await objc.invoke(objc.newObject(dictionaryClass), 'initWithDictionary:copyItems:', source, 1);
+  assert.equal(copied.stop, 'return');
+  await objc.invoke(shared, 'setString:', objc.stringObject('after'));
+  const snapshot = await objc.invoke(copied.value, 'objectForKey:', objc.stringObject('key'));
+  assert.equal(objc.readString(snapshot.value), 'before');
+  const empty = await objc.invoke(objc.newObject(dictionaryClass), 'initWithDictionary:copyItems:', 0, 1);
+  assert.equal((await objc.invoke(empty.value, 'count')).value, 0);
+  assert.equal((await objc.invoke(empty.value, 'setValuesForKeysWithDictionary:', copied.value)).stop, 'return');
+  const merged = await objc.invoke(empty.value, 'objectForKey:', objc.stringObject('key'));
+  assert.equal(merged.value, snapshot.value);
+  const component = await objc.invoke(objc.stringObject(folder + '/A🌟/'), 'lastPathComponent');
+  assert.equal(objc.readString(component.value), 'A🌟');
+  const encoded = await objc.invoke(component.value, 'cStringUsingEncoding:', 0x8c000100);
+  assert.deepEqual([0, 4, 8].map((offset) => guest.readWord(encoded.value + offset)), [65, 0x1f31f, 0]);
   const archiver = objc.hostClass('NSKeyedArchiver');
   const archive = 'archiveRootObject:toFile:';
   const analytics = objc.stringObject('/Library/Application Support/FlurryFiles/.flurryPropertiesData-fixture.archive');
@@ -289,8 +484,41 @@ async function verifyServices(guest, objc) {
   await alerts.drain();
   assert.deepEqual(selected, [alert, 1]);
 
+  let completedAudio;
+  let playerCallback;
+  const audio = bindIosAudio(guest, objc, undefined, { play(_sound, { onEnded }) { completedAudio = onEnded; } });
+  const player = objc.newObject(objc.hostClass('AVAudioPlayer'), { sound: {}, loops: 0, volume: 1, currentTime: 0 });
+  objc.on('NSObject', '-audioPlayerDidFinishPlaying:successfully:', (receiver, finished, success) => {
+    playerCallback = [receiver, finished, success];
+  });
+  await objc.invoke(player, 'setDelegate:', target);
+  assert.equal((await objc.invoke(player, 'play')).value, 1);
+  completedAudio();
+  await audio.drain();
+  assert.deepEqual(playerCallback, [target, player, 1]);
+  assert.equal((await objc.invoke(player, 'isPlaying')).value, 0);
+  const poolClass = objc.hostClass('NSAutoreleasePool');
+  const pool = objc.newObject(poolClass);
+  await objc.invoke(pool, 'init');
+  const scopedObject = objc.newObject(objc.hostClass('NSObject'));
+  await objc.invoke(scopedObject, 'autorelease');
+  objc.drainAutoreleased();
+  assert.ok(objc.objects.has(scopedObject));
+  await objc.invoke(pool, 'drain');
+  assert.equal(objc.objects.has(scopedObject), false);
+
   const rendererView = objc.newObject(objc.hostClass('UIWindow'));
   const touchDispatcher = bindIosTouches(guest, objc);
+  const timedTouch = objc.newObject(objc.hostClass('UITouch'), {
+    timestamp: 1.25, x: 240, y: 294, pixelsPerPoint: 2,
+  });
+  assert.equal(guest.call(objc.message, [timedTouch, objc.cString('timestamp')]).value, 0);
+  assert.equal(wasm.get_guest_register(1) >>> 0, 0x3ff40000);
+  const pointOut = objc.allocate(8);
+  assert.equal(guest.call(objc.resolve('_objc_msgSend_stret'),
+    [pointOut, timedTouch, objc.cString('locationInView:'), rendererView]).stop, 'return');
+  assert.deepEqual([guest.readWord(pointOut), guest.readWord(pointOut + 4)].map(floatFromWord), [120, 147]);
+  objc.release(timedTouch);
   // The legacy game view overrides the UIKit getter without calling the setter.
   objc.on('UIWindow', '-isMultipleTouchEnabled', () => 1);
   const received = [];
@@ -384,6 +612,70 @@ async function verifyGameKitAndDispatch(guest, objc) {
   assert.equal(invocations[1].error, 0);
   assert.equal(objc.objects.get(captured).references, 1);
 
+  const createQueue = blocks.resolve('_dispatch_queue_create');
+  const serial = guest.call(createQueue, [objc.cString('fixture.serial'), 0]).value;
+  const signalQueue = guest.call(createQueue, [objc.cString('fixture.signal'), 0]).value;
+  const createSemaphore = blocks.resolve('_dispatch_semaphore_create');
+  const semaphore = guest.call(createSemaphore, [0]).value;
+  const wait = blocks.resolve('_dispatch_semaphore_wait');
+  const signal = blocks.resolve('_dispatch_semaphore_signal');
+  const currentQueue = blocks.resolve('_dispatch_get_current_queue');
+  const sync = blocks.resolve('_dispatch_sync');
+  const order = [];
+  function globalBlock(name, handler) {
+    const address = objc.allocate(20);
+    const functionAddress = guest.hostFunction(name, handler);
+    [blocks.resolve('__NSConcreteGlobalBlock'), 1 << 28, 0, functionAddress, 0]
+      .forEach((word, index) => guest.writeWord(address + index * 4, word));
+    return address;
+  }
+  const achievementResults = [];
+  const achievementBlock = globalBlock('fixture-gamekit-achievements', ([, list, failure]) => {
+    achievementResults.push([list, failure]);
+  });
+  const descriptions = objc.hostClass('GKAchievementDescription');
+  const achievements = objc.hostClass('GKAchievement');
+  assert.equal((await objc.invoke(descriptions, 'loadAchievementDescriptionsWithCompletionHandler:', achievementBlock)).stop, 'return');
+  assert.equal((await objc.invoke(achievements, 'loadAchievementsWithCompletionHandler:', achievementBlock)).stop, 'return');
+  assert.deepEqual(achievementResults, []);
+  await gameKit();
+  await gameKit();
+  assert.deepEqual(achievementResults, [[0, error], [0, error]]);
+  const waiting = globalBlock('fixture-dispatch-wait', (_args, stack) => {
+    assert.equal(guest.callFromHost(currentQueue, [], stack), serial);
+    order.push('wait');
+    return dispatchGuest(wait, [semaphore, 0, 0xffffffff, 0xffffffff]);
+  });
+  const signaling = globalBlock('fixture-dispatch-signal', (_args, stack) => {
+    assert.equal(guest.callFromHost(currentQueue, [], stack), signalQueue);
+    order.push('signal');
+    assert.equal(guest.callFromHost(signal, [semaphore], stack), 1);
+  });
+  const barrier = globalBlock('fixture-dispatch-barrier', () => { order.push('barrier'); });
+  [blocks.resolve('__NSConcreteStackBlock'), 1 << 25, 0, body, descriptor, captured]
+    .forEach((word, index) => guest.writeWord(block + index * 4, word));
+  assert.equal(guest.call(wait, [semaphore, 0, 0, 0]).value, 1);
+  assert.equal(guest.call(dispatch, [serial, waiting]).stop, 'return');
+  assert.equal(guest.call(dispatch, [serial, block]).stop, 'return');
+  assert.equal(guest.drainThreads(), undefined);
+  assert.deepEqual(order, ['wait']);
+  assert.equal(objc.objects.get(captured).references, 2);
+  assert.equal((await guest.callAsync(sync, [signalQueue, signaling])).stop, 'return');
+  assert.equal((await guest.callAsync(sync, [serial, barrier])).stop, 'return');
+  assert.deepEqual(order, ['wait', 'signal', 'barrier']);
+  assert.equal(invocations.length, 3);
+  assert.equal(objc.objects.get(captured).references, 1);
+  const once = blocks.resolve('_dispatch_once');
+  const predicate = objc.allocate(4);
+  guest.writeWord(predicate, 0);
+  guest.call(once, [predicate, barrier]);
+  guest.call(once, [predicate, barrier]);
+  assert.deepEqual(order, ['wait', 'signal', 'barrier', 'barrier']);
+  for (const handle of [serial, signalQueue, semaphore]) {
+    assert.equal(guest.call(blocks.resolve('_dispatch_release'), [handle]).stop, 'return');
+  }
+  blocks.close();
+
   const score = (await objc.invoke(objc.hostClass('GKScore'), 'alloc')).value;
   await objc.invoke(score, 'initWithCategory:', objc.stringObject('fixture-board'));
   await objc.invoke(score, 'setValue:', 0xfffffffe, 0xffffffff);
@@ -437,7 +729,7 @@ export async function verifyUIKit(wasm) {
     assert.equal(result.initialized, 2);
     assert.equal(result.value, 42);
 
-    await verifyServices(guest, objc);
+    await verifyServices(guest, objc, wasm);
     await verifyGameKitAndDispatch(guest, objc);
   } finally {
     guest.close();

@@ -88,6 +88,85 @@ vectorCode.set(Buffer.from([
 assert.deepEqual(probeImage(instance.exports, parseExecutable(vectorCode), 32), {
   pc: 0x10c4, r0: 18, stop: 'supervisor-call', supervisorCall: 7,
 });
+const oddScalarRegister = fixture({ arm: false });
+oddScalarRegister.writeUInt32LE(0x11223344, 100);
+oddScalarRegister.writeUInt32LE(0x55667788, 104);
+oddScalarRegister.set(Buffer.from([
+  0x41, 0xec, 0x13, 0x0b, // vmov d3, r0, r1
+  0x13, 0xee, 0x90, 0x2a, // vmov r2, s7
+  0x10, 0x46, // mov r0, r2
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(oddScalarRegister), 32), {
+  pc: 0x10bc, r0: 0x55667788, stop: 'supervisor-call', supervisorCall: 7,
+});
+oddScalarRegister.set(Buffer.from([
+  0x03, 0xee, 0x90, 0x0a, // vmov s7, r0
+  0x51, 0xec, 0x13, 0x0b, // vmov r0, r1, d3
+  0x08, 0x46, // mov r0, r1
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(oddScalarRegister), 32), {
+  pc: 0x10bc, r0: 0x11223344, stop: 'supervisor-call', supervisorCall: 7,
+});
+const floatVectorCode = fixture({ arm: false });
+floatVectorCode.writeUInt32LE(0x3fc00000, 100); // r0 = 1.5
+floatVectorCode.writeUInt32LE(0x40000000, 104); // r1 = 2.0
+floatVectorCode.writeUInt32LE(0xc0000000, 108); // r2 = -2.0
+floatVectorCode.set(Buffer.from([
+  0xa0, 0xee, 0x10, 0x0b, // vdup.32 q0, r0
+  0x42, 0xec, 0x12, 0x1b, // vmov d2, r1, r2
+  0xe0, 0xff, 0x62, 0x89, // vmul.f32 q12, q0, d2[1]
+  0x51, 0xec, 0x39, 0x0b, // vmov r0, r1, d25
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(floatVectorCode), 32), {
+  pc: 0x10c2, r0: 0xc0400000, stop: 'supervisor-call', supervisorCall: 7,
+});
+floatVectorCode.writeUInt32LE(0x80000001, 108); // negative subnormal
+assert.deepEqual(probeImage(instance.exports, parseExecutable(floatVectorCode), 32), {
+  pc: 0x10c2, r0: 0x80000000, stop: 'supervisor-call', supervisorCall: 7,
+});
+const floatCompare = fixture({ arm: false });
+floatCompare.writeUInt32LE(0x3fc00000, 100);
+floatCompare.writeUInt32LE(0x3fc00000, 104);
+floatCompare.set(Buffer.from([
+  0xa0, 0xee, 0x10, 0x0b, // vdup.32 q0, r0
+  0xa2, 0xee, 0x10, 0x1b, // vdup.32 q1, r1
+  0x40, 0xff, 0x42, 0x8e, // vcge.f32 q12, q0, q1
+  0x51, 0xec, 0x39, 0x0b, // vmov r0, r1, d25
+  0x07, 0xdf, // svc #7
+]), 176);
+const compareResult = (mask) => ({ pc: 0x10c2, r0: mask, stop: 'supervisor-call', supervisorCall: 7 });
+assert.deepEqual(probeImage(instance.exports, parseExecutable(floatCompare), 32), compareResult(0xffffffff));
+floatCompare[184] = 0x60; // vcgt.f32
+assert.deepEqual(probeImage(instance.exports, parseExecutable(floatCompare), 32), compareResult(0));
+floatCompare[184] = 0x40; // vcge.f32 with a NaN operand
+floatCompare.writeUInt32LE(0x7fc00000, 104);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(floatCompare), 32), compareResult(0));
+const vectorImmediate = fixture({ arm: false });
+vectorImmediate.set(Buffer.from([
+  0x80, 0xff, 0x30, 0x24, // vmvn.i32 d2, #0x800000
+  0x51, 0xec, 0x12, 0x0b, // vmov r0, r1, d2
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(vectorImmediate), 32), {
+  pc: 0x10ba, r0: 0xff7fffff, stop: 'supervisor-call', supervisorCall: 7,
+});
+vectorImmediate.set(Buffer.from([
+  0x80, 0xef, 0x15, 0x00, // vmov.i32 d0, #5
+  0x80, 0xef, 0x12, 0x03, // vorr.i32 d0, #0x200
+  0x51, 0xec, 0x10, 0x0b, // vmov r0, r1, d0
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(vectorImmediate), 32), {
+  pc: 0x10be, r0: 0x205, stop: 'supervisor-call', supervisorCall: 7,
+});
+vectorImmediate.set(vectorImmediate.subarray(184, 190).slice(), 188);
+vectorImmediate.set(Buffer.from([0x80, 0xef, 0x32, 0x03]), 184); // vbic.i32 d0, #0x200
+assert.deepEqual(probeImage(instance.exports, parseExecutable(vectorImmediate), 32), {
+  pc: 0x10c2, r0: 5, stop: 'supervisor-call', supervisorCall: 7,
+});
 const laneCode = fixture({ arm: false });
 laneCode.writeUInt32LE(7, 68); // writable output in the test segment
 laneCode.writeUInt32LE(7, 72);
@@ -103,6 +182,48 @@ laneCode.set(Buffer.from([
 ]), 176);
 assert.deepEqual(probeImage(instance.exports, parseExecutable(laneCode), 32), {
   pc: 0x10c8, r0: 0x22221111, stop: 'supervisor-call', supervisorCall: 7,
+});
+const permutedLanes = fixture({ arm: false });
+[1, 2, 3, 4].forEach((value, register) => permutedLanes.writeUInt32LE(value, 100 + register * 4));
+permutedLanes.set(Buffer.from([
+  0x41, 0xec, 0x10, 0x0b, // vmov d0, r0, r1
+  0x41, 0xec, 0x11, 0x0b, // vmov d1, r0, r1
+  0x43, 0xec, 0x12, 0x2b, // vmov d2, r2, r3
+  0x43, 0xec, 0x13, 0x2b, // vmov d3, r2, r3
+  0xba, 0xff, 0xc2, 0x01, // vzip.32 q0, q1
+  0x51, 0xec, 0x12, 0x0b, // vmov r0, r1, d2
+  0x08, 0x46, // mov r0, r1
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(permutedLanes), 32), {
+  pc: 0x10cc, r0: 3, stop: 'supervisor-call', supervisorCall: 7,
+});
+permutedLanes[194] = 0x42; // vuzp.32 q0, q1
+assert.deepEqual(probeImage(instance.exports, parseExecutable(permutedLanes), 32), {
+  pc: 0x10cc, r0: 2, stop: 'supervisor-call', supervisorCall: 7,
+});
+permutedLanes[194] = 0xc2;
+permutedLanes[195] = 0x00; // vtrn.32 q0, q1
+assert.deepEqual(probeImage(instance.exports, parseExecutable(permutedLanes), 32), {
+  pc: 0x10cc, r0: 4, stop: 'supervisor-call', supervisorCall: 7,
+});
+const replicatedLoad = fixture({ arm: false });
+replicatedLoad.writeUInt32LE(0x10c8, 100); // r0 points to the scalar
+replicatedLoad.writeUInt32LE(0x12345678, 200);
+replicatedLoad.set(Buffer.from([
+  0xe0, 0xf9, 0xbd, 0x0c, // vld1.32 {d16[], d17[]}, [r0:32]!
+  0x07, 0xdf, // svc #7
+]), 176);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(replicatedLoad), 32), {
+  pc: 0x10b6, r0: 0x10cc, stop: 'supervisor-call', supervisorCall: 7,
+});
+replicatedLoad.set(Buffer.from([
+  0x51, 0xec, 0x31, 0x0b, // vmov r0, r1, d17
+  0x08, 0x46, // mov r0, r1
+  0x07, 0xdf, // svc #7
+]), 180);
+assert.deepEqual(probeImage(instance.exports, parseExecutable(replicatedLoad), 32), {
+  pc: 0x10bc, r0: 0x12345678, stop: 'supervisor-call', supervisorCall: 7,
 });
 const malformed = fixture();
 malformed.writeUInt32LE(1, 32);

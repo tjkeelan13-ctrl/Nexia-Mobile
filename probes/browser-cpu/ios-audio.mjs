@@ -103,6 +103,7 @@ export function decodeWave(bytes) {
 
 export function bindIosAudio(guest, objc, resources, output) {
   const sounds = new Map();
+  const completions = [];
   let next = 1;
   let decoded = 0;
   let requested = 0;
@@ -181,13 +182,29 @@ export function bindIosAudio(guest, objc, resources, output) {
     void output?.prepare?.(sound);
     return 1;
   });
-  objc.on('AVAudioPlayer', '-play', (receiver) => {
+  function playPlayer(receiver) {
     const player = objc.objects.get(receiver);
-    player.playing = Boolean(play(player.sound, { receiver, loops: player.loops, volume: player.volume, offset: player.currentTime }));
+    const playback = (player.playback ?? 0) + 1;
+    player.playback = playback;
+    player.playing = Boolean(play(player.sound, {
+      receiver, loops: player.loops, volume: player.volume, offset: player.currentTime,
+      onEnded() {
+        if (objc.objects.get(receiver) !== player || player.playback !== playback) return;
+        player.playing = false;
+        player.currentTime = 0;
+        if (player.delegate && completions.length < 64) completions.push({ receiver, player, playback });
+      },
+    }));
     return Number(player.playing);
+  }
+  objc.on('AVAudioPlayer', '-play', playPlayer);
+  objc.on('AVAudioPlayer', '-setDelegate:', (receiver, delegate) => {
+    objc.objects.get(receiver).delegate = delegate;
   });
+  objc.on('AVAudioPlayer', '-delegate', (receiver) => objc.objects.get(receiver).delegate ?? 0);
   function stop(receiver) {
     const player = objc.objects.get(receiver);
+    player.playback = (player.playback ?? 0) + 1;
     player.currentTime = output?.currentTime?.(receiver) ?? player.currentTime;
     output?.stop(receiver);
     player.playing = false;
@@ -204,8 +221,7 @@ export function bindIosAudio(guest, objc, resources, output) {
     if (!Number.isFinite(time)) return;
     const player = objc.objects.get(receiver);
     player.currentTime = Math.max(0, time);
-    if (output?.isPlaying?.(receiver)) play(player.sound,
-      { receiver, loops: player.loops, volume: player.volume, offset: player.currentTime });
+    if (output?.isPlaying?.(receiver)) playPlayer(receiver);
   });
   objc.on('AVAudioPlayer', '-currentTime', (receiver) =>
     doubleResult(output?.currentTime?.(receiver) ?? objc.objects.get(receiver).currentTime));
@@ -264,8 +280,18 @@ export function bindIosAudio(guest, objc, resources, output) {
       return 0;
     },
   };
-  const openAl = bindIosOpenAl(guest, load, play, (receiver) => output?.stop(receiver));
+  const openAl = bindIosOpenAl(guest, load, play, (receiver) => output?.stop(receiver), output);
   return {
+    async drain() {
+      const completion = completions.shift();
+      if (!completion) return;
+      const { receiver, player, playback } = completion;
+      if (objc.objects.get(receiver) !== player || player.playback !== playback) return;
+      const selector = 'audioPlayerDidFinishPlaying:successfully:';
+      if (!objc.find(objc.objects.get(player.delegate)?.cls, selector)) return;
+      const result = await objc.invoke(player.delegate, selector, receiver, 1);
+      if (result.stop !== 'return') return result;
+    },
     resolve(name) {
       if (name.startsWith(prefix) && categoryNames.has(name.slice(prefix.length))) {
         if (!categoryConstants.has(name)) {

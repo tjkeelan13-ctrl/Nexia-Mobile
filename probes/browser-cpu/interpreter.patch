@@ -336,7 +336,7 @@ index 3f8f4cf..d4a46de 100644
          let rt = ((insn >> 12) & 0xf) as usize;
          let l = (insn >> 20) & 1 != 0;
 diff --git a/src/interpreter/vfp.rs b/src/interpreter/vfp.rs
-index 6482e6d..e993c39 100644
+index 6482e6d..dc95177 100644
 --- a/src/interpreter/vfp.rs
 +++ b/src/interpreter/vfp.rs
 @@ -21,7 +21,7 @@
@@ -422,7 +422,50 @@ index 6482e6d..e993c39 100644
          let next = pc.wrapping_add(4);
          let l = (insn >> 20) & 1; // 1 = to core (read), 0 = from core (write)
          let rt = ((insn >> 12) & 0xf) as usize;
-@@ -572,12 +621,216 @@ impl InterpreterCpu {
+@@ -471,7 +520,7 @@ impl InterpreterCpu {
+         }
+
+         // VMOV (core ↔ single-precision register): bits[27:21]==1110_000, bit20=op.
+-        if a == 0b000 && (insn >> 8) & 0xf == 0b1010 && (insn >> 5) & 0b111 == 0 {
++        if a == 0b000 && (insn >> 8) & 0xf == 0b1010 && insn & 0x6f == 0 && rt != 15 {
+             let n = (((insn >> 16) & 0xf) << 1 | ((insn >> 7) & 1)) as usize; // Sn
+             if l == 1 {
+                 self.regs[rt] = self.get_sreg(n); // VMOV Rt, Sn
+@@ -483,33 +532,6 @@ impl InterpreterCpu {
+             return Some(CpuState::Normal);
+         }
+
+-        // VMOV.32 core ↔ scalar lane: VMOV Dn[x], Rt / VMOV Rt, Dn[x]. The 32-bit
+-        // form has bits[22,5]==0 and selects lane = bit21.
+-        // Encoding: 1110 0 opc1 L Vn Rt 1011 N opc2 1 0000, opc1=0xx with bit23..
+-        {
+-            let dn = (((insn >> 7) & 1) << 4 | ((insn >> 16) & 0xf)) as usize; // (N:Vn)
+-            let lane = ((insn >> 21) & 1) as usize; // 32-bit form lane index
+-            // 32-bit variant: bits[23]==0, bits[6:5]==00, bits[22]==0.
+-            if (insn >> 23) & 1 == 0 && (insn >> 5) & 0b11 == 0 && (insn >> 22) & 1 == 0 {
+-                if l == 1 {
+-                    // VMOV Rt, Dn[lane]
+-                    let d = self.get_dreg(dn);
+-                    self.regs[rt] = if lane == 0 { d as u32 } else { (d >> 32) as u32 };
+-                } else {
+-                    // VMOV Dn[lane], Rt
+-                    let d = self.get_dreg(dn);
+-                    let v = self.get_reg(rt) as u64;
+-                    let nd = if lane == 0 {
+-                        (d & 0xffff_ffff_0000_0000) | v
+-                    } else {
+-                        (d & 0x0000_0000_ffff_ffff) | (v << 32)
+-                    };
+-                    self.set_dreg(dn, nd);
+-                }
+-                self.regs[15] = next;
+-                return Some(CpuState::Normal);
+-            }
+-        }
+         None
+     }
+
+@@ -572,12 +594,244 @@ impl InterpreterCpu {
          let rd = (((insn >> 22) & 1) << 4 | (insn >> 12) & 0xf) as usize; // (D:Vd)
          let rn = (((insn >> 7) & 1) << 4 | (insn >> 16) & 0xf) as usize; // (N:Vn)
          let rm = (((insn >> 5) & 1) << 4 | insn & 0xf) as usize; // (M:Vm)
@@ -442,10 +485,10 @@ index 6482e6d..e993c39 100644
 +            self.regs[15] = next;
 +            return Some(CpuState::Normal);
 +        }
-+        if u == 1 && misc == 0x00b2_0100 {
-+            // VUZP writes even lanes from both sources first and odd lanes second.
++        if u == 1 && matches!(misc, 0x00b2_0080 | 0x00b2_0100 | 0x00b2_0180) {
 +            let size = (insn >> 18) & 3;
-+            if size == 3 || (q == 0 && size == 2) || (q == 1 && (rd | rm) & 1 != 0) {
++            if size == 3 || (q == 0 && size == 2 && misc != 0x00b2_0080) ||
++                (q == 1 && (rd | rm) & 1 != 0) {
 +                return None;
 +            }
 +            let vector = |r| u128::from(self.get_dreg(r)) |
@@ -454,11 +497,15 @@ index 6482e6d..e993c39 100644
 +            let bits = 8 << size;
 +            let lanes = (64 << q) / bits;
 +            let mask = (1u128 << bits) - 1;
-+            for (parity, dest) in [rd, rm].into_iter().enumerate() {
++            for (half, dest) in [rd, rm].into_iter().enumerate() {
 +                let mut result = 0;
 +                for k in 0..lanes {
-+                    let lane = (sources[(k * 2 / lanes) as usize] >>
-+                        (((k * 2 + parity as u32) % lanes) * bits)) & mask;
++                    let (source, index) = match misc {
++                        0x00b2_0080 => (k % 2, k / 2 * 2 + half as u32), // VTRN
++                        0x00b2_0100 => (k * 2 / lanes, (k * 2 + half as u32) % lanes), // VUZP
++                        _ => (k % 2, half as u32 * (lanes / 2) + k / 2), // VZIP
++                    };
++                    let lane = (sources[source as usize] >> (index * bits)) & mask;
 +                    result |= lane << (k * bits);
 +                }
 +                self.set_dreg(dest, result as u64);
@@ -560,15 +607,27 @@ index 6482e6d..e993c39 100644
 +            return Some(CpuState::Normal);
 +        }
 +
-+        // Integer VMUL by scalar. Here the Q bit is in the prefix, and M
++        // VMUL by scalar. Here the Q bit is in the prefix, and M
 +        // selects the lane of the scalar source instead of extending Vm.
 +        let size = (insn >> 20) & 3;
-+        if insn & 0x0080_0f50 == 0x0080_0840 && (size == 1 || size == 2) {
-+            if u == 1 && (rd | rn) & 1 != 0 {
++        if insn & 0x0080_0e50 == 0x0080_0840 {
++            let float = insn & 0x100 != 0;
++            if !(size == 2 || size == 1 && !float) || u == 1 && (rd | rn) & 1 != 0 {
 +                return None;
 +            }
 +            let vm = (insn & 0xf) as usize;
 +            let m = (insn >> 5) & 1;
++            if float {
++                let source = neon_f32(self.get_sreg(2 * vm + m as usize));
++                for k in 0..(2 << u) {
++                    let value = neon_f32(self.get_sreg(2 * rn + k));
++                    let result = value * source;
++                    let bits = if result.is_nan() { 0x7fc0_0000 } else { neon_f32(result.to_bits()).to_bits() };
++                    self.set_sreg(2 * rd + k, bits);
++                }
++                self.regs[15] = next;
++                return Some(CpuState::Normal);
++            }
 +            let (scalar_reg, lane) = if size == 1 {
 +                (vm & 7, (m << 1) | (vm >> 3) as u32)
 +            } else {
@@ -636,10 +695,64 @@ index 6482e6d..e993c39 100644
 +                self.regs[15] = next;
 +                return Some(CpuState::Normal);
 +            }
++            // VCGE.F32 and VCGT.F32. A comparison produces a full lane mask.
++            if b == 14 && bit4 == 0 && u == 1 && size & 1 == 0 {
++                if q == 1 && (rd | rn | rm) & 1 != 0 { return None; }
++                for k in 0..lanes {
++                    let a = neon_f32(self.get_sreg(2 * rn + k));
++                    let b = neon_f32(self.get_sreg(2 * rm + k));
++                    let selected = a > b || (bit21 == 0 && a == b);
++                    self.set_sreg(2 * rd + k, if selected { u32::MAX } else { 0 });
++                }
++                self.regs[15] = next;
++                return Some(CpuState::Normal);
++            }
              let fp_op: Option<fn(f32, f32) -> f32> = match (b, bit4, u, bit21) {
                  (0b1101, 0, 0, 0) => Some(|a, b| a + b), // VADD.F32
                  (0b1101, 0, 0, 1) => Some(|a, b| a - b), // VSUB.F32
-@@ -681,29 +934,22 @@ impl InterpreterCpu {
+@@ -650,60 +904,42 @@ impl InterpreterCpu {
+             && (insn >> 7) & 1 == 0
+             && (insn >> 4) & 1 == 1
+         {
+-            let pfx = insn >> 24;
+-            let d = (insn >> 22) & 1;
+-            let vd = (insn >> 12) & 0xf;
+-            let q = (insn >> 6) & 1;
+             let op = (insn >> 5) & 1;
+             let cmode = (insn >> 8) & 0xf;
+-            let i = if pfx == 0xef || pfx == 0xff {
+-                (insn >> 28) & 1
+-            } else {
+-                (insn >> 24) & 1
+-            };
+             let imm3 = (insn >> 16) & 0b111;
+             let imm4 = insn & 0xf;
+-            let imm8 = (i << 7) | (imm3 << 4) | imm4;
+-            let (imm64, ok) = neon_modimm(cmode, op, imm8);
+-            if !ok {
+-                return None;
+-            }
+-            let reg = ((d << 4) | vd) as usize; // d register number
+-            if q == 1 {
+-                // Quad: write both halves (dreg index = reg, but Q form uses Vd<3:1>).
+-                let qbase = (reg & !1) as usize;
+-                self.set_dreg(qbase, imm64);
+-                self.set_dreg(qbase + 1, imm64);
+-            } else {
+-                self.set_dreg(reg, imm64);
++            let imm8 = (u << 7) | (imm3 << 4) | imm4;
++            let immediate = neon_modimm(cmode, op, imm8)?;
++            if q == 1 && rd & 1 != 0 { return None; }
++            for reg in rd..=rd + q as usize {
++                let value = match (cmode, op) {
++                    (0..=11, 0) if cmode & 1 != 0 => self.get_dreg(reg) | immediate, // VORR
++                    (0..=11, 1) if cmode & 1 != 0 => self.get_dreg(reg) & !immediate, // VBIC
++                    (0..=13, 1) => !immediate, // VMVN
++                    _ => immediate, // VMOV
++                };
++                self.set_dreg(reg, value);
+             }
+             self.regs[15] = next;
              return Some(CpuState::Normal);
          }
 
@@ -683,7 +796,7 @@ index 6482e6d..e993c39 100644
                  };
                  self.set_dreg(rd + k, r);
              }
-@@ -717,9 +963,8 @@ impl InterpreterCpu {
+@@ -717,9 +953,8 @@ impl InterpreterCpu {
      /// (the {dN} / {dN-dM} register-list forms the game uses for f32 vectors).
      /// Encoding (A7.7): 1111 0100 0D L0 Rn Vd type sz align Rm, type∈{0111,1010,
      /// 0110,0010} = 1/2/3/4 registers.
@@ -694,12 +807,34 @@ index 6482e6d..e993c39 100644
          let l = (insn >> 21) & 1; // 1 = load
          let rn = ((insn >> 16) & 0xf) as usize;
          let d = (insn >> 22) & 1;
-@@ -727,6 +972,44 @@ impl InterpreterCpu {
+@@ -727,6 +962,66 @@ impl InterpreterCpu {
          let typ = (insn >> 8) & 0xf;
          let rm = (insn & 0xf) as usize;
          let dreg = ((d << 4) | vd) as usize;
 +        if rn == 15 { return None; }
 +        if (insn >> 23) & 1 == 1 {
++            // VLD1 of a single element replicated into one or two D registers.
++            if typ == 12 && l == 1 && insn & 0x0010_0000 == 0 {
++                let size = (insn >> 6) & 3;
++                let regs = 1 + ((insn >> 5) & 1) as usize;
++                let aligned = insn & 16 != 0;
++                if size == 3 || size == 0 && aligned || dreg + regs > 32 { return None; }
++                let bytes = 1 << size;
++                let addr = self.get_reg(rn);
++                self.regs[15] = next;
++                if aligned && addr % bytes != 0 { return Some(CpuState::Error(CpuError::MemoryError)); }
++                let value = match size {
++                    0 => self.data_r_u8(mem, addr).map(u64::from),
++                    1 => self.data_r_u16(mem, addr).map(u64::from),
++                    _ => self.data_r_u32(mem, addr).map(u64::from),
++                };
++                let Some(value) = value else { return Some(CpuState::Error(CpuError::MemoryError)); };
++                let mask = (1u64 << (bytes * 8)) - 1;
++                let replicated = value * (u64::MAX / mask);
++                self.neon_index(rn, rm, bytes);
++                for reg in dreg..dreg + regs { self.set_dreg(reg, replicated); }
++                return Some(CpuState::Normal);
++            }
 +            let size = typ >> 2;
 +            let align = (insn >> 4) & 0xf;
 +            if typ & 3 != 0 || size == 3 ||
@@ -739,7 +874,7 @@ index 6482e6d..e993c39 100644
 
          // Number of d-registers from `type`.
          let regs = match typ {
-@@ -736,6 +1019,7 @@ impl InterpreterCpu {
+@@ -736,6 +1031,7 @@ impl InterpreterCpu {
              0b0010 => 4,
              _ => return None,
          };
@@ -747,7 +882,7 @@ index 6482e6d..e993c39 100644
          let mut addr = self.get_reg(rn);
          for i in 0..regs {
              let r = dreg + i;
-@@ -759,7 +1043,12 @@ impl InterpreterCpu {
+@@ -759,7 +1055,12 @@ impl InterpreterCpu {
              addr = addr.wrapping_add(8);
          }
          // Write-back: Rm==15 → no wb; Rm==13 → wb by transfer size; else wb by Rm.
@@ -761,7 +896,7 @@ index 6482e6d..e993c39 100644
          if rm == 15 {
              // no write-back
          } else if rm == 13 {
-@@ -767,11 +1056,18 @@ impl InterpreterCpu {
+@@ -767,11 +1068,23 @@ impl InterpreterCpu {
          } else {
              self.regs[rn] = self.get_reg(rn).wrapping_add(self.get_reg(rm));
          }
@@ -770,6 +905,11 @@ index 6482e6d..e993c39 100644
      }
  }
 
++// Advanced SIMD single-precision operations flush subnormals to signed zero.
++fn neon_f32(bits: u32) -> f32 {
++    f32::from_bits(if bits & 0x7f80_0000 == 0 { bits & 0x8000_0000 } else { bits })
++}
++
 +fn neon_lanes(a: u64, b: u64, bits: u32, op: impl Fn(u64, u64) -> u64) -> u64 {
 +    let mask = u64::MAX >> (64 - bits);
 +    let mut result = 0;
@@ -782,6 +922,72 @@ index 6482e6d..e993c39 100644
  /// FP comparison → (N,Z,C,V) per ARM VCMP semantics. `None` ordering = unordered
  /// (a NaN operand).
  fn fp_cmp_flags(ord: Option<std::cmp::Ordering>) -> (u32, u32, u32, u32) {
+@@ -809,51 +1122,18 @@ fn fp_to_u32(f: f64) -> u32 {
+     }
+ }
+
+-/// NEON modified-immediate expansion (AdvSIMDExpandImm, A7.4.6) for the cmode/op
+-/// combinations the game uses (chiefly cmode=0000 → I32, and the all-zero case).
+-/// Returns (imm64 replicated into the doubleword, recognised?).
+-fn neon_modimm(cmode: u32, op: u32, imm8: u32) -> (u64, bool) {
+-    let b = imm8 as u64;
+-    let rep32 = |x: u64| x | (x << 32);
+-    match (cmode >> 1, cmode & 1, op) {
+-        // cmode 000x: I32, imm8 in byte 0 of each 32-bit lane.
+-        (0b000, _, 0) => (rep32(b), true),
+-        // cmode 001x: I32, imm8 in byte 1.
+-        (0b001, _, 0) => (rep32(b << 8), true),
+-        // cmode 010x: I32, imm8 in byte 2.
+-        (0b010, _, 0) => (rep32(b << 16), true),
+-        // cmode 011x: I32, imm8 in byte 3.
+-        (0b011, _, 0) => (rep32(b << 24), true),
+-        // cmode 100x: I16, imm8 in byte 0 of each 16-bit lane.
+-        (0b100, _, 0) => {
+-            let h = b | (b << 16);
+-            (h | (h << 32), true)
+-        }
+-        // cmode 101x: I16, imm8 in byte 1.
+-        (0b101, _, 0) => {
+-            let h = (b << 8) | (b << 24);
+-            (h | (h << 32), true)
+-        }
+-        // cmode 1110, op 0: I8, imm8 in every byte.
+-        (0b111, 0, 0) => {
+-            let mut v = 0u64;
+-            for k in 0..8 {
+-                v |= b << (k * 8);
+-            }
+-            (v, true)
+-        }
+-        // cmode 1111, op 0: F32 — VFP-expand imm8 to a float, one per 32-bit lane.
+-        (0b111, 1, 0) => (rep32(vfp_expand_imm32(imm8) as u64), true),
+-        // cmode 1110, op 1: I64 — each imm8 bit selects a full byte of 0x00/0xff.
+-        (0b111, 0, 1) => {
+-            let mut v = 0u64;
+-            for k in 0..8 {
+-                if (imm8 >> k) & 1 == 1 {
+-                    v |= 0xffu64 << (k * 8);
+-                }
+-            }
+-            (v, true)
+-        }
+-        _ => (0, false),
+-    }
++/// Expand AdvSIMD immediates into a doubleword before applying the operation.
++fn neon_modimm(cmode: u32, op: u32, imm8: u32) -> Option<u64> {
++    let byte = u64::from(imm8);
++    let rep32 = |bits: u64| bits | (bits << 32);
++    Some(match cmode {
++        0..=7 => rep32(byte << (8 * (cmode >> 1))),
++        8..=11 => (byte << (8 * ((cmode - 8) >> 1))) * 0x0001_0001_0001_0001,
++        12 => rep32((byte << 8) | 0xff),
++        13 => rep32((byte << 16) | 0xffff),
++        14 if op == 0 => byte * 0x0101_0101_0101_0101,
++        14 => (0..8).fold(0, |value, lane| value | (((byte >> lane) & 1) * 0xff << (8 * lane))),
++        15 if op == 0 => rep32(u64::from(vfp_expand_imm32(imm8))),
++        _ => return None,
++    })
+ }
 diff --git a/src/lib.rs b/src/lib.rs
 index 14b1690..f70891f 100644
 --- a/src/lib.rs

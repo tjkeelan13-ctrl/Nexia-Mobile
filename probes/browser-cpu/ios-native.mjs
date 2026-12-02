@@ -10,6 +10,7 @@ const MMAP_START = 0x60000000;
 const MMAP_END = 0x70000000;
 const HOST_PORT = 2;
 const TASK_PORT = 3;
+const GUEST_HOSTNAME = new TextEncoder().encode('localhost\0');
 const MD5_CONSTANTS = Int32Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000));
 const MD5_SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 const floatingWords = new DataView(new ArrayBuffer(8));
@@ -19,6 +20,36 @@ function doubleFromWords(low, high) {
   floatingWords.setUint32(0, low, true);
   floatingWords.setUint32(4, high, true);
   return floatingWords.getFloat64(0, true);
+}
+
+function roundAwayFromZero(value) {
+  return Math.sign(value) * Math.round(Math.abs(value));
+}
+
+function scaleBinary(value, exponent) {
+  if (!value || !Number.isFinite(value)) return value;
+  // Keep the multiplier finite and avoid premature rounding into subnormals.
+  while (exponent > 1023) {
+    value *= 2 ** 1023;
+    if (!Number.isFinite(value)) return value;
+    exponent -= 1023;
+  }
+  while (exponent < -1022) {
+    value *= 2 ** -969;
+    if (!value) return value;
+    exponent += 969;
+  }
+  return value * 2 ** exponent;
+}
+
+function splitBinaryFraction(value) {
+  if (!value || !Number.isFinite(value)) return [value, 0];
+  const subnormal = Math.abs(value) < 2 ** -1022;
+  floatingWords.setFloat64(0, subnormal ? value * 2 ** 54 : value, true);
+  const upper = floatingWords.getUint32(4, true);
+  const power = ((upper >>> 20) & 0x7ff) - 1022 - (subnormal ? 54 : 0);
+  floatingWords.setUint32(4, (upper & 0x800fffff) | 0x3fe00000, true);
+  return [floatingWords.getFloat64(0, true), power];
 }
 
 function md5(input) {
@@ -51,9 +82,11 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
   let initialized = false;
   const freeChunks = [{ address: HEAP, size: heapCapacity }];
   const live = new Map();
-  let unwindContext = 0;
+  const unwindContexts = new Map();
+  guest.onThreadExit((thread) => unwindContexts.delete(thread));
   let randomSeed = 1;
   const errorAddresses = new Map();
+  const timeZoneNames = new Map();
   let terminate = 0;
   let taskPort;
   const signalActions = new Map();
@@ -85,6 +118,34 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
   function posixError(code) {
     setErrno(code);
     return -1;
+  }
+  async function transformZlib([destination, lengthPointer, source, inputLength], compress) {
+    if (!lengthPointer || (!source && inputLength)) return -2; // Z_STREAM_ERROR
+    const capacity = guest.readWord(lengthPointer);
+    if (capacity) guest.bytes(destination, capacity);
+    const input = inputLength ? guest.bytes(source, inputLength).slice() : new Uint8Array();
+    const Transform = compress ? globalThis.CompressionStream : globalThis.DecompressionStream;
+    if (!Transform) throw new MissingGuestService('iOS zlib stream');
+    const reader = new Blob([input]).stream().pipeThrough(new Transform('deflate')).getReader();
+    let written = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.length > capacity - written) {
+          await reader.cancel();
+          return -5; // Z_BUF_ERROR
+        }
+        if (value.length) guest.bytes(destination + written, value.length).set(value);
+        written += value.length;
+      }
+    } catch {
+      return compress ? -2 : -3; // Z_STREAM_ERROR or Z_DATA_ERROR
+    } finally {
+      reader.releaseLock();
+    }
+    guest.writeWord(lengthPointer, written);
+    return 0;
   }
   function sleep(milliseconds) {
     return new Promise((resolve) => {
@@ -333,7 +394,7 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     return doubleResult(value);
   }
   function formattedBytes(format, argument) {
-    return new TextEncoder().encode(formatGuestString(guest, guest.string(format), argument));
+    return new TextEncoder().encode(formatGuestString(guest, guest.string(format), argument, undefined, wideString));
   }
   function argumentWords(registers, stack) {
     let index = 0;
@@ -355,6 +416,20 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     return dest;
   }
   const functions = {
+    _compress: (args) => transformZlib(args, true),
+    _uncompress: (args) => transformZlib(args, false),
+    _compressBound: ([length]) => (length + (length >>> 12) + (length >>> 14) + (length >>> 25) + 13) >>> 0,
+    _qsort([start, count, width, compare], stack) {
+      if (count < 2 || !width) return;
+      if (count > 131072) throw new MissingGuestService('iOS qsort element capacity');
+      const input = guest.bytes(start, count * width).slice();
+      const order = Array.from({ length: count }, (_, index) => index);
+      order.sort((left, right) =>
+        guest.callFromHost(compare, [start + left * width, start + right * width], stack) | 0);
+      const sorted = guest.bytes(start, input.length);
+      order.forEach((index, offset) =>
+        sorted.set(input.subarray(index * width, (index + 1) * width), offset * width));
+    },
     __Znwm: allocateArgument, __Znam: allocateArgument, _malloc: allocateArgument,
     __ZdlPv: releaseArgument, __ZdaPv: releaseArgument, _free: releaseArgument,
     _calloc([count, size]) {
@@ -445,6 +520,15 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       for (let done = 16; done < size; done *= 2) dest.copyWithin(done, 0, Math.min(done, size - done));
     },
     _bzero([address, size]) { if (size) guest.bytes(address, size).fill(0); },
+    // Standard output is a local sink. The guest still gets the native count.
+    _printf([format, first, second, third], stack) {
+      return formattedBytes(format, argumentWords([first, second, third], stack)).length;
+    },
+    _wprintf([format, first, second, third], stack) {
+      const output = formatGuestString(guest, wideString(format),
+        argumentWords([first, second, third], stack), undefined, wideString);
+      return Array.from(output).length;
+    },
     _sprintf([dest, format, first, second], stack) {
       const bytes = formattedBytes(format, argumentWords([first, second], stack));
       return writeCString(dest, bytes, bytes.length + 1);
@@ -468,6 +552,38 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       const seconds = Math.floor(Date.now() / 1000);
       if (address) guest.writeWord(address, seconds);
       return seconds;
+    },
+    _gettimeofday([time, timezone]) {
+      if (time) {
+        const milliseconds = Date.now();
+        const seconds = Math.floor(milliseconds / 1000);
+        guest.writeWord(time, seconds);
+        guest.writeWord(time + 4, (milliseconds - seconds * 1000) * 1000);
+      }
+      if (timezone) guest.bytes(timezone, 8).fill(0);
+      return 0;
+    },
+    _localtime_r([time, output]) {
+      if (!time || !output) return 0;
+      const date = new Date((guest.readWord(time) | 0) * 1000);
+      const year = date.getFullYear();
+      const month = date.getMonth();
+      const day = date.getDate();
+      const offset = date.getTimezoneOffset();
+      const standard = Math.max(new Date(year, 0, 1).getTimezoneOffset(), new Date(year, 6, 1).getTimezoneOffset());
+      const dayOfYear = (Date.UTC(year, month, day) - Date.UTC(year, 0, 1)) / 86400000;
+      const name = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(date)
+        .find(({ type }) => type === 'timeZoneName').value;
+      if (!timeZoneNames.has(name)) {
+        const text = new TextEncoder().encode(name + '\0');
+        const address = (staticAllocate ?? allocate)(text.length);
+        guest.bytes(address, text.length).set(text);
+        timeZoneNames.set(name, address);
+      }
+      [date.getSeconds(), date.getMinutes(), date.getHours(), day, month, year - 1900,
+        date.getDay(), dayOfYear, Number(offset < standard), -60 * offset, timeZoneNames.get(name)]
+        .forEach((value, index) => guest.writeWord(output + index * 4, value));
+      return output;
     },
     _usleep: ([micros]) => sleep(Math.ceil(micros / 1000)),
     _sched_yield: () => sleep(0),
@@ -622,6 +738,11 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       guest.writeWord(count, words);
       return 0;
     },
+    _task_threads([task, threads, count]) {
+      if (task !== TASK_PORT || !threads || !count) return 4; // KERN_INVALID_ARGUMENT
+      // This bridge exposes memory statistics but has no Mach thread accounting service.
+      return 46; // KERN_NOT_SUPPORTED
+    },
     _pthread_key_create([output]) {
       if (!output) return 22;
       if (threadValues.size === 512) return 35; // EAGAIN
@@ -743,9 +864,9 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       return 0;
     },
     _getifaddrs([output]) {
-      if (!output) return -1;
+      if (!output) return posixError(14);
       guest.writeWord(output, 0);
-      return 0;
+      return posixError(6); // The offline guest cannot enumerate the host's interfaces.
     },
     _freeifaddrs([list]) {
       if (list) throw new MissingGuestService('iOS network interface list');
@@ -819,6 +940,12 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       guest.writeWord(writtenAddress, output.length);
       return 0;
     },
+    _gethostname([output, size]) {
+      if (!output) return posixError(14); // EFAULT
+      const length = Math.min(size, GUEST_HOSTNAME.length);
+      if (length) guest.bytes(output, length).set(GUEST_HOSTNAME.subarray(0, length));
+      return length === GUEST_HOSTNAME.length ? 0 : posixError(63); // ENAMETOOLONG
+    },
     _sysctlbyname([name, output, size, write]) {
       const key = guest.string(name, 128);
       const value = key === 'hw.machine' ? 'iPhone4,1' : key === 'hw.model' ? 'N94AP' : undefined;
@@ -831,18 +958,40 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     },
     _cosf: ([word]) => wordFromFloat(Math.cos(floatFromWord(word))),
     _sinf: ([word]) => wordFromFloat(Math.sin(floatFromWord(word))),
+    _tanf: ([word]) => wordFromFloat(Math.tan(floatFromWord(word))),
+    _acosf: ([word]) => wordFromFloat(Math.acos(floatFromWord(word))),
+    _asinf: ([word]) => wordFromFloat(Math.asin(floatFromWord(word))),
     _atanf: ([word]) => wordFromFloat(Math.atan(floatFromWord(word))),
+    _atan2f: ([y, x]) => wordFromFloat(Math.atan2(floatFromWord(y), floatFromWord(x))),
+    _expf: ([word]) => wordFromFloat(Math.exp(floatFromWord(word))),
+    _exp2f: ([word]) => wordFromFloat(2 ** floatFromWord(word)),
+    _logf: ([word]) => wordFromFloat(Math.log(floatFromWord(word))),
+    _ldexpf: ([word, exponent]) => wordFromFloat(scaleBinary(floatFromWord(word), exponent | 0)),
+    _ldexp: ([low, high, exponent]) => doubleResult(scaleBinary(doubleFromWords(low, high), exponent | 0)),
+    _frexp([low, high, exponent]) {
+      const [fraction, power] = splitBinaryFraction(doubleFromWords(low, high));
+      guest.writeWord(exponent, power);
+      return doubleResult(fraction);
+    },
     _powf: ([base, exponent]) => wordFromFloat(Math.pow(floatFromWord(base), floatFromWord(exponent))),
+    _fmodf: ([left, right]) => wordFromFloat(floatFromWord(left) % floatFromWord(right)),
+    _fmod: ([leftLow, leftHigh, rightLow, rightHigh]) =>
+      doubleResult(doubleFromWords(leftLow, leftHigh) % doubleFromWords(rightLow, rightHigh)),
+    _roundf: ([word]) => wordFromFloat(roundAwayFromZero(floatFromWord(word))),
     _ceilf: ([word]) => wordFromFloat(Math.ceil(floatFromWord(word))),
     _floorf: ([word]) => wordFromFloat(Math.floor(floatFromWord(word))),
     _ceil: ([low, high]) => doubleResult(Math.ceil(doubleFromWords(low, high))),
     _floor: ([low, high]) => doubleResult(Math.floor(doubleFromWords(low, high))),
-    _lround([low, high]) {
-      const value = doubleFromWords(low, high);
-      return Math.sign(value) * Math.round(Math.abs(value));
-    },
+    _lround: ([low, high]) => roundAwayFromZero(doubleFromWords(low, high)),
     ___divsi3: ([a, b]) => Math.trunc((a | 0) / (b | 0)),
     ___modsi3: ([a, b]) => (a | 0) % (b | 0),
+    ___divmodsi4([a, b, remainder]) {
+      const divisor = b | 0;
+      if (!divisor) throw new MissingGuestService('iOS division by zero');
+      const dividend = a | 0;
+      guest.writeWord(remainder, dividend % divisor);
+      return Math.trunc(dividend / divisor);
+    },
     ___udivsi3: ([a, b]) => Math.trunc(a / b),
     ___umodsi3: ([a, b]) => a % b,
     ___floatdidf: ([low, high]) => doubleResult((high | 0) * 0x100000000 + low),
@@ -884,6 +1033,7 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       const offset = source.indexOf(wideString(needle));
       return offset < 0 ? 0 : haystack + 4 * Array.from(source.slice(0, offset)).length;
     },
+    _atoi: ([source]) => Number(parseInteger([source, 0, 10], 32, true)),
     _strtol: (args) => Number(parseInteger(args, 32, true)),
     _strtoul: (args) => Number(parseInteger(args, 32, false)),
     _strtoll: (args) => int64Result(parseInteger(args, 64, true)),
@@ -956,12 +1106,16 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       return randomSeed;
     },
     __Unwind_SjLj_Register([context]) {
-      guest.writeWord(context, unwindContext);
-      unwindContext = context;
+      const thread = guest.currentThread;
+      guest.writeWord(context, unwindContexts.get(thread) ?? 0);
+      unwindContexts.set(thread, context);
     },
     __Unwind_SjLj_Unregister([context]) {
-      if (unwindContext !== context) throw new MissingGuestService('iOS unwind context order');
-      unwindContext = guest.readWord(context);
+      const thread = guest.currentThread;
+      if (unwindContexts.get(thread) !== context) throw new MissingGuestService('iOS unwind context order');
+      const previous = guest.readWord(context);
+      if (previous) unwindContexts.set(thread, previous);
+      else unwindContexts.delete(thread);
     },
   };
   const cxx = staticAllocate ? bindIosCxx(guest, allocate, release, staticAllocate) : undefined;
@@ -974,7 +1128,10 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       }
       return taskPort;
     }
-    return Object.hasOwn(functions, name) ? guest.hostFunction(name, functions[name]) : cxx?.(name) ?? tree(name);
+    if (!Object.hasOwn(functions, name)) return cxx?.(name) ?? tree(name);
+    const thunk = guest.hostFunction(name, functions[name]);
+    if (name === '_memcpy' || name === '_memmove') guest.useNativeCopy(thunk);
+    return thunk;
   }
   resolve.close = () => pendingTimers.forEach(clearTimeout);
   resolve.setErrno = setErrno;

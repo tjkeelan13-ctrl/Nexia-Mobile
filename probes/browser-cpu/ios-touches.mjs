@@ -1,12 +1,12 @@
 import { wordFromFloat } from './ios-text.mjs';
-import { MissingGuestService } from './guest.mjs';
+import { doubleResult, MissingGuestService } from './guest.mjs';
 
 const SELECTORS = new Map([
   ['down', ['touchesBegan:withEvent:', 0]], ['move', ['touchesMoved:withEvent:', 1]],
   ['up', ['touchesEnded:withEvent:', 3]], ['cancel', ['touchesCancelled:withEvent:', 4]],
 ]);
 
-export function bindIosTouches(guest, objc) {
+export function bindIosTouches(guest, objc, pixelsPerPoint = 1) {
   const active = new Map();
   const mutation = objc.allocate(4);
   const objects = objc.objects;
@@ -30,12 +30,15 @@ export function bindIosTouches(guest, objc) {
     }));
   });
   objc.on('UIEvent', '-allTouches', (event) => objects.get(event).touches);
+  objc.on('UIEvent', '-timestamp', (event) => doubleResult(objects.get(event).timestamp ?? 0));
   objc.on('UITouch', '-phase', (touch) => objects.get(touch).phase);
+  objc.on('UITouch', '-timestamp', (touch) => doubleResult(objects.get(touch).timestamp ?? 0));
   objc.on('UITouch', '-view', (touch) => objects.get(touch).target);
   objc.on('UITouch', '-tapCount', () => 1);
   objc.onStructure('UITouch', 'locationInView:', (touch) => {
     const point = objects.get(touch);
-    return [wordFromFloat(point.x), wordFromFloat(point.y)];
+    const scale = point.pixelsPerPoint ?? 1;
+    return [wordFromFloat(point.x / scale), wordFromFloat(point.y / scale)];
   });
 
   function enumerate(receiver, state, buffer, stack) {
@@ -70,20 +73,20 @@ export function bindIosTouches(guest, objc) {
       if (visited.has(view)) continue;
       visited.add(view);
       const object = objects.get(view);
-      if (!object || object.interaction === false) continue;
+      if (!object || object.hidden || object.interaction === false) continue;
       if (objc.find(object.cls, 'touchesBegan:withEvent:')) return view;
       pending.push(...(object.children ?? []).filter(Boolean));
     }
     return 0;
   }
 
-  async function deliver(root, { id, phase, x, y }) {
+  async function deliver(root, { id, phase, x, y, timestamp = performance.now() / 1000 }, overlayTarget) {
     const mapping = SELECTORS.get(phase);
-    if (!mapping || !Number.isSafeInteger(id) || !Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+    if (!mapping || !Number.isSafeInteger(id) || ![x, y, timestamp].every(Number.isFinite)) return undefined;
     let touch = active.get(id);
     if (phase === 'down') {
       if (touch || active.size >= 16) return undefined;
-      const target = touchView(root);
+      const target = overlayTarget || touchView(root);
       if (!target) return undefined;
       if ([...active.values()].some((contact) => objects.get(contact).target === target)) {
         // A game view can override the getter even if it never calls UIView's setter.
@@ -91,22 +94,26 @@ export function bindIosTouches(guest, objc) {
         if (enabled.stop !== 'return') return enabled;
         if (!enabled.value) return undefined;
       }
-      touch = objc.newObject(objc.hostClass('UITouch'), { target });
+      touch = objc.newObject(objc.hostClass('UITouch'), {
+        target: objc.retain(target), pixelsPerPoint: overlayTarget ? 1 : pixelsPerPoint,
+        dispose: () => objc.release(target),
+      });
       active.set(id, touch);
     }
     if (!touch) return undefined;
     const [selector, code] = mapping;
     const state = objects.get(touch);
-    Object.assign(state, { x, y, phase: code });
+    Object.assign(state, { x, y, phase: code, timestamp });
     const setClass = objc.hostClass('NSSet');
     const touches = objc.newObject(setClass, { items: [touch] });
     for (const contact of active.values()) {
       if (contact !== touch) objects.get(contact).phase = 2; // UITouchPhaseStationary
     }
     const all = objc.newObject(setClass, { items: [...active.values()] });
-    const event = objc.newObject(objc.hostClass('UIEvent'), { touches: all });
+    const event = objc.newObject(objc.hostClass('UIEvent'), { touches: all, timestamp });
     try {
-      if (!objc.find(objects.get(state.target).cls, selector)) return undefined;
+      const target = objects.get(state.target);
+      if (!target || !objc.find(target.cls, selector)) return undefined;
       return await objc.invoke(state.target, selector, touches, event);
     } finally {
       if (phase === 'up' || phase === 'cancel') {

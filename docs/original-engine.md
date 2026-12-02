@@ -86,22 +86,22 @@ NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
   NEXIA_TEST_BLADE_IPA=/private/path/Cartoon-Wars-Blade.ipa npm run test:gameplay
 ```
 
-## Infinity Blade I startup check
+## Infinity Blade I compatibility
 
 The launcher recognizes the Infinity Blade I bundle identifier and accepts its IPA up to 1 GiB. Large archives are stored in the browser's private file system, linked to IndexedDB metadata by the same SHA-256 package ID used for smaller archives. A private test of v1.4.3 build 7982.136 imported the full 593,961,856-byte IPA and reopened it offline in a persistent iPhone-profile WebKit context.
 
 The iPhone diagnostic from build `1e5b1f598e73` confirmed IPA import and recorded a 64 KiB `mmap` request during initializer seven. In a private iPhone-profile WebKit run with the same IPA, the updated bridge completes all 64 initializers, runs the original UIKit launch delegate and game thread, creates a multisampled OpenGL ES 2 framebuffer, and reads the original Unreal startup packages and shader cache. The browser tests also exercise GLES2 shader drawing and framebuffer presentation with synthetic inputs.
 
-The original 66-second intro played to its end in a private iPhone-profile WebKit run. When the browser rejected the blob URL, the media bridge retried with the same audio and video bytes from the local IPA. The game executed GLES2 draw calls and uploaded textures during startup.
+The original 66-second intro played to its end through the offline launcher in iPhone-profile WebKit. When the browser rejected the blob URL, the media bridge retried with the same audio and video bytes from the local IPA. Pressing the original Start control opened the original 3D encounter at 480 × 320. The compatibility layer passes touch input in the game's UIKit points and renders the original GLES2 assets.
 
-The private startup test imports the package, goes offline, and checks that the original intro reaches its end. It requires a H.264/AAC-capable WebKit build and the local Infinity Blade I v1.4.3 IPA.
+The local gameplay test imports the package, goes offline, and checks that the original intro and Start control lead into the opening encounter. It requires an H.264/AAC-capable WebKit build and the local Infinity Blade I v1.4.3 IPA.
 
 ```sh
 NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \
   NEXIA_TEST_INFINITY_BLADE_IPA=/private/path/Infinity-Blade.ipa npm run test:gameplay
 ```
 
-After the intro, the original engine reaches its first private dispatch queue and the probe stops at `_dispatch_queue_create`. The original title, combat, input, audio, and save progression require gameplay verification before enabling Play.
+The opening combat tutorial registered shield blocks and a damaging sword swipe in iPhone-profile WebKit. The original defeat sequence led to **Start Bloodline** and wrote the game's native `SwordSave.bin`. The original engine read that checkpoint on an offline relaunch, loaded the castle gate, and registered both dodge directions and a damaging sword swipe in the first Bloodline fight. Unreal can retain level archives and mappings during scene transitions, so Infinity Blade uses separate disk staging and guest-memory limits. Later Bloodlines and physical iPhone performance remain to be verified.
 
 ## Feature-complete release gate
 

@@ -18,7 +18,7 @@ const FACES = new Map([
   ['TimesNewRomanPSMT', 'Times New Roman'], ['CourierNewPSMT', 'Courier New'],
 ]);
 
-export function formatGuestString(guest, format, argument, readObject) {
+export function formatGuestString(guest, format, argument, readObject, readWideString) {
   const token = /%(?:%|(?:([0 -]?)(\d{0,3})(?:\.(\d{1,3}))?)(ll|l|z)?([@scdiuxXof]))/y;
   let text = '';
   for (let start = 0; start < format.length;) {
@@ -42,8 +42,13 @@ export function formatGuestString(guest, format, argument, readObject) {
         result = value ? readObject(value) : '(null)';
         break;
       }
-      case 's': result = value ? guest.string(value) : '(null)'; break;
-      case 'c': result = String.fromCharCode(value & 0xffff); break;
+      case 's': {
+        const read = length === 'l' && readWideString ? readWideString : guest.string;
+        result = value ? read(value) : '(null)';
+        break;
+      }
+      case 'c': result = length === 'l' && readWideString && value <= 0x10ffff
+        ? String.fromCodePoint(value) : String.fromCharCode(value & 0xffff); break;
       case 'd':
       case 'i':
       case 'u':
@@ -180,6 +185,7 @@ export function layoutIosText(ctx, face, text, { width = Infinity, height = Infi
 }
 
 export function bindIosText(guest, objc) {
+  const utf32Strings = new Map();
   function store(receiver, text) {
     objc.objects.get(receiver).text = text;
     return receiver;
@@ -211,6 +217,19 @@ export function bindIosText(guest, objc) {
   objc.on('NSString', '-UTF8String', (receiver) => objc.cString(objc.readString(receiver)));
   objc.on('NSString', '-cStringUsingEncoding:', (receiver, encoding) => {
     const text = objc.readString(receiver);
+    if (encoding === 0x8c000100 || encoding === 0x9c000100) {
+      if (!utf32Strings.has(text)) {
+        const address = objc.allocate((text.length + 1) * 4);
+        let offset = 0;
+        for (const symbol of text) {
+          guest.writeWord(address + offset, symbol.codePointAt(0));
+          offset += 4;
+        }
+        guest.writeWord(address + offset, 0);
+        utf32Strings.set(text, address);
+      }
+      return utf32Strings.get(text);
+    }
     return encoding === 4 || (encoding === 1 && /^[\x00-\x7f]*$/.test(text)) ? objc.cString(text) : 0;
   });
   objc.on('NSString', '-getCString:maxLength:encoding:', (receiver, destination, limit, stack) => {
@@ -296,6 +315,7 @@ export function bindIosText(guest, objc) {
     return left < right ? -1 : Number(left > right);
   }
   objc.on('NSString', '-compare:', (receiver, other) => compareStrings(receiver, other, 0));
+  objc.on('NSString', '-caseInsensitiveCompare:', (receiver, other) => compareStrings(receiver, other, 1));
   objc.on('NSString', '-compare:options:', compareStrings);
   objc.on('NSString', '-stringByAddingPercentEscapesUsingEncoding:', (receiver, encoding) => {
     const original = objc.readString(receiver);
