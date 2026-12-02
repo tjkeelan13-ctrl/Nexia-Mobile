@@ -119,15 +119,11 @@ async function importGame(page, file = gameFile) {
   await page.waitForFunction(() => document.querySelector('#package-status').textContent.includes('Stored on this device'));
 }
 
-test('opens the original Infinity Blade I encounter through the offline launcher',
+test('starts the original Infinity Blade I encounter automatically after offline import',
   { skip: !infinityBladeFile, timeout: 660000 }, async (t) => {
     const profile = await mkdtemp(join(tmpdir(), 'nexia-infinity-test-'));
     t.after(() => rm(profile, { recursive: true, force: true }));
     await withLauncher(t, async ({ context, page }) => {
-      await page.locator('#import-file').setInputFiles(infinityBladeFile);
-      await page.waitForFunction(() => document.querySelector('#game-title').textContent === 'Infinity Blade I' ||
-        document.querySelector('#import-error').textContent, undefined, { timeout: 60000 });
-      assert.equal(await page.locator('#import-error').textContent(), '');
       await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
       await context.setOffline(true);
 
@@ -136,22 +132,15 @@ test('opens the original Infinity Blade I encounter through the offline launcher
           if (event.target instanceof HTMLVideoElement) window.originalIntroDuration = event.target.currentTime;
         }, true);
       });
-      await page.getByRole('button', { name: 'Play', exact: true }).click();
-      void page.getByRole('button', { name: 'Play intro video' }).click({ timeout: 90000 }).catch(() => {});
+      await page.locator('#import-file').setInputFiles(infinityBladeFile);
+      await page.waitForFunction(() => document.querySelector('#game-title').textContent === 'Infinity Blade I' ||
+        document.querySelector('#import-error').textContent, undefined, { timeout: 60000 });
+      assert.equal(await page.locator('#import-error').textContent(), '');
       await page.locator('#game[data-native-landscape]').waitFor({ timeout: 420000 });
       const movieSeconds = await page.evaluate(() => window.originalIntroDuration);
       assert.ok(movieSeconds >= 66 && movieSeconds < 67, `Unexpected intro playback time ${movieSeconds}`);
       const start = page.locator('.game-surface canvas[aria-hidden=true]');
-      await start.waitFor({ timeout: 30000 });
       await page.locator('#play-options').waitFor({ timeout: 30000 });
-      // Wait for the original Start artwork to paint before tapping its center.
-      await page.waitForFunction(() => {
-        const overlay = document.querySelector('.game-surface canvas[aria-hidden=true]');
-        if (!overlay) return false;
-        const pixel = overlay.getContext('2d').getImageData(426, 272, 1, 1).data;
-        return pixel[0] > 175 && pixel[1] > 175 && pixel[2] > 175 && pixel[3] > 200;
-      });
-      await touch(page, 426, 272);
       await page.waitForFunction(() => {
         const canvas = new OffscreenCanvas(100, 60);
         const context = canvas.getContext('2d');
@@ -164,6 +153,7 @@ test('opens the original Infinity Blade I encounter through the offline launcher
         return lit > 1200;
       }, undefined, { timeout: 180000, polling: 500 });
       await start.waitFor({ state: 'hidden', timeout: 30000 });
+      assert.equal(await page.getByRole('button', { name: 'Play intro video' }).count(), 0);
       assert.equal(await page.locator('#play-screen').isVisible(), true);
       assert.equal(await page.locator('#engine-status').textContent(), 'Original engine running.');
     }, { landscape: true, storageDirectory: profile });

@@ -4,6 +4,7 @@ const TYPE = 'MPMoviePlayerController';
 const FINISHED = 'MPMoviePlayerPlaybackDidFinishNotification';
 const FINISH_REASON = 'MPMoviePlayerPlaybackDidFinishReasonUserInfoKey';
 const MAX_EMBEDDED_MOVIE = 16 * 1024 * 1024;
+const PLAYBACK_STALL_MS = 20000;
 
 function embeddedSource(blob) {
   return new Promise((resolve, reject) => {
@@ -22,20 +23,22 @@ export function bindIosMovies(objc, resources, canvas, notify) {
 
   function stopPlayer(player) {
     if (!player.video) return;
+    player.stopWatching();
     player.video.onended = player.video.oncanplay = player.video.onerror = null;
     player.video.pause();
     player.video.removeAttribute('src');
     player.video.load();
-    player.button.onclick = null;
     player.layer.remove();
     URL.revokeObjectURL(player.source);
     players.delete(player);
-    player.video = player.source = player.layer = player.button = player.play = undefined;
+    player.video = player.source = player.layer = player.play = player.stopWatching = undefined;
   }
 
   function finish(receiver, player, reason) {
     if (player.finished) return;
     player.finished = true;
+    player.stopWatching?.();
+    if (player.layer) player.layer.style.display = 'none';
     if (reason === 1) playbackFailures++;
     events.push({ receiver: objc.retain(receiver), name: FINISHED, reason });
   }
@@ -56,19 +59,30 @@ export function bindIosMovies(objc, resources, canvas, notify) {
     const document = canvas.ownerDocument;
     const layer = document.createElement('div');
     const video = document.createElement('video');
-    const button = document.createElement('button');
     Object.assign(layer.style, { position: 'absolute', inset: '0', display: 'none', background: 'black', zIndex: '2' });
     Object.assign(video.style, { width: '100%', height: '100%', display: 'block' });
-    Object.assign(button.style, { position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)' });
-    button.textContent = 'Play intro video';
-    button.type = 'button';
-    button.hidden = true;
     video.playsInline = true;
     video.preload = 'auto';
     const blob = new Blob([bytes], { type: 'video/mp4' });
     const source = URL.createObjectURL(blob);
     let retrying = false;
     let retried = false;
+    let watchdog;
+    function stopWatching() {
+      clearTimeout(watchdog);
+      watchdog = undefined;
+    }
+    function watchPlayback() {
+      stopWatching();
+      const position = video.currentTime;
+      watchdog = setTimeout(() => {
+        watchdog = undefined;
+        if (player.video !== video || !player.wantsPlayback || player.finished) return;
+        if (video.ended) finish(receiver, player, 0);
+        else if (document.hidden || retrying || video.currentTime !== position) watchPlayback();
+        else void recover();
+      }, PLAYBACK_STALL_MS);
+    }
     async function recover() {
       if (player.video !== video || player.finished || retrying) return;
       if (retried || blob.size > MAX_EMBEDDED_MOVIE) {
@@ -77,6 +91,7 @@ export function bindIosMovies(objc, resources, canvas, notify) {
       }
       // Some WebKit media backends misread byte ranges from large blob URLs.
       retried = retrying = true;
+      stopWatching();
       try {
         const url = await embeddedSource(blob);
         if (player.video !== video || player.finished) return;
@@ -89,17 +104,22 @@ export function bindIosMovies(objc, resources, canvas, notify) {
       }
     }
     function play() {
+      if (player.finished) return;
       player.wantsPlayback = true;
-      button.hidden = true;
+      if (watchdog === undefined) watchPlayback();
       const attempted = video.src;
       void video.play().catch((error) => {
         if (player.video !== video || player.finished || !player.wantsPlayback || video.src !== attempted) return;
-        if (error.name === 'NotAllowedError') button.hidden = false;
-        else if (error.name !== 'AbortError') void recover();
+        if (error.name === 'NotAllowedError') {
+          if (video.muted) finish(receiver, player, 1);
+          else {
+            video.muted = true;
+            play();
+          }
+        } else if (error.name !== 'AbortError') void recover();
       });
     }
-    Object.assign(player, { video, layer, source, button, play, finished: false, ready: false, wantsPlayback: false });
-    button.onclick = play;
+    Object.assign(player, { video, layer, source, play, stopWatching, finished: false, ready: false, wantsPlayback: false });
     players.add(player);
     appearance(player);
     video.oncanplay = () => {
@@ -110,7 +130,7 @@ export function bindIosMovies(objc, resources, canvas, notify) {
     };
     video.onended = () => finish(receiver, player, 0);
     video.onerror = recover;
-    layer.append(video, button);
+    layer.append(video);
     canvas.parentElement.append(layer);
     video.src = source;
     return player;
@@ -169,6 +189,7 @@ export function bindIosMovies(objc, resources, canvas, notify) {
   objc.on(TYPE, '-pause', (receiver) => {
     const player = objc.objects.get(receiver);
     player.wantsPlayback = false;
+    player.stopWatching?.();
     player.video?.pause();
   });
   objc.on(TYPE, '-stop', (receiver) => {
@@ -178,6 +199,7 @@ export function bindIosMovies(objc, resources, canvas, notify) {
     finish(receiver, player, 2);
   });
   return {
+    get playing() { return [...players].some((player) => player.wantsPlayback && !player.finished); },
     get failures() { return playbackFailures; },
     close() {
       closed = true;

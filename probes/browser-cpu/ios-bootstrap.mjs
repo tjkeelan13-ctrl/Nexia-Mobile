@@ -206,6 +206,10 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             const choice = await alerts.drain();
             if (choice) return choice;
             ui.drawImageViews();
+            if (infinityBlade && host.autoStartSplash && !host.paused?.() && !movies.playing && !alerts.open) {
+              const started = await ui.startFromSplash();
+              if (started) return started;
+            }
             for (const event of (host.input?.() ?? []).slice(0, 32)) {
               if (alerts.open && event.phase !== 'cancel' && event.phase !== 'up') continue;
               const delivered = await ui.touch(event);

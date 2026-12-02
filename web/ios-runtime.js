@@ -139,6 +139,7 @@ export const iosRuntime = {
         }
         const report = await runIosBundle(wasm.instance.exports, bundle, {
           saves, audio: gameAudio, signal: stop.signal, paused: () => background || hostPaused,
+          autoStartSplash: infinityBlade,
           visibility() {
             const next = pendingVisibility;
             pendingVisibility = undefined;

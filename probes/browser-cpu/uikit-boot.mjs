@@ -34,6 +34,7 @@ export function createUIKit(guest, objc, startup, presentLink, notify,
   let application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
   let initialized = 0;
   let remoteRegistrationPending = false;
+  let splashStarted = false;
   const touches = bindIosTouches(guest, objc, pixelsPerPoint);
   const screen = objc.newObject(objc.hostClass('UIScreen'), { immortal: true });
   const screenMode = objc.newObject(objc.hostClass('UIScreenMode'), { immortal: true });
@@ -608,6 +609,19 @@ export function createUIKit(guest, objc, startup, presentLink, notify,
     launch,
     close: imageViews.close,
     drawImageViews: () => imageViews.draw(objc.objects.get(application).keyWindow),
+    async startFromSplash() {
+      if (splashStarted) return;
+      const action = imageViews.actionPoint('StartButtonView');
+      if (!action) return;
+      splashStarted = true;
+      const root = objc.objects.get(application).keyWindow;
+      // Use the original UIKit button's touch handlers so it can run its own startup command.
+      const event = { id: -1, x: action.x, y: action.y };
+      const pressed = await touches.deliver(root, { ...event, phase: 'down' }, action.target);
+      if (pressed && pressed.stop !== 'return') return pressed;
+      const released = await touches.deliver(root, { ...event, phase: 'up' }, action.target);
+      if (released && released.stop !== 'return') return released;
+    },
     async drainRemoteRegistration() {
       if (!remoteRegistrationPending) return;
       remoteRegistrationPending = false;

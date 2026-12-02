@@ -92,9 +92,9 @@ The launcher recognizes the Infinity Blade I bundle identifier and accepts its I
 
 The iPhone diagnostic from build `1e5b1f598e73` confirmed IPA import and recorded a 64 KiB `mmap` request during initializer seven. In a private iPhone-profile WebKit run with the same IPA, the updated bridge completes all 64 initializers, runs the original UIKit launch delegate and game thread, creates a multisampled OpenGL ES 2 framebuffer, and reads the original Unreal startup packages and shader cache. The browser tests also exercise GLES2 shader drawing and framebuffer presentation with synthetic inputs.
 
-The original 66-second intro played to its end through the offline launcher in iPhone-profile WebKit. When the browser rejected the blob URL, the media bridge retried with the same audio and video bytes from the local IPA. Pressing the original Start control opened the original 3D encounter at 480 × 320. The compatibility layer passes touch input in the game's UIKit points and renders the original GLES2 assets.
+The original 66-second intro played to its end through the offline launcher in iPhone-profile WebKit. Infinity Blade now launches immediately after import. The media bridge retries the same movie muted if the browser blocks playback with sound, and retries with the same bytes if the blob stalls or fails to decode. If playback remains unavailable, the bridge delivers the native playback failure notification. The launcher invokes the original Start control's UIKit handlers once it appears, then leaves the original game menus and controls available. The compatibility layer passes touch input in the game's UIKit points and renders the original GLES2 assets.
 
-The local gameplay test imports the package, goes offline, and checks that the original intro and Start control lead into the opening encounter. It requires an H.264/AAC-capable WebKit build and the local Infinity Blade I v1.4.3 IPA.
+The local gameplay test imports the package offline and checks that the original intro leads into the opening encounter automatically. It requires an H.264/AAC-capable WebKit build and the local Infinity Blade I v1.4.3 IPA. Browser fixtures also check the automatic launch, the original Start control, and intro recovery when media playback is blocked or stalls.
 
 ```sh
 NEXIA_BROWSER=webkit NEXIA_ENGINE_WASM_FILE=/private/path/runtime.wasm \

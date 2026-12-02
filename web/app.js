@@ -184,7 +184,7 @@ picker.addEventListener('change', async () => {
     busy = false;
     render();
   }
-  if (installed && playable && !feedback.textContent) void startGame();
+  if (playable && !feedback.textContent && (installed || active?.metadata.game === 'infinity-blade-1')) void startGame();
 });
 
 remove.addEventListener('click', async () => {

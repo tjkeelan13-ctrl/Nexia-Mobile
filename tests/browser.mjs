@@ -128,6 +128,17 @@ test('stores an Infinity Blade IPA above the legacy limit and restores it offlin
   }, { storageDirectory: join(directory, 'profile') });
 });
 
+test('launches the supported Infinity Blade IPA immediately after import in Safari',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      await page.locator('#import-file').setInputFiles({ name: 'fixture.ipa', mimeType: 'application/octet-stream',
+        buffer: linkedIpaFixture({ infinityBlade: true, playable: true }) });
+      // This synthetic executable stops at the missing delegate. Reaching that error proves it launched by itself.
+      await page.getByText('The original engine stopped. Export diagnostics to report the failure.').waitFor();
+      assert.ok(await page.getByRole('button', { name: 'Play', exact: true }).isVisible());
+    });
+  });
+
 test('requests fullscreen landscape for the Home Screen app', async (t) => {
   await withLauncher(t, async ({ page }) => {
     const href = await page.locator('link[rel=manifest]').getAttribute('href');
@@ -407,6 +418,59 @@ test('draws a native UIKit image in landscape and routes taps within its transfo
     }, { landscape: true });
   });
 
+test('activates the visible native startup control once through its UIKit touch handlers',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const [{ createGuest }, { createObjc }, { createUIKit }, { wordFromFloat }] = await Promise.all([
+          import('./engine/guest.mjs'), import('./engine/objc.mjs'), import('./engine/uikit-boot.mjs'),
+          import('./engine/ios-text.mjs'),
+        ]);
+        const { instance } = await WebAssembly.instantiateStreaming(fetch('./engine/runtime.wasm'));
+        const guest = createGuest(instance.exports, []);
+        const objc = createObjc(guest, {});
+        const canvas = document.createElement('canvas');
+        const host = document.createElement('div');
+        host.append(canvas);
+        document.body.append(host);
+        const ui = createUIKit(guest, objc, { orientation: 'UIInterfaceOrientationLandscapeLeft' }, undefined, undefined,
+          { imageCanvas: canvas, pixelsPerPoint: 2 });
+        const actions = [];
+        const icon = objc.newObject(objc.hostClass('UIImage'), { decodedImage: canvas });
+        const launchControl = objc.newObject(objc.hostClass('StartButtonView'), {
+          sourceImage: icon, hidden: true, bounds: [0, 0, 40, 80].map(wordFromFloat),
+          center: [350, 250].map(wordFromFloat), transform: [0, -1, 1, 0, 0, 0].map(wordFromFloat),
+        });
+        const menuControl = objc.newObject(objc.hostClass('MenuButtonView'), {
+          sourceImage: icon, bounds: [0, 0, 60, 60].map(wordFromFloat),
+        });
+        objc.on('MenuButtonView', '-touchesEnded:withEvent:', () => actions.push('menu'));
+        for (const phase of ['Began', 'Ended']) {
+          objc.on('StartButtonView', `-touches${phase}:withEvent:`, (view, set) => {
+            const touch = objc.objects.get(objc.objects.get(set).items[0]);
+            actions.push([view === launchControl, touch.phase, touch.x, touch.y, touch.pixelsPerPoint]);
+          });
+        }
+        const window = objc.newObject(objc.hostClass('UIWindow'), { children: [menuControl, launchControl] });
+        try {
+          await objc.invoke(window, 'makeKeyAndVisible');
+          ui.drawImageViews();
+          await ui.startFromSplash();
+          objc.objects.get(launchControl).hidden = false;
+          ui.drawImageViews();
+          await ui.startFromSplash();
+          await ui.startFromSplash();
+          return actions;
+        } finally {
+          ui.close();
+          guest.close();
+          host.remove();
+        }
+      });
+      assert.deepEqual(result, [[true, 0, 350, 250, 1], [true, 3, 350, 250, 1]]);
+    }, { landscape: true });
+  });
+
 test('uploads a guest texture and presents a fixed-function frame in WebKit', { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
   await withLauncher(t, async ({ page }) => {
     const frame = await page.evaluate(async () => {
@@ -631,10 +695,10 @@ test('draws a guest GLES2 shader and resolves its multisampled renderbuffer',
     });
   });
 
-test('retries a movie with the same bytes after a blob playback error and sends one completion notification',
-  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+test('automatically retries intro playback and completes when Safari blocks or stalls the movie',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE, timeout: 15000 }, async (t) => {
     await withLauncher(t, async ({ page }) => {
-      const result = await page.evaluate(async () => {
+      const runMovie = (mode) => page.evaluate(async (mode) => {
         const [{ bindIosMovies }, { createGuest }, { createObjc }] = await Promise.all([
           import('./engine/ios-movies.mjs'), import('./engine/guest.mjs'), import('./engine/objc.mjs'),
         ]);
@@ -649,7 +713,14 @@ test('retries a movie with the same bytes after a blob playback error and sends 
         let replayed;
         const playback = new Promise((resolve) => { replayed = resolve; });
         const create = document.createElement.bind(document);
-        const schemes = [];
+        const setTimer = window.setTimeout;
+        let watchdog;
+        window.setTimeout = (callback, delay, ...args) => {
+          if (delay !== 20000) return setTimer(callback, delay, ...args);
+          watchdog = callback;
+          return -1;
+        };
+        const attempts = [];
         document.createElement = (tag, options) => {
           const node = create(tag, options);
           if (tag !== 'video') return node;
@@ -657,9 +728,14 @@ test('retries a movie with the same bytes after a blob playback error and sends 
           Object.defineProperty(video, 'src', { writable: true });
           video.play = () => {
             const scheme = video.src.split(':')[0];
-            schemes.push(scheme);
-            if (scheme === 'blob') return Promise.reject(new DOMException('Decode failed', 'NotSupportedError'));
-            replayed(video.src);
+            attempts.push([scheme, video.muted]);
+            if (attempts.length === 2) replayed(video.src);
+            if (mode === 'decode' && scheme === 'blob') {
+              return Promise.reject(new DOMException('Decode failed', 'NotSupportedError'));
+            }
+            if (mode === 'blocked' || (mode === 'muted' && !video.muted)) {
+              return Promise.reject(new DOMException('Playback denied', 'NotAllowedError'));
+            }
             return Promise.resolve();
           };
           return video;
@@ -669,28 +745,50 @@ test('retries a movie with the same bytes after a blob playback error and sends 
           bundleMember: (path) => path,
           has: (path) => path === 'intro.mp4',
           read: () => Uint8Array.of(1, 2, 3),
-        }, canvas, (name) => completed.push(name));
+        }, canvas, (name, _sender, info) => {
+          const reason = objc.objects.get(info).values.get('MPMoviePlayerPlaybackDidFinishReasonUserInfoKey');
+          completed.push([name, objc.objects.get(reason).number]);
+        });
         try {
           const address = objc.newObject(objc.hostClass('MPMoviePlayerController'));
           const url = objc.newObject(objc.hostClass('NSURL'), { path: 'intro.mp4' });
           await objc.invoke(address, 'initWithContentURL:', url);
           await objc.invoke(address, 'play');
+          if (mode === 'stalled') watchdog();
           const source = await playback;
-          video.dispatchEvent(new Event('ended'));
-          video.dispatchEvent(new Event('ended'));
+          await new Promise(queueMicrotask);
+          if (mode === 'stalled') watchdog();
+          if (mode === 'decode' || mode === 'muted') {
+            video.dispatchEvent(new Event('ended'));
+            video.dispatchEvent(new Event('ended'));
+          }
+          const hidden = video.parentElement.style.display === 'none';
+          const buttons = root.querySelectorAll('button').length;
           await movies.drain();
           await movies.drain();
-          return { schemes, source, completed, failures: movies.failures, attached: root.contains(video) };
+          return { attempts, source: source.startsWith('data:') ? source : 'blob', completed,
+            failures: movies.failures, hidden, buttons, attached: root.contains(video) };
         } finally {
           document.createElement = create;
+          window.setTimeout = setTimer;
           movies.close();
           guest.close();
           root.remove();
         }
+      }, mode);
+      const completed = (reason) => [['MPMoviePlayerPlaybackDidFinishNotification', reason]];
+      const expected = { hidden: true, buttons: 0, attached: false };
+      assert.deepEqual(await runMovie('decode'), {
+        ...expected, completed: completed(0), attempts: [['blob', false], ['data', false]], source: 'data:video/mp4;base64,AQID', failures: 0,
       });
-      assert.deepEqual(result, {
-        schemes: ['blob', 'data'], source: 'data:video/mp4;base64,AQID',
-        completed: ['MPMoviePlayerPlaybackDidFinishNotification'], failures: 0, attached: false,
+      assert.deepEqual(await runMovie('muted'), {
+        ...expected, completed: completed(0), attempts: [['blob', false], ['blob', true]], source: 'blob', failures: 0,
+      });
+      assert.deepEqual(await runMovie('blocked'), {
+        ...expected, completed: completed(1), attempts: [['blob', false], ['blob', true]], source: 'blob', failures: 1,
+      });
+      assert.deepEqual(await runMovie('stalled'), {
+        ...expected, completed: completed(1), attempts: [['blob', false], ['data', false]], source: 'data:video/mp4;base64,AQID', failures: 1,
       });
     });
   });

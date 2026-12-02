@@ -62,6 +62,14 @@ export function bindNativeImageViews(objc, canvas, width, height) {
   }
   return {
     draw,
+    actionPoint(className) {
+      const action = presented.findLast(({ handle, interactive }) => interactive &&
+        objc.objects.get(handle)?.cls?.name === className);
+      if (!action) return;
+      const [left, top, width, height] = action.bounds;
+      const { x, y } = action.matrix.transformPoint({ x: left + width / 2, y: top + height / 2 });
+      return { x, y, target: action.handle };
+    },
     hit(x, y) {
       for (let index = presented.length - 1; index >= 0; index--) {
         const { handle, bounds: [left, top, width, height], interactive, matrix } = presented[index];

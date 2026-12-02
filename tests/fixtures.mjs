@@ -192,9 +192,11 @@ export function linkedIpaFixture({ playable = false, infinityBlade = false, padd
       '<key>CFBundleIdentifier</key><string>' + (bundleId ?? 'com.chairentertainment.birthright') + '</string>',
       '<key>CFBundleExecutable</key><string>SwordGame</string>',
       '<key>CFBundleShortVersionString</key><string>1.4.3</string>',
+      ...(playable ? ['<key>CFBundleVersion</key><string>7982.136</string>'] : []),
       '</dict></plist>',
     ].join('\n'));
     return makeZip([[root + 'Info.plist', plist], [root + 'SwordGame', bytes],
+      ...(playable ? ['Start.png', 'CookedIPhone/SwordGame.xxx'].map((name) => [root + name, Buffer.of(1)]) : []),
       ...(padding ? [[root + 'content.bin', Buffer.alloc(padding)]] : [])], { compress: !padding });
   }
   word(256, 0xe59fc000); // ldr ip, [pc]
