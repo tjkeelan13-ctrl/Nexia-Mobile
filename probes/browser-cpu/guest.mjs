@@ -343,7 +343,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   }
 
   return { map, tryMap, unmap, bytes, span, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
-    useNativeCopy: (thunk) => wasm.register_guest_copy?.(thunk),
+    useNativeService: (thunk, service) => wasm.register_native_service?.(thunk, service),
     useBrowserTaskScheduling() { browserTaskScheduling = typeof MessageChannel === 'function'; },
     waitForWork,
     spawn, drainThreads, onThreadExit(callback) { threadExitCallbacks.push(callback); },

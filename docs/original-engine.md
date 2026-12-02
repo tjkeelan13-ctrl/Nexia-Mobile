@@ -96,6 +96,8 @@ The original 66-second intro played to its end through the offline launcher in i
 
 The launcher requests a screen wake lock while Infinity Blade is starting in the foreground. After 20 seconds of startup, it shows the build and a diagnostic export on the splash. The report records whether the original intro played or failed and whether the engine presented a frame. The splash controls hide during normal video playback and once the engine presents a frame. The same 1.4.3 IPA reached the original engine after an offline Home Screen relaunch in iPhone-profile WebKit with playback allowed and with both autoplay attempts denied.
 
+The ARM interpreter reuses validated memory mappings for instruction fetches, data reads, and writes. Common memory, ASCII case conversion, and integer division calls can run inside WebAssembly. In a comparison on the same desktop iPhone-profile WebKit setup, an offline relaunch with autoplay denied reached the first presented frame in 47 seconds, down from 92 seconds. Opening-scene frames 50–200 averaged 10.2 FPS, up from 5.0 FPS. The physical iPhone reached gameplay on the earlier build, with slow loading and low frame rate reported. Performance measurements for this updated build on a physical iPhone are pending.
+
 The local gameplay test imports the package offline and checks that the original intro leads into the opening encounter automatically. It requires an H.264/AAC-capable WebKit build and the local Infinity Blade I v1.4.3 IPA. Browser fixtures also check the automatic launch, the original Start control, and intro recovery when media playback is blocked or stalls.
 
 ```sh

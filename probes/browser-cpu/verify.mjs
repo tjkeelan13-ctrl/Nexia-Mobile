@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { openAsBlob } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { verifyBoot } from './verify-boot.mjs';
+import { createGuest } from './guest.mjs';
 import { runIosBundle } from './ios-bootstrap.mjs';
+import { bindIosNative } from './ios-native.mjs';
 import { bindAndroidBootstrap, dexHasClass } from './android-bootstrap.mjs';
 import { parseElf, runLinkedAndroid } from './elf32.mjs';
 
@@ -11,6 +13,33 @@ const { instance } = await WebAssembly.instantiate(await readFile(wasm));
 assert.equal(instance.exports.probe_arm(), 42);
 assert.equal(instance.exports.probe_thumb(), 42);
 console.log('ARM and Thumb arithmetic and supervisor-call handling passed in WebAssembly.');
+
+{
+  const guest = createGuest(instance.exports, []);
+  const resolve = bindIosNative(guest);
+  const call = (service, ...args) => {
+    const result = guest.call(resolve(service), args);
+    assert.equal(result.stop, 'return');
+    return result.value;
+  };
+  const address = 0x2000;
+  const region = guest.map(address, 16, true);
+  assert.equal(call('_memset', address, 0xffab, 16), address);
+  assert.deepEqual([...guest.bytes(address, 16)], Array(16).fill(0xab));
+  call('_bzero', address + 2, 2);
+  call('_memmove', address + 1, address, 4);
+  assert.deepEqual([...guest.bytes(address, 5)], [0xab, 0xab, 0xab, 0, 0]);
+  assert.equal(call('___toupper', 122), 90);
+  assert.equal(call('___tolower', 65), 97);
+  assert.equal(call('___toupper', 0xffffffff), 0xffffffff);
+  assert.equal(call('___divsi3', -9, 2), 0xfffffffc);
+  assert.equal(call('___divsi3', 0x80000000, -1), 0x80000000);
+  assert.equal(call('___udivsi3', 9, 2), 4);
+  assert.equal(call('___udivsi3', 9, 0), 0);
+  guest.unmap(region);
+  assert.equal(guest.call(resolve('_memset'), [address, 1, 2]).stop, 'memory-fault');
+  guest.close();
+}
 
 const { openIosBundle, readAndroidEngine, readIosExecutable } = await import('../../web/package.js');
 const { makeZip } = await import('../../tests/fixtures.mjs');

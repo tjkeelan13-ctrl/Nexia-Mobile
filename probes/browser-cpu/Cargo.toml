@@ -10,3 +10,7 @@ path = "probe.rs"
 [dependencies]
 texture2ddecoder = "0.1.2"
 touchhle-arm-interpreter = { path = "vendor/touchhle-arm-interpreter" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

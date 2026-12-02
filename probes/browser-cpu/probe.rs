@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, BTreeSet}, ops::Range};
+use std::{cell::Cell, collections::BTreeMap, ops::Range};
 use touchhle_arm_interpreter::{ConstVoidPtr, Cpu, CpuState, GuestMem, MutPtr};
 
 const CPSR_THUMB: u32 = 1 << 5;
@@ -52,6 +52,19 @@ pub extern "C" fn probe_thumb() -> i32 {
 const DEFAULT_GUEST_BYTES: usize = 24 * 1024 * 1024;
 const MAX_GUEST_BYTES: usize = 192 * 1024 * 1024;
 const MAX_GUEST_BUDGET: u64 = 65_536;
+const HOST_BASE: u32 = 0x7000_0000;
+const HOST_FUNCTIONS: u32 = 8192;
+
+#[derive(Clone, Copy)]
+enum NativeService {
+    Copy,
+    Fill,
+    Zero,
+    Upper,
+    Lower,
+    DivideSigned,
+    DivideUnsigned,
+}
 
 struct Region {
     start: u32,
@@ -70,6 +83,9 @@ impl Region {
 #[derive(Default)]
 struct GuestProbe {
     regions: Vec<Region>,
+    code_region: Cell<usize>,
+    read_region: Cell<usize>,
+    write_region: Cell<usize>,
     mapped_bytes: usize,
     memory_limit: usize,
     texture_pixels: Vec<u32>,
@@ -80,7 +96,7 @@ struct GuestProbe {
     frames: Vec<GuestFrame>,
     thread: u32,
     threads: BTreeMap<u32, (GuestFrame, Vec<GuestFrame>)>,
-    copy_services: BTreeSet<u32>,
+    native_services: Vec<Option<NativeService>>,
 }
 
 struct GuestFrame {
@@ -110,13 +126,22 @@ impl GuestProbe {
         self.cpu = frame.cpu;
     }
 
+    #[inline]
+    fn mapped_range(&self, cache: &Cell<usize>, address: u32, count: u32) -> Option<(usize, Range<usize>)> {
+        let index = cache.get();
+        if let Some(range) = self.regions.get(index).and_then(|region| region.range(address, count)) {
+            return Some((index, range));
+        }
+        let index = self.regions.partition_point(|region| region.start <= address).checked_sub(1)?;
+        let range = self.regions[index].range(address, count)?;
+        cache.set(index);
+        Some((index, range))
+    }
+
     fn copy(&mut self, dest: u32, source: u32, count: u32) -> Option<()> {
         if count == 0 { return Some(()); }
-        let index = |address| self.regions.partition_point(|region| region.start <= address).checked_sub(1);
-        let from = index(source)?;
-        let to = index(dest)?;
-        let source_range = self.regions[from].range(source, count)?;
-        let dest_range = self.regions[to].range(dest, count)?;
+        let (from, source_range) = self.mapped_range(&self.read_region, source, count)?;
+        let (to, dest_range) = self.mapped_range(&self.write_region, dest, count)?;
         if !self.regions[to].writable { return None; }
 
         match to.cmp(&from) {
@@ -132,6 +157,31 @@ impl GuestProbe {
         }
         Some(())
     }
+
+    fn fill(&mut self, dest: u32, value: u8, count: u32) -> Option<()> {
+        if count != 0 {
+            self.get_bytes_fallible_mut(ConstVoidPtr::from_bits(dest), count)?.fill(value);
+        }
+        Some(())
+    }
+
+    fn native_call(&mut self, number: u32, regs: &[u32; 16]) -> Option<u32> {
+        let service = (*self.native_services.get(number as usize)?)?;
+        if regs[15] != HOST_BASE + number * 8 + 4 {
+            return None;
+        }
+        let [a, b, c, ..] = *regs;
+        Some(match service {
+            NativeService::Copy => { self.copy(a, b, c)?; a }
+            NativeService::Fill => { self.fill(a, b as u8, c)?; a }
+            NativeService::Zero => { self.fill(a, 0, b)?; 0 }
+            NativeService::Upper if (97..=122).contains(&a) => a - 32,
+            NativeService::Lower if (65..=90).contains(&a) => a + 32,
+            NativeService::Upper | NativeService::Lower => a,
+            NativeService::DivideSigned => (a as i32).checked_div(b as i32)? as u32,
+            NativeService::DivideUnsigned => a.checked_div(b)?,
+        })
+    }
 }
 
 impl GuestMem for GuestProbe {
@@ -139,19 +189,23 @@ impl GuestMem for GuestProbe {
         CODE
     }
 
-    fn get_bytes_fallible(&self, address: ConstVoidPtr, count: u32) -> Option<&[u8]> {
-        let address = address.to_bits();
-        let index = self.regions.partition_point(|region| region.start <= address);
-        let region = self.regions.get(index.checked_sub(1)?)?;
-        region.bytes.get(region.range(address, count)?)
+    #[inline]
+    fn get_code_fallible(&self, address: ConstVoidPtr, count: u32) -> Option<&[u8]> {
+        let (index, range) = self.mapped_range(&self.code_region, address.to_bits(), count)?;
+        self.regions[index].bytes.get(range)
     }
 
+    #[inline]
+    fn get_bytes_fallible(&self, address: ConstVoidPtr, count: u32) -> Option<&[u8]> {
+        let (index, range) = self.mapped_range(&self.read_region, address.to_bits(), count)?;
+        self.regions[index].bytes.get(range)
+    }
+
+    #[inline]
     fn get_bytes_fallible_mut(&mut self, address: ConstVoidPtr, count: u32) -> Option<&mut [u8]> {
-        let address = address.to_bits();
-        let index = self.regions.partition_point(|region| region.start <= address);
-        let region = self.regions.get_mut(index.checked_sub(1)?)?;
+        let (index, range) = self.mapped_range(&self.write_region, address.to_bits(), count)?;
+        let region = &mut self.regions[index];
         if !region.writable { return None; }
-        let range = region.range(address, count)?;
         region.bytes.get_mut(range)
     }
 
@@ -314,8 +368,26 @@ pub extern "C" fn get_guest_fault_thumb() -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn register_guest_copy(thunk: u32) {
-    GUEST.with_borrow_mut(|guest| { guest.copy_services.insert(thunk); });
+pub extern "C" fn register_native_service(thunk: u32, service: u32) {
+    let Some(offset) = thunk.checked_sub(HOST_BASE) else { return; };
+    let number = (offset / 8) as usize;
+    if offset % 8 != 0 || number == 0 || number >= HOST_FUNCTIONS as usize { return; }
+    let service = match service {
+        0 => NativeService::Copy,
+        1 => NativeService::Fill,
+        2 => NativeService::Zero,
+        3 => NativeService::Upper,
+        4 => NativeService::Lower,
+        5 => NativeService::DivideSigned,
+        6 => NativeService::DivideUnsigned,
+        _ => return,
+    };
+    GUEST.with_borrow_mut(|guest| {
+        if guest.native_services.len() <= number {
+            guest.native_services.resize(number + 1, None);
+        }
+        guest.native_services[number] = Some(service);
+    });
 }
 
 #[no_mangle]
@@ -350,15 +422,11 @@ pub extern "C" fn probe_guest(cpsr: u32, budget: u32) -> u32 {
         let result = loop {
             let result = cpu.run_or_step(guest, Some(&mut budget));
             let CpuState::Svc(number) = result else { break result; };
-            // Only consume a copy call at the registered ARM bridge trampoline.
+            // Only consume native calls at their registered ARM bridge trampolines.
             // A guest SVC elsewhere must still go through the regular checks.
-            let thunk = 0x7000_0000 + number * 8;
-            let regs = cpu.regs();
-            if cpu.cpsr() & CPSR_THUMB != 0 || regs[15] != thunk + 4 ||
-                !guest.copy_services.contains(&thunk) || guest.copy(regs[0], regs[1], regs[2]).is_none()
-            {
-                break result;
-            }
+            if cpu.cpsr() & CPSR_THUMB != 0 { break result; }
+            let Some(value) = guest.native_call(number, cpu.regs()) else { break result; };
+            cpu.regs_mut()[0] = value;
             if budget == 0 { break CpuState::Normal; }
         };
         guest.registers.copy_from_slice(cpu.regs());

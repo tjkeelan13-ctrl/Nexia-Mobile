@@ -16,6 +16,11 @@ const MD5_CONSTANTS = Int32Array.from({ length: 64 }, (_, i) => Math.floor(Math.
 const MD5_SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 const floatingWords = new DataView(new ArrayBuffer(8));
 const STATIC_MUTEX_TYPES = new Map([[0x32aaaba7, 0], [0x32aaaba1, 1], [0x32aaaba2, 2]]);
+// Service numbers match register_native_service in probe.rs.
+const NATIVE_SERVICES = new Map([
+  ['_memcpy', 0], ['_memmove', 0], ['_memset', 1], ['_bzero', 2],
+  ['___toupper', 3], ['___tolower', 4], ['___divsi3', 5], ['___udivsi3', 6],
+]);
 
 function doubleFromWords(low, high) {
   floatingWords.setUint32(0, low, true);
@@ -1143,7 +1148,8 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     }
     if (!Object.hasOwn(functions, name)) return cxx?.(name) ?? tree(name);
     const thunk = guest.hostFunction(name, functions[name]);
-    if (name === '_memcpy' || name === '_memmove') guest.useNativeCopy(thunk);
+    const service = NATIVE_SERVICES.get(name);
+    if (service !== undefined) guest.useNativeService(thunk, service);
     return thunk;
   }
   resolve.close = () => pendingTimers.forEach(clearTimeout);

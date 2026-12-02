@@ -1,77 +1,77 @@
 diff --git a/src/interpreter/arm.rs b/src/interpreter/arm.rs
-index 6474735..3ee055e 100644
+index 6474735..2c05871 100644
 --- a/src/interpreter/arm.rs
 +++ b/src/interpreter/arm.rs
 @@ -17,7 +17,7 @@
  //!   * `Some(Error(MemoryError))` — a data access faulted (PC already advanced).
-
+ 
  use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
 +use crate::mem::GuestMem;
-
+ 
  impl super::InterpreterCpu {
      /// ARMExpandImm_C: rotate an 8-bit immediate by 2*rot, with carry-out.
 @@ -80,7 +80,7 @@ impl super::InterpreterCpu {
          }
      }
-
+ 
 -    pub(super) fn exec_arm(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    pub(super) fn exec_arm(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    pub(super) fn exec_arm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let cond = insn >> 28;
-
+ 
          // Unconditional (cond == 0xF) space: BLX(imm), PLD, barriers (the latter
 @@ -210,7 +210,7 @@ impl super::InterpreterCpu {
          None
      }
-
+ 
 -    fn exec_arm_uncond(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn exec_arm_uncond(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn exec_arm_uncond(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          // BLX (immediate): 1111 101H imm24 — always switches to Thumb.
          if (insn & 0xfe00_0000) == 0xfa00_0000 {
              let h = (insn >> 24) & 1;
 @@ -464,7 +464,7 @@ impl super::InterpreterCpu {
      }
-
+ 
      /// Extra load/store: LDRH/STRH/LDRSB/LDRSH/LDRD/STRD.
 -    fn exec_extra_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> CpuState {
-+    fn exec_extra_ldst(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> CpuState {
++    fn exec_extra_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> CpuState {
          let p = insn & (1 << 24) != 0; // pre-index
          let u = insn & (1 << 23) != 0; // add
          let imm_form = insn & (1 << 22) != 0; // 1 = immediate offset
 @@ -561,7 +561,7 @@ impl super::InterpreterCpu {
      }
-
+ 
      /// Single data transfer: LDR/STR/LDRB/STRB (immediate-12 or register+shift).
 -    fn exec_single_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> CpuState {
-+    fn exec_single_ldst(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> CpuState {
++    fn exec_single_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> CpuState {
          let is_reg = insn & (1 << 25) != 0;
          let p = insn & (1 << 24) != 0;
          let u = insn & (1 << 23) != 0;
 @@ -661,7 +661,7 @@ impl super::InterpreterCpu {
      }
-
+ 
      /// LDM/STM (IA/IB/DA/DB), writeback, LDM with PC in list.
 -    fn exec_ldm_stm(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> CpuState {
-+    fn exec_ldm_stm(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> CpuState {
++    fn exec_ldm_stm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> CpuState {
          let p = insn & (1 << 24) != 0; // before
          let u = insn & (1 << 23) != 0; // increment
          let w = insn & (1 << 21) != 0; // writeback
 diff --git a/src/interpreter/mod.rs b/src/interpreter/mod.rs
-index 1fae166..1ff567a 100644
+index 1fae166..09347f9 100644
 --- a/src/interpreter/mod.rs
 +++ b/src/interpreter/mod.rs
 @@ -18,7 +18,7 @@
  #![allow(dead_code, unused_assignments)]
-
+ 
  use crate::{CpuError, CpuState};
 -use crate::mem::{ConstVoidPtr, GuestMem, Mem, Ptr};
 +use crate::mem::{ConstVoidPtr, GuestMem, Ptr};
-
+ 
  mod arm;
  mod thumb16;
 @@ -62,6 +62,8 @@ impl CpuContext {
  }
-
+ 
  pub struct InterpreterCpu {
 +    fault_pc: u32,
 +    fault_thumb: bool,
@@ -89,10 +89,10 @@ index 1fae166..1ff567a 100644
              cpsr: CPSR_USER_MODE,
 @@ -402,28 +406,28 @@ impl InterpreterCpu {
      }
-
+ 
      // ----- data memory access (fault-aware; None/false = MemoryError) -----
 -    pub(super) fn data_r_u32(&self, mem: &Mem, addr: u32) -> Option<u32> {
-+    pub(super) fn data_r_u32(&self, mem: &dyn GuestMem, addr: u32) -> Option<u32> {
++    pub(super) fn data_r_u32(&self, mem: &impl GuestMem, addr: u32) -> Option<u32> {
          if addr < self.null_segment_size {
              return None;
          }
@@ -100,7 +100,7 @@ index 1fae166..1ff567a 100644
          Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
      }
 -    pub(super) fn data_r_u16(&self, mem: &Mem, addr: u32) -> Option<u16> {
-+    pub(super) fn data_r_u16(&self, mem: &dyn GuestMem, addr: u32) -> Option<u16> {
++    pub(super) fn data_r_u16(&self, mem: &impl GuestMem, addr: u32) -> Option<u16> {
          if addr < self.null_segment_size {
              return None;
          }
@@ -108,7 +108,7 @@ index 1fae166..1ff567a 100644
          Some(u16::from_le_bytes([b[0], b[1]]))
      }
 -    pub(super) fn data_r_u8(&self, mem: &Mem, addr: u32) -> Option<u8> {
-+    pub(super) fn data_r_u8(&self, mem: &dyn GuestMem, addr: u32) -> Option<u8> {
++    pub(super) fn data_r_u8(&self, mem: &impl GuestMem, addr: u32) -> Option<u8> {
          if addr < self.null_segment_size {
              return None;
          }
@@ -116,7 +116,7 @@ index 1fae166..1ff567a 100644
          Some(b[0])
      }
 -    pub(super) fn data_w_u32(&self, mem: &mut Mem, addr: u32, val: u32) -> bool {
-+    pub(super) fn data_w_u32(&self, mem: &mut dyn GuestMem, addr: u32, val: u32) -> bool {
++    pub(super) fn data_w_u32(&self, mem: &mut impl GuestMem, addr: u32, val: u32) -> bool {
          if addr < self.null_segment_size {
              return false;
          }
@@ -125,7 +125,7 @@ index 1fae166..1ff567a 100644
          }
      }
 -    pub(super) fn data_w_u16(&self, mem: &mut Mem, addr: u32, val: u16) -> bool {
-+    pub(super) fn data_w_u16(&self, mem: &mut dyn GuestMem, addr: u32, val: u16) -> bool {
++    pub(super) fn data_w_u16(&self, mem: &mut impl GuestMem, addr: u32, val: u16) -> bool {
          if addr < self.null_segment_size {
              return false;
          }
@@ -134,38 +134,41 @@ index 1fae166..1ff567a 100644
          }
      }
 -    pub(super) fn data_w_u8(&self, mem: &mut Mem, addr: u32, val: u8) -> bool {
-+    pub(super) fn data_w_u8(&self, mem: &mut dyn GuestMem, addr: u32, val: u8) -> bool {
++    pub(super) fn data_w_u8(&self, mem: &mut impl GuestMem, addr: u32, val: u8) -> bool {
          if addr < self.null_segment_size {
              return false;
          }
-@@ -490,7 +494,7 @@ impl InterpreterCpu {
+@@ -490,28 +494,43 @@ impl InterpreterCpu {
      }
-
+ 
      /// Fetch a code halfword. `None` = fetch fault (null page / unmapped).
 -    fn read_code_u16(&self, mem: &Mem, addr: u32) -> Option<u16> {
-+    fn read_code_u16(&self, mem: &dyn GuestMem, addr: u32) -> Option<u16> {
++    fn read_code_u16(&self, mem: &impl GuestMem, addr: u32) -> Option<u16> {
          if addr < self.null_segment_size {
              return None;
          }
-@@ -498,7 +502,7 @@ impl InterpreterCpu {
-         let b = mem.get_bytes_fallible(p, 2)?;
+         let p: ConstVoidPtr = Ptr::from_bits(addr);
+-        let b = mem.get_bytes_fallible(p, 2)?;
++        let b = mem.get_code_fallible(p, 2)?;
          Some(u16::from_le_bytes([b[0], b[1]]))
      }
 -    fn read_code_u32(&self, mem: &Mem, addr: u32) -> Option<u32> {
-+    fn read_code_u32(&self, mem: &dyn GuestMem, addr: u32) -> Option<u32> {
++    fn read_code_u32(&self, mem: &impl GuestMem, addr: u32) -> Option<u32> {
          if addr < self.null_segment_size {
              return None;
          }
-@@ -507,11 +511,26 @@ impl InterpreterCpu {
+         let p: ConstVoidPtr = Ptr::from_bits(addr);
+-        let b = mem.get_bytes_fallible(p, 4)?;
++        let b = mem.get_code_fallible(p, 4)?;
          Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
      }
-
+ 
 -    pub fn run_or_step(&mut self, mem: &mut Mem, ticks: Option<&mut u64>) -> CpuState {
 +    pub fn fault_instruction(&self) -> (u32, bool) {
 +        (self.fault_pc, self.fault_thumb)
 +    }
 +
-+    fn step_recording_fault(&mut self, mem: &mut dyn GuestMem) -> CpuState {
++    fn step_recording_fault(&mut self, mem: &mut impl GuestMem) -> CpuState {
 +        let pc = self.regs[PC];
 +        let thumb = self.is_thumb();
 +        let state = self.step_one(mem);
@@ -176,7 +179,7 @@ index 1fae166..1ff567a 100644
 +        state
 +    }
 +
-+    pub fn run_or_step(&mut self, mem: &mut dyn GuestMem, ticks: Option<&mut u64>) -> CpuState {
++    pub fn run_or_step(&mut self, mem: &mut impl GuestMem, ticks: Option<&mut u64>) -> CpuState {
          match ticks {
 -            None => self.step_one(mem),
 +            None => self.step_recording_fault(mem),
@@ -189,37 +192,37 @@ index 1fae166..1ff567a 100644
 @@ -533,7 +552,7 @@ impl InterpreterCpu {
          }
      }
-
+ 
 -    fn step_one(&mut self, mem: &mut Mem) -> CpuState {
-+    fn step_one(&mut self, mem: &mut dyn GuestMem) -> CpuState {
++    fn step_one(&mut self, mem: &mut impl GuestMem) -> CpuState {
          let pc = self.regs[PC];
          let thumb = self.is_thumb();
-
+ 
 diff --git a/src/interpreter/thumb16.rs b/src/interpreter/thumb16.rs
-index 6525917..2305cc2 100644
+index 6525917..5d75634 100644
 --- a/src/interpreter/thumb16.rs
 +++ b/src/interpreter/thumb16.rs
 @@ -17,12 +17,12 @@
  //!  - VFP / coprocessor: another group.
-
+ 
  use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
 +use crate::mem::GuestMem;
-
+ 
  const PC: usize = 15;
-
+ 
  impl super::InterpreterCpu {
 -    pub(super) fn exec_thumb16(&mut self, hw: u16, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    pub(super) fn exec_thumb16(&mut self, hw: u16, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    pub(super) fn exec_thumb16(&mut self, hw: u16, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let next = pc.wrapping_add(2);
          let hw = hw as u32;
-
+ 
 @@ -536,7 +536,7 @@ impl super::InterpreterCpu {
      // ----------------------------------------------------------------
      // 0x5000-0x5FFF: load/store register offset
      // ----------------------------------------------------------------
 -    fn ldst_reg_offset(&mut self, hw: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn ldst_reg_offset(&mut self, hw: u32, next: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn ldst_reg_offset(&mut self, hw: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let op = (hw >> 9) & 7; // bits[11:9]
          let rm = ((hw >> 6) & 7) as usize;
          let rn = ((hw >> 3) & 7) as usize;
@@ -228,25 +231,25 @@ index 6525917..2305cc2 100644
      // 0xB000-0xBFFF: miscellaneous 16-bit instructions
      // ----------------------------------------------------------------
 -    fn misc(&mut self, hw: u32, pc: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn misc(&mut self, hw: u32, pc: u32, next: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn misc(&mut self, hw: u32, pc: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let top = (hw >> 8) & 0xf; // bits[11:8]
          match top {
              0b0000 => {
 @@ -737,7 +737,7 @@ impl super::InterpreterCpu {
      }
-
+ 
      /// PUSH: store registers in `list` to a full-descending stack at SP.
 -    fn push(&mut self, list: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn push(&mut self, list: u32, next: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn push(&mut self, list: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let count = list.count_ones();
          let sp = self.get_reg(13);
          let start = sp.wrapping_sub(4 * count);
 @@ -759,7 +759,7 @@ impl super::InterpreterCpu {
      }
-
+ 
      /// POP: load registers in `list` from a full-descending stack at SP.
 -    fn pop(&mut self, list: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn pop(&mut self, list: u32, next: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn pop(&mut self, list: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let count = list.count_ones();
          let sp = self.get_reg(13);
          let mut addr = sp;
@@ -255,21 +258,21 @@ index 6525917..2305cc2 100644
      // 0xC000-0xCFFF: LDM/STM (increment after)
      // ----------------------------------------------------------------
 -    fn ldm_stm(&mut self, hw: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn ldm_stm(&mut self, hw: u32, next: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn ldm_stm(&mut self, hw: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let load = (hw >> 11) & 1 != 0;
          let rn = ((hw >> 8) & 7) as usize;
          let list = hw & 0xff;
 diff --git a/src/interpreter/thumb32.rs b/src/interpreter/thumb32.rs
-index 3f8f4cf..d4a46de 100644
+index 3f8f4cf..e50c9e8 100644
 --- a/src/interpreter/thumb32.rs
 +++ b/src/interpreter/thumb32.rs
 @@ -22,7 +22,7 @@
-
+ 
  use super::InterpreterCpu;
  use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
 +use crate::mem::GuestMem;
-
+ 
  impl InterpreterCpu {
      /// Decode + execute a 32-bit Thumb-2 instruction.
 @@ -33,7 +33,7 @@ impl InterpreterCpu {
@@ -277,25 +280,25 @@ index 3f8f4cf..d4a46de 100644
          hw1: u16,
          pc: u32,
 -        mem: &mut Mem,
-+        mem: &mut dyn GuestMem,
++        mem: &mut impl GuestMem,
      ) -> Option<CpuState> {
          let insn = ((hw0 as u32) << 16) | hw1 as u32;
-
+ 
 @@ -386,7 +386,7 @@ impl InterpreterCpu {
      //  op1 == 0b01 : Load/store multiple, dual, exclusive, table branch,
      //  and data-processing (shifted register).
      // ===================================================================
 -    fn t32_ldstm_dp_reg(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldstm_dp_reg(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn t32_ldstm_dp_reg(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          // op1==01 sub-classes (ARM ARM A6.3):
          //   insn[25]==1            -> data-processing (shifted register)
          //   insn[25]==0, bit22==0  -> load/store multiple (LDM/STM, bit22 always 0)
 @@ -413,7 +413,7 @@ impl InterpreterCpu {
      }
-
+ 
      /// LDM/STM (and PUSH.W/POP.W) — T2 encodings.
 -    fn t32_ldstm(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldstm(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn t32_ldstm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let op = (insn >> 23) & 0b11; // insn[24:23]
          let w = (insn >> 21) & 1 != 0;
          let l = (insn >> 20) & 1 != 0;
@@ -304,16 +307,16 @@ index 3f8f4cf..d4a46de 100644
          insn: u32,
          pc: u32,
 -        mem: &mut Mem,
-+        mem: &mut dyn GuestMem,
++        mem: &mut impl GuestMem,
      ) -> Option<CpuState> {
          let next = pc.wrapping_add(4);
          let base = self.get_reg(rn);
 @@ -615,7 +615,7 @@ impl InterpreterCpu {
      }
-
+ 
      /// LDRD/STRD (immediate), T1. Also covers STRD/LDRD literal for LDRD.
 -    fn t32_ldrd_strd(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldrd_strd(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn t32_ldrd_strd(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          // Must be the dual form: insn[24:20] = 1PU1W0(L) with bit20=L, and
          // op1==01, op2 in {01x}. Exclude exclusive/table-branch (op2==00x here
          // is filtered out by caller; we still guard bit 22).
@@ -322,7 +325,7 @@ index 3f8f4cf..d4a46de 100644
      //  multiply, long multiply, misc.
      // ===================================================================
 -    fn t32_ldst_single_dp_mul(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldst_single_dp_mul(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn t32_ldst_single_dp_mul(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          // Coprocessor / Advanced SIMD / VFP space: insn[26]==1.
          if (insn >> 26) & 1 != 0 {
              return self.exec_vfp(insn, pc, mem);
@@ -331,21 +334,21 @@ index 3f8f4cf..d4a46de 100644
      ///   insn[23]==0 → register-offset form (insn[11:6]==000000) or
      ///                 imm8 index/wback form (insn[11]==1, P/U/W = insn[10:8]).
 -    fn t32_ldst_single(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldst_single(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn t32_ldst_single(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let rn = ((insn >> 16) & 0xf) as usize;
          let rt = ((insn >> 12) & 0xf) as usize;
          let l = (insn >> 20) & 1 != 0;
 diff --git a/src/interpreter/vfp.rs b/src/interpreter/vfp.rs
-index 6482e6d..dc95177 100644
+index 6482e6d..be7e897 100644
 --- a/src/interpreter/vfp.rs
 +++ b/src/interpreter/vfp.rs
 @@ -21,7 +21,7 @@
-
+ 
  use super::InterpreterCpu;
  use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
 +use crate::mem::GuestMem;
-
+ 
  /// VFPExpandImm (ARM ARM A7.5.1): expand an 8-bit immediate to f32 / f64 bits.
  /// f32 = sign : NOT(b6) : b6×5 : imm8<5:0> : Zeros(19).
 @@ -49,7 +49,7 @@ fn vfp_expand_imm64(imm8: u32) -> u64 {
@@ -353,16 +356,16 @@ index 6482e6d..dc95177 100644
      /// VFP / Advanced-SIMD instruction space. Decodes bits[27:0]. Returns None
      /// for non-FP coprocessors and sub-encodings not yet implemented.
 -    pub(super) fn exec_vfp(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    pub(super) fn exec_vfp(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    pub(super) fn exec_vfp(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let pfx = insn >> 24; // top byte: ARM cond<<4|… or Thumb 0xE_/0xF_ prefix
-
+ 
          // ---- Advanced SIMD (NEON) ----
 @@ -84,7 +84,7 @@ impl InterpreterCpu {
      // ============================ ext load/store ============================
-
+ 
      /// VLDM, VSTM, VLDR, VSTR, VPUSH, VPOP (+ the P=U=W=0 64-bit VMOV transfer).
 -    fn vfp_ext_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn vfp_ext_ldst(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn vfp_ext_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let next = pc.wrapping_add(4);
          let p = (insn >> 24) & 1;
          let u = (insn >> 23) & 1;
@@ -424,7 +427,7 @@ index 6482e6d..dc95177 100644
          let rt = ((insn >> 12) & 0xf) as usize;
 @@ -471,7 +520,7 @@ impl InterpreterCpu {
          }
-
+ 
          // VMOV (core ↔ single-precision register): bits[27:21]==1110_000, bit20=op.
 -        if a == 0b000 && (insn >> 8) & 0xf == 0b1010 && (insn >> 5) & 0b111 == 0 {
 +        if a == 0b000 && (insn >> 8) & 0xf == 0b1010 && insn & 0x6f == 0 && rt != 15 {
@@ -434,7 +437,7 @@ index 6482e6d..dc95177 100644
 @@ -483,33 +532,6 @@ impl InterpreterCpu {
              return Some(CpuState::Normal);
          }
-
+ 
 -        // VMOV.32 core ↔ scalar lane: VMOV Dn[x], Rt / VMOV Rt, Dn[x]. The 32-bit
 -        // form has bits[22,5]==0 and selects lane = bit21.
 -        // Encoding: 1110 0 opc1 L Vn Rt 1011 N opc2 1 0000, opc1=0xx with bit23..
@@ -464,7 +467,7 @@ index 6482e6d..dc95177 100644
 -        }
          None
      }
-
+ 
 @@ -572,12 +594,244 @@ impl InterpreterCpu {
          let rd = (((insn >> 22) & 1) << 4 | (insn >> 12) & 0xf) as usize; // (D:Vd)
          let rn = (((insn >> 7) & 1) << 4 | (insn >> 16) & 0xf) as usize; // (N:Vn)
@@ -644,7 +647,7 @@ index 6482e6d..dc95177 100644
 +            self.regs[15] = next;
 +            return Some(CpuState::Normal);
 +        }
-
+ 
          // ---- 3-register same length, F32 (bit23==0, B=1101/1111) ----
          if (insn >> 23) & 1 == 0 {
              let b = (insn >> 8) & 0xf;
@@ -755,7 +758,7 @@ index 6482e6d..dc95177 100644
              self.regs[15] = next;
              return Some(CpuState::Normal);
          }
-
+ 
 -        // Three-registers-same-length, the bitwise ops VAND/VORR/VEOR (used as
 -        // moves / masks). 111 0 1111 0 D oo Vn Vd 0001 N Q M 1 Vm, oo selects op.
 -        if (insn >> 23) & 0b11111 == 0b11110 && (insn >> 8) & 0xf == 0b0001 && (insn >> 4) & 1 == 1 {
@@ -801,7 +804,7 @@ index 6482e6d..dc95177 100644
      /// Encoding (A7.7): 1111 0100 0D L0 Rn Vd type sz align Rm, type∈{0111,1010,
      /// 0110,0010} = 1/2/3/4 registers.
 -    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut dyn GuestMem) -> Option<CpuState> {
++    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
          let next = pc.wrapping_add(4);
 -        // Only handle "multiple single elements" (bit23==0, the A1 form).
          let l = (insn >> 21) & 1; // 1 = load
@@ -871,7 +874,7 @@ index 6482e6d..dc95177 100644
 +            self.neon_index(rn, rm, bytes);
 +            return Some(CpuState::Normal);
 +        }
-
+ 
          // Number of d-registers from `type`.
          let regs = match typ {
 @@ -736,6 +1031,7 @@ impl InterpreterCpu {
@@ -904,7 +907,7 @@ index 6482e6d..dc95177 100644
 -        Some(CpuState::Normal)
      }
  }
-
+ 
 +// Advanced SIMD single-precision operations flush subnormals to signed zero.
 +fn neon_f32(bits: u32) -> f32 {
 +    f32::from_bits(if bits & 0x7f80_0000 == 0 { bits & 0x8000_0000 } else { bits })
@@ -925,7 +928,7 @@ index 6482e6d..dc95177 100644
 @@ -809,51 +1122,18 @@ fn fp_to_u32(f: f64) -> u32 {
      }
  }
-
+ 
 -/// NEON modified-immediate expansion (AdvSIMDExpandImm, A7.4.6) for the cmode/op
 -/// combinations the game uses (chiefly cmode=0000 → I32, and the all-zero case).
 -/// Returns (imm64 replicated into the doubleword, recognised?).
@@ -994,26 +997,38 @@ index 14b1690..f70891f 100644
 +++ b/src/lib.rs
 @@ -63,7 +63,9 @@ pub mod mem;
  mod interpreter;
-
+ 
  pub use interpreter::{CpuContext, InterpreterCpu};
 -pub use mem::{ConstPtr, ConstVoidPtr, GuestMem, Mem, MutPtr, MutVoidPtr, Ptr, VAddr};
 +pub use mem::{ConstPtr, ConstVoidPtr, GuestMem, MutPtr, MutVoidPtr, Ptr, VAddr};
 +#[cfg(not(target_arch = "wasm32"))]
 +pub use mem::Mem;
-
+ 
  /// The ARMv7 CPU. Alias for [`InterpreterCpu`] — the name you'll usually use.
  pub type Cpu = InterpreterCpu;
 diff --git a/src/mem.rs b/src/mem.rs
-index 1f380cc..253704a 100644
+index 1f380cc..c874dbc 100644
 --- a/src/mem.rs
 +++ b/src/mem.rs
-@@ -177,12 +177,14 @@ pub trait GuestMem {
+@@ -167,6 +167,11 @@ pub trait GuestMem {
+     /// Read-only view of `count` bytes at `addr`, or [None] if out of bounds or
+     /// in the null segment.
+     fn get_bytes_fallible(&self, addr: ConstVoidPtr, count: GuestUSize) -> Option<&[u8]>;
++    /// Fetch instruction bytes. Backing stores can keep the current code region
++    /// separate from the data regions touched by loads and stores.
++    fn get_code_fallible(&self, addr: ConstVoidPtr, count: GuestUSize) -> Option<&[u8]> {
++        self.get_bytes_fallible(addr, count)
++    }
+     /// Mutable view of `count` bytes at `addr`, or [None] if out of bounds or in
+     /// the null segment.
+     fn get_bytes_fallible_mut(&mut self, addr: ConstVoidPtr, count: GuestUSize)
+@@ -177,12 +182,14 @@ pub trait GuestMem {
  }
-
+ 
  /// Total size of the guest address space: the full 32-bit range, 4 GiB.
 +#[cfg(not(target_arch = "wasm32"))]
  const MEM_SIZE: usize = 1usize << 32;
-
+ 
  /// Flat 4 GiB guest address space, reserved with one lazily-committed `mmap`.
  ///
  /// Resident RAM is only the pages the guest touches. A guest address `a` maps to
@@ -1022,36 +1037,36 @@ index 1f380cc..253704a 100644
  pub struct Mem {
      /// Base of the 4 GiB reservation. Raw because we hand out interior slices and
      /// also expose the base to CPU backends; never let it dangle (see [Drop]).
-@@ -193,14 +195,17 @@ pub struct Mem {
+@@ -193,14 +200,17 @@ pub struct Mem {
  // The interpreter drives one `Mem` from a single thread at a time. The raw `base`
  // makes `Mem` `!Send`/`!Sync` by default; assert single-threaded ownership is the
  // caller's responsibility (same contract as touchHLE).
 +#[cfg(not(target_arch = "wasm32"))]
  unsafe impl Send for Mem {}
-
+ 
 +#[cfg(not(target_arch = "wasm32"))]
  impl Default for Mem {
      fn default() -> Self {
          Self::new()
      }
  }
-
+ 
 +#[cfg(not(target_arch = "wasm32"))]
  impl Mem {
      /// iPhone OS main-thread stack size (1 MiB), placed at the very top of the
      /// address space. Provided for convenience when setting up a guest stack.
-@@ -277,6 +282,7 @@ impl Mem {
+@@ -277,6 +287,7 @@ impl Mem {
      }
  }
-
+ 
 +#[cfg(not(target_arch = "wasm32"))]
  impl GuestMem for Mem {
      fn null_segment_size(&self) -> VAddr {
          self.null_segment_size
-@@ -326,6 +332,7 @@ impl GuestMem for Mem {
+@@ -326,6 +337,7 @@ impl GuestMem for Mem {
      }
  }
-
+ 
 +#[cfg(not(target_arch = "wasm32"))]
  impl Drop for Mem {
      fn drop(&mut self) {
