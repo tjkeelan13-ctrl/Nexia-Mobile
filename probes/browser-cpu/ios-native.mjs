@@ -5,6 +5,7 @@ import { bindIosTree } from './ios-tree.mjs';
 
 const HEAP = 0x72000000;
 const CAPACITY = 4 * 1024 * 1024;
+const STRING_LIMIT = 16384;
 const PAGE_SIZE = 4096;
 const MMAP_START = 0x60000000;
 const MMAP_END = 0x70000000;
@@ -302,15 +303,21 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     if (size > capacity) throw new MissingGuestService('iOS checked copy bounds');
   }
   function cLength(address) {
-    for (let length = 0; length < 16384; length++) {
+    const span = guest.span(address, STRING_LIMIT);
+    const terminator = span.indexOf(0);
+    if (terminator >= 0) return terminator;
+    for (let length = span.length; length < STRING_LIMIT; length++) {
       if (!guest.bytes(address + length, 1)[0]) return length;
     }
     throw new MissingGuestService('iOS string capacity');
   }
   function compareCString(left, right, size, fold = (byte) => byte) {
+    if (!size) return 0;
+    const first = guest.span(left, size);
+    const second = guest.span(right, size);
     for (let i = 0; i < size; i++) {
-      const a = fold(guest.bytes(left + i, 1)[0]);
-      const b = fold(guest.bytes(right + i, 1)[0]);
+      const a = fold(i < first.length ? first[i] : guest.bytes(left + i, 1)[0]);
+      const b = fold(i < second.length ? second[i] : guest.bytes(right + i, 1)[0]);
       if (a !== b || !a) return a - b;
     }
     return 0;
@@ -318,7 +325,13 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
   const asciiLower = (byte) => byte >= 65 && byte <= 90 ? byte + 32 : byte;
   const asciiUpper = (byte) => byte >= 97 && byte <= 122 ? byte - 32 : byte;
   function wideLength(address) {
-    for (let length = 0; length < 16384; length++) {
+    const bytes = guest.span(address, 4 * STRING_LIMIT);
+    const span = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const words = Math.floor(bytes.length / 4);
+    for (let length = 0; length < words; length++) {
+      if (span.getUint32(4 * length, true) === 0) return length;
+    }
+    for (let length = words; length < STRING_LIMIT; length++) {
       if (guest.readWord(address + 4 * length) === 0) return length;
     }
     throw new MissingGuestService('iOS wide string capacity');

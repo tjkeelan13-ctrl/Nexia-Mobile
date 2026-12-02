@@ -64,6 +64,11 @@
         <canvas id="game" width="320" height="480" aria-label="Original game display"></canvas>
         <p id="game-loading" role="status" hidden>Starting the original game…</p>
       </div>
+      <aside id="startup-notice" hidden>
+        <p id="startup-status" role="status"></p>
+        <button type="button" id="startup-diagnostics">Export diagnostics</button>
+        <small id="startup-build"></small>
+      </aside>
       <button type="button" id="play-options" aria-label="Device options" hidden><span>Device options</span></button>
       <p id="rotate-help">Rotate iPhone for landscape play.</p>
       <p id="save-warning" role="alert" hidden>Progress could not be saved to this device.</p>

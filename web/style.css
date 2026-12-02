@@ -106,6 +106,20 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   transform: translate(-50%, -50%);
 }
 #game-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none; }
+#startup-notice {
+  position: absolute;
+  z-index: 3;
+  top: 0.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 1rem);
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: #20242af2;
+}
+#startup-status { margin: 0 0 0.3rem; }
+#startup-build { margin-inline-start: 0.45rem; color: #c4c8ce; }
 #play-options {
   position: absolute;
   top: 0;

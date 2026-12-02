@@ -139,6 +139,38 @@ test('launches the supported Infinity Blade IPA immediately after import in Safa
     });
   });
 
+test('keeps Infinity Blade startup awake and exports diagnostics before the first frame',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      await page.locator('#import-file').setInputFiles({ name: 'fixture.ipa', mimeType: 'application/octet-stream',
+        buffer: linkedIpaFixture({ infinityBlade: true, playable: true }) });
+      const notice = page.locator('#startup-notice');
+      await notice.waitFor();
+      assert.match(await notice.textContent(), /Build [a-f0-9]{12}/);
+      assert.deepEqual(await page.evaluate(() => window.testWakeLock), ['screen']);
+      const download = page.waitForEvent('download');
+      await notice.getByRole('button', { name: 'Export diagnostics' }).click();
+      assert.equal((await download).suggestedFilename(), 'nexia-mobile-diagnostics.json');
+      await page.evaluate(() => window.finishStartup());
+      await page.getByText('The original engine stopped. Export diagnostics to report the failure.').waitFor();
+      assert.equal(await notice.isVisible(), false);
+      assert.deepEqual(await page.evaluate(() => window.testWakeLock), ['screen', 'released']);
+    }, { observe: () => {
+      const fetch = window.fetch.bind(window);
+      const setTimeout = window.setTimeout.bind(window);
+      window.setTimeout = (callback, delay, ...args) => setTimeout(callback, delay === 20000 ? 50 : delay, ...args);
+      window.fetch = (url, ...args) => String(url).endsWith('/runtime.wasm')
+        ? new Promise((resolve) => { window.finishStartup = () => resolve(fetch(url, ...args)); }) : fetch(url, ...args);
+      window.testWakeLock = [];
+      Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: {
+        async request(type) {
+          window.testWakeLock.push(type);
+          return { async release() { window.testWakeLock.push('released'); } };
+        },
+      } });
+    } });
+  });
+
 test('reads staged Unreal archive fields without reopening an OPFS slice for every field',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
     const profile = await mkdtemp(join(tmpdir(), 'nexia-opfs-test-'));

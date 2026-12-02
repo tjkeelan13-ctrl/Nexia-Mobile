@@ -54,6 +54,15 @@ const engineCheckMessages = {
   'engine-android-stopped': 'The original Android engine stopped during native startup.',
   'engine-probe-error': 'The engine startup check could not finish. Export diagnostics to report it.',
 };
+const startupMessages = {
+  'reading-executable': 'Reading the original game…',
+  'starting-engine': 'Starting the original engine…',
+  'intro-loading': 'Preparing the intro…',
+  'intro-ended': 'Loading the opening scene…',
+  'intro-unavailable': 'The intro could not play. Loading the opening scene…',
+  'loading-assets': 'Loading the original game files…',
+  'startup-timeout': 'The game did not finish starting.',
+};
 
 try {
   storage = await openStorage();
@@ -304,7 +313,9 @@ async function startGame() {
   render();
   launcher.hidden = true;
   playScreen.hidden = false;
-  element('game-loading').hidden = false;
+  const startupNotice = element('startup-notice');
+  const infinityBlade = active.metadata.game === 'infinity-blade-1';
+  element('game-loading').hidden = infinityBlade;
   element('save-warning').hidden = true;
   const fresh = canvas.cloneNode(false);
   canvas.replaceWith(fresh);
@@ -312,6 +323,22 @@ async function startGame() {
   bindGameGestures(playScreen.querySelector('.game-viewport'), canvas, controller.signal);
   let failure;
   let gameAudio;
+  let startupStage;
+  let startupTimer;
+  let showStartup = false;
+  function renderStartup() {
+    startupNotice.hidden = !showStartup || startupStage === 'first-frame' || startupStage === 'intro-playing';
+    if (!startupNotice.hidden) {
+      element('startup-build').textContent = `Build ${build}`;
+      element('startup-status').textContent = startupMessages[startupStage] ?? 'Opening the saved game file…';
+    }
+  }
+  if (infinityBlade) {
+    startupTimer = setTimeout(() => {
+      showStartup = true;
+      renderStartup();
+    }, 20000);
+  }
   const audioFailed = () => diagnostics.add('audio-failed');
   const stopped = 'The original engine stopped. Export diagnostics to report the failure.';
   const status = element('engine-status');
@@ -325,11 +352,16 @@ async function startGame() {
       return;
     }
     const launching = startRuntime(adapter, {
-      canvas, file: active.file, save: storage.saveSlot(active.metadata.id), diagnostics,
+      canvas, file: active.file, game: active.metadata.game, save: storage.saveSlot(active.metadata.id), diagnostics,
       gameAudio,
       signal: controller.signal,
       presentAlert,
       presentLink,
+      onStartup(stage) {
+        startupStage = stage;
+        diagnostics.add(stage === 'startup-timeout' ? stage : `startup-${stage}`);
+        renderStartup();
+      },
       onSaveFailed() { element('save-warning').hidden = false; },
       onStop(engine) {
         failure = stopped;
@@ -351,6 +383,8 @@ async function startGame() {
     if (!controller.signal.aborted) failure ??= stopped;
     await leaveGame();
   } finally {
+    clearTimeout(startupTimer);
+    startupNotice.hidden = true;
     await gameAudio?.close().catch(audioFailed);
     element('game-loading').hidden = true;
     busy = false;
@@ -375,6 +409,7 @@ function exportDiagnostics(status) {
   status.textContent = 'Diagnostics exported.';
 }
 element('export-diagnostics').addEventListener('click', () => exportDiagnostics(element('report-status')));
+element('startup-diagnostics').addEventListener('click', () => exportDiagnostics(element('startup-status')));
 
 const backupLink = element('backup-export');
 const backupPicker = element('backup-file');

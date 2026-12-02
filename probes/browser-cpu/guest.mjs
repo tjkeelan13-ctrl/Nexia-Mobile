@@ -111,15 +111,18 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
 
   const returnAddress = hostFunction('guest-return');
 
-  function string(address, limit = 4096) {
+  function span(address, limit) {
     const map = maps.find((region) => address >= region.address && address < region.address + region.length);
     if (!map || !Number.isInteger(address)) throw new GuestMemoryError(address, 1);
     const offset = address - map.address;
-    const length = Math.min(limit, map.length - offset);
-    const data = new Uint8Array(wasm.memory.buffer, map.offset + offset, length);
+    return new Uint8Array(wasm.memory.buffer, map.offset + offset, Math.min(limit, map.length - offset));
+  }
+
+  function string(address, limit = 4096) {
+    const data = span(address, limit);
     const end = data.indexOf(0);
     if (end >= 0) return new TextDecoder().decode(data.subarray(0, end));
-    if (length < limit) throw new GuestMemoryError(address + length, 1);
+    if (data.length < limit) throw new GuestMemoryError(address + data.length, 1);
     throw new Error('Guest string is not terminated');
   }
 
@@ -339,7 +342,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     }
   }
 
-  return { map, tryMap, unmap, bytes, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
+  return { map, tryMap, unmap, bytes, span, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
     useNativeCopy: (thunk) => wasm.register_guest_copy?.(thunk),
     useBrowserTaskScheduling() { browserTaskScheduling = typeof MessageChannel === 'function'; },
     waitForWork,

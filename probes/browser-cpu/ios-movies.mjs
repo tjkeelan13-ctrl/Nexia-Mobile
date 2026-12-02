@@ -15,7 +15,7 @@ function embeddedSource(blob) {
   });
 }
 
-export function bindIosMovies(objc, resources, canvas, notify) {
+export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
   const players = new Set();
   const events = [];
   let playbackFailures = 0;
@@ -24,7 +24,7 @@ export function bindIosMovies(objc, resources, canvas, notify) {
   function stopPlayer(player) {
     if (!player.video) return;
     player.stopWatching();
-    player.video.onended = player.video.oncanplay = player.video.onerror = null;
+    player.video.onended = player.video.oncanplay = player.video.onerror = player.video.onplaying = null;
     player.video.pause();
     player.video.removeAttribute('src');
     player.video.load();
@@ -40,6 +40,7 @@ export function bindIosMovies(objc, resources, canvas, notify) {
     player.stopWatching?.();
     if (player.layer) player.layer.style.display = 'none';
     if (reason === 1) playbackFailures++;
+    if (player.wantsPlayback) onStartup?.(reason === 1 ? 'intro-unavailable' : 'intro-ended');
     events.push({ receiver: objc.retain(receiver), name: FINISHED, reason });
   }
 
@@ -129,6 +130,10 @@ export function bindIosMovies(objc, resources, canvas, notify) {
       events.push({ receiver: objc.retain(receiver), name: 'MPMoviePlayerLoadStateDidChangeNotification' });
     };
     video.onended = () => finish(receiver, player, 0);
+    video.onplaying = () => {
+      video.onplaying = null;
+      onStartup?.('intro-playing');
+    };
     video.onerror = recover;
     layer.append(video);
     canvas.parentElement.append(layer);
@@ -182,6 +187,7 @@ export function bindIosMovies(objc, resources, canvas, notify) {
   objc.on(TYPE, '-isPreparedToPlay', (receiver) => Number(Boolean(objc.objects.get(receiver).ready)));
   objc.on(TYPE, '-loadState', (receiver) => objc.objects.get(receiver).ready ? 3 : 0);
   objc.on(TYPE, '-play', async (receiver) => {
+    onStartup?.('intro-loading');
     const player = await prepare(receiver);
     player.layer.style.display = 'block';
     player.play();

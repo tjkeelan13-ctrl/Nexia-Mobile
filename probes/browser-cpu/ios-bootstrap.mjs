@@ -18,11 +18,13 @@ import { createObjc } from './objc.mjs';
 import { createUIKit, readUIKitStartup } from './uikit-boot.mjs';
 
 export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
+  host.onStartup?.('reading-executable');
   const executable = await bundle.read(bundle.executable, 28);
   const image = parseExecutable(executable);
   const autoUpgrade = Boolean(saves && await matchesUpgradeCheckpoint(executable));
   const startup = await readUIKitStartup(bundle);
   const resources = iosResources(bundle, await saves?.load(), saves, startup.info);
+  host.onStartup?.('starting-engine');
   return runLinkedIos(wasm, image, (guest, executable) =>
     bindIosBootstrap(guest, executable, startup, resources, host, autoUpgrade), host.signal);
 }
@@ -51,7 +53,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   } : undefined;
   const runLoop = bindIosRunLoop(guest, objc, { frameClock, concurrent: infinityBlade });
   const foundation = bindIosFoundation(guest, objc, runLoop.current);
-  const movies = bindIosMovies(objc, resources, host.graphics?.canvas, foundation.notify);
+  const movies = bindIosMovies(objc, resources, host.graphics?.canvas, foundation.notify, host.onStartup);
   const graphics = bindEagl(guest, objc, host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
@@ -182,6 +184,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
         let result = await ui.launch(mainClasses, !host.paused?.());
         if (result.stop === 'return' && result.phase === 'delegate') {
           phase = 'run-loop';
+          if (!movies.playing) host.onStartup?.('loading-assets');
           result = { ...await runLoop.run({ ...host.timing, signal: host.signal, paused: host.paused, async drainInput() {
             const nativeThread = guest.drainThreads();
             if (nativeThread) return nativeThread;

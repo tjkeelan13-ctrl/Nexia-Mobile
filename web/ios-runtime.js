@@ -37,7 +37,7 @@ export const iosRuntime = {
       audioFailed();
     }
   },
-  async start({ canvas, packageFile, saves, presentAlert, presentLink, onStop, onEnd, gameAudio, audioFailed, signal }) {
+  async start({ canvas, packageFile, game, saves, presentAlert, presentLink, onStartup, onStop, onEnd, gameAudio, audioFailed, signal }) {
     canvas.removeAttribute('data-native-landscape');
     const stop = new AbortController();
     const closeFromHost = () => stop.abort();
@@ -53,9 +53,10 @@ export const iosRuntime = {
     let pendingVisibility;
     let logicalSize;
     let idleTimerDisabled = false;
+    let starting = game === 'infinity-blade-1';
     let wakeLock;
     let requestedWakeLock = false;
-    const shouldKeepScreenAwake = () => idleTimerDisabled && !background && !hostPaused && !stop.signal.aborted;
+    const shouldKeepScreenAwake = () => (starting || idleTimerDisabled) && !background && !hostPaused && !stop.signal.aborted;
     async function updateWakeLock() {
       if (!shouldKeepScreenAwake()) {
         const held = wakeLock;
@@ -103,6 +104,7 @@ export const iosRuntime = {
     canvas.addEventListener('pointerdown', () => gameAudio?.resume(), { signal: stop.signal });
     canvas.addEventListener('pointerup', () => gameAudio?.resume(), { signal: stop.signal });
     if (document.hidden) onVisibility();
+    else void updateWakeLock();
 
     let ready = false;
     let resolveFrame;
@@ -115,6 +117,7 @@ export const iosRuntime = {
     stop.signal.addEventListener('abort', onAbort, { once: true });
     if (stop.signal.aborted) onAbort();
     function abortStartup() {
+      if (starting) onStartup?.('startup-timeout');
       rejectFrame(new Error('Game startup timed out'));
       stop.abort();
     }
@@ -140,6 +143,7 @@ export const iosRuntime = {
         const report = await runIosBundle(wasm.instance.exports, bundle, {
           saves, audio: gameAudio, signal: stop.signal, paused: () => background || hostPaused,
           autoStartSplash: infinityBlade,
+          onStartup: infinityBlade ? (stage) => { if (starting) onStartup?.(stage); } : undefined,
           visibility() {
             const next = pendingVisibility;
             pendingVisibility = undefined;
@@ -159,6 +163,11 @@ export const iosRuntime = {
               if (ready) return;
               canvas.toggleAttribute('data-native-landscape', size.width > size.height);
               ready = true;
+              if (starting) {
+                starting = false;
+                onStartup?.('first-frame');
+                void updateWakeLock();
+              }
               resolveFrame();
             },
           },
