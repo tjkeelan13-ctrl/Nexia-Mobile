@@ -139,6 +139,56 @@ test('launches the supported Infinity Blade IPA immediately after import in Safa
     });
   });
 
+test('reads staged Unreal archive fields without reopening an OPFS slice for every field',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'nexia-opfs-test-'));
+    t.after(() => rm(profile, { recursive: true, force: true }));
+    await withLauncher(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const [{ createGuest }, { createObjc }, { bindIosFiles }] = await Promise.all([
+          import('./engine/guest.mjs'), import('./engine/objc.mjs'), import('./engine/ios-files.mjs'),
+        ]);
+        const { instance } = await WebAssembly.instantiateStreaming(fetch('./engine/runtime.wasm'));
+        const guest = createGuest(instance.exports, []);
+        const objc = createObjc(guest, {});
+        const bundlePath = '/Application/Fixture.app';
+        const size = 8 * 1024 * 1024 + 80;
+        const contents = Uint8Array.from({ length: size }, (_, i) => i % 251);
+        const files = bindIosFiles(guest, objc, {
+          game: 'infinity-blade-1', bundlePath, bundleMember: (path) => path.split('/').at(-1),
+          stat: (name) => name === 'archive.xxx' ? { size } : undefined,
+          stream: () => new Blob([contents]).stream(),
+        });
+        const read = files('_read');
+        const seek = files('_lseek');
+        const scratch = objc.allocate(32);
+        const slice = File.prototype.slice;
+        let slices = 0;
+        try {
+          const opened = await guest.callAsync(files('_open'), [objc.cString(bundlePath + '/archive.xxx'), 0]);
+          if (opened.stop !== 'return' || opened.value !== 3) throw new Error(JSON.stringify(opened));
+          File.prototype.slice = function (...args) { slices++; return slice.apply(this, args); };
+          const readAt = async (offset, count) => {
+            await guest.callAsync(seek, [opened.value, offset, 0, 0]);
+            const result = await guest.callAsync(read, [opened.value, scratch, count]);
+            return Array.from(guest.bytes(scratch, result.value));
+          };
+          const ranges = [[0, 5], [14, 8], [4, 5], [65531, 8], [65612, 3], [size - 3, 8], [size, 8]];
+          const actual = [];
+          for (const [at, count] of ranges) actual.push(await readAt(at, count));
+          await guest.callAsync(files('_close'), [opened.value]);
+          return { slices, actual, expected: ranges.map(([at, count]) => Array.from(contents.slice(at, at + count))) };
+        } finally {
+          File.prototype.slice = slice;
+          await files.close();
+          guest.close();
+        }
+      });
+      assert.deepEqual(result.actual, result.expected);
+      assert.equal(result.slices, 3);
+    }, { storageDirectory: profile });
+  });
+
 test('requests fullscreen landscape for the Home Screen app', async (t) => {
   await withLauncher(t, async ({ page }) => {
     const href = await page.locator('link[rel=manifest]').getAttribute('href');

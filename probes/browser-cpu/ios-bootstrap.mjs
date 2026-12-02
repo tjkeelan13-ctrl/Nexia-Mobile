@@ -30,7 +30,10 @@ export async function runIosBundle(wasm, bundle, { saves, ...host } = {}) {
 export function bindIosBootstrap(guest, image, startup, resources, host = {}, autoUpgrade = false) {
   const infinityBlade = resources?.game === 'infinity-blade-1';
   // The first castle map overlaps the previous scene while Unreal loads it.
-  if (infinityBlade) guest.setMemoryLimit(192 * 1024 * 1024);
+  if (infinityBlade) {
+    guest.setMemoryLimit(192 * 1024 * 1024);
+    guest.useBrowserTaskScheduling();
+  }
   let skippedSeconds = 0;
   const objc = createObjc(guest, image, {
     referenceDateOffset: () => skippedSeconds, nativeAutoreleasePools: infinityBlade,
@@ -206,7 +209,8 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             const choice = await alerts.drain();
             if (choice) return choice;
             ui.drawImageViews();
-            if (infinityBlade && host.autoStartSplash && !host.paused?.() && !movies.playing && !alerts.open) {
+            // The startup button can be drawn before Unreal has presented its first frame.
+            if (infinityBlade && host.autoStartSplash && graphics.frames && !host.paused?.() && !movies.playing && !alerts.open) {
               const started = await ui.startFromSplash();
               if (started) return started;
             }

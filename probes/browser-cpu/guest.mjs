@@ -7,6 +7,7 @@ const HOST_SIZE = 64 * 1024;
 const THUNK_SIZE = 8;
 const THREAD_BASE = 0x50000000;
 const MAX_THREADS = 8;
+const GUEST_SLICE_MS = 8;
 const tailCall = Symbol('guest method');
 const registerResult = Symbol('guest result registers');
 
@@ -49,6 +50,8 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   let currentThread = 0;
   let threadFailure;
   let wake;
+  let browserTaskScheduling = false;
+  let browserTasks;
   const threadExitCallbacks = [];
   wasm.reset_guest();
 
@@ -135,6 +138,20 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     }
   }
 
+  function yieldToBrowser() {
+    if (!browserTaskScheduling) return new Promise((resolve) => setTimeout(resolve, 0));
+    if (!browserTasks) {
+      const channel = new MessageChannel();
+      const pending = [];
+      channel.port1.onmessage = () => pending.shift()?.();
+      browserTasks = { channel, pending };
+    }
+    return new Promise((resolve) => {
+      browserTasks.pending.push(resolve);
+      browserTasks.channel.port2.postMessage(null);
+    });
+  }
+
   function* execute(entry, args = [], status = 0x10, initialRegisters = [], cooperative = false, background = false) {
     if (args.length > 4) throw new Error('This entry probe accepts up to four register arguments');
     for (let i = 0; i < 16; i++) wasm.set_guest_register(i, initialRegisters[i] ?? 0);
@@ -147,6 +164,9 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     let instructionSlices = 0;
     let hostCalls = 0;
     let lastService;
+    let yieldAt = browserTaskScheduling && cooperative ? performance.now() + GUEST_SLICE_MS : 0;
+    const shouldYield = (count, interval, checkInterval) => cooperative && (browserTaskScheduling
+      ? count % checkInterval === 0 && performance.now() >= yieldAt : count % interval === 0);
     // Original asset loaders can make over a million byte-sized reads from a timer callback.
     // Only asynchronous callbacks can yield reliably during that much host work.
     const hostLimit = cooperative ? 2 * 1024 * 1024 : 512 * 1024;
@@ -156,13 +176,17 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
       const pc = register(15);
       if (stop === 'budget') {
         cpsr = wasm.get_guest_cpsr();
-        if (++instructionSlices % (background ? 4 : 32) === 0 && cooperative) {
-          yield new Promise((resolve) => setTimeout(resolve, 0));
+        if (shouldYield(++instructionSlices, background ? 4 : 32, 1)) {
+          yield yieldToBrowser();
+          if (browserTaskScheduling) yieldAt = performance.now() + GUEST_SLICE_MS;
         }
         continue;
       }
       if (stop !== 'supervisor-call') return { stop, link: register(14), ...faultInstruction() };
-      if (++hostCalls % 4096 === 0 && cooperative) yield new Promise((resolve) => setTimeout(resolve, 0));
+      if (shouldYield(++hostCalls, 4096, 256)) {
+        yield yieldToBrowser();
+        if (browserTaskScheduling) yieldAt = performance.now() + GUEST_SLICE_MS;
+      }
       const id = wasm.get_supervisor_call() >>> 0;
       const svc = services[id];
       if (!svc || HOST_BASE + id * THUNK_SIZE + 4 !== pc) return { stop: 'guest-supervisor-call', pc, id };
@@ -274,6 +298,22 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     }
   }
 
+  const hasReadyThreads = () => [...threads.values()].some((thread) => thread.ready);
+  function waitForWork(delay) {
+    if (signal?.aborted || hasReadyThreads()) return Promise.resolve();
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        wake = undefined;
+        resolve();
+      };
+      const timer = delay === undefined ? undefined : setTimeout(finish, delay);
+      wake = finish;
+      signal?.addEventListener('abort', finish, { once: true });
+    });
+  }
+
   async function callAsync(entry, args, status, initialRegisters) {
     const task = { id: 0, execution: execute(entry, args, status, initialRegisters, true), ready: true };
     while (!signal?.aborted) {
@@ -281,14 +321,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
       if (task.result) return task.result;
       const failure = drainThreads();
       if (failure) return failure;
-      if (![...threads.values()].some((thread) => thread.ready) && !task.ready) {
-        await new Promise((resolve) => {
-          wake = resolve;
-          signal?.addEventListener('abort', resolve, { once: true });
-        });
-        signal?.removeEventListener('abort', wake);
-        wake = undefined;
-      }
+      if (!task.ready) await waitForWork();
     }
     return { stop: 'cancelled' };
   }
@@ -308,6 +341,8 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
 
   return { map, tryMap, unmap, bytes, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
     useNativeCopy: (thunk) => wasm.register_guest_copy?.(thunk),
+    useBrowserTaskScheduling() { browserTaskScheduling = typeof MessageChannel === 'function'; },
+    waitForWork,
     spawn, drainThreads, onThreadExit(callback) { threadExitCallbacks.push(callback); },
     get hasThreads() { return threads.size > 0; }, get currentThread() { return currentThread; },
     withPvrtcPixels(address, length, width, height, twoBpp, rgb, usePixels) {
@@ -325,5 +360,14 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     setMemoryLimit(length) {
       if (!wasm.set_guest_memory_limit(length)) throw new Error('Invalid guest memory limit');
     },
-    close() { threads.clear(); maps.length = 0; wasm.reset_guest(); } };
+    close() {
+      if (browserTasks) {
+        browserTasks.channel.port1.close();
+        browserTasks.channel.port2.close();
+        browserTasks.pending.splice(0).forEach((resolve) => resolve());
+      }
+      threads.clear();
+      maps.length = 0;
+      wasm.reset_guest();
+    } };
 }

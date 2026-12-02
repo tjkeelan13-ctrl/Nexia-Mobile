@@ -119,6 +119,40 @@ async function importGame(page, file = gameFile) {
   await page.waitForFunction(() => document.querySelector('#package-status').textContent.includes('Stored on this device'));
 }
 
+function observeInfinityBlade() {
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  const observed = new WeakSet();
+  window.originalSceneVisible = false;
+  HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+    const gl = getContext.call(this, type, ...args);
+    if (this.id !== 'game' || type !== 'webgl2' || !gl || observed.has(gl)) return gl;
+    observed.add(gl);
+    let frame = 0;
+    let framebuffer;
+    const bind = gl.bindFramebuffer.bind(gl);
+    gl.bindFramebuffer = (target, buffer) => {
+      if (target !== gl.READ_FRAMEBUFFER) framebuffer = buffer;
+      return bind(target, buffer);
+    };
+    const draw = gl.drawArrays.bind(gl);
+    const size = 32;
+    const pixels = new Uint8Array(size * size * 4);
+    gl.drawArrays = (...params) => {
+      draw(...params);
+      if (framebuffer || window.originalSceneVisible || ++frame % 24) return;
+      // Read the presented image before WebKit clears the drawing buffer.
+      gl.readPixels((gl.drawingBufferWidth - size) >> 1, (gl.drawingBufferHeight - size) >> 1,
+        size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      let lit = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i] + pixels[i + 1] + pixels[i + 2] > 90) lit++;
+      }
+      window.originalSceneVisible = lit > size * size / 4;
+    };
+    return gl;
+  };
+}
+
 test('starts the original Infinity Blade I encounter automatically after offline import',
   { skip: !infinityBladeFile, timeout: 660000 }, async (t) => {
     const profile = await mkdtemp(join(tmpdir(), 'nexia-infinity-test-'));
@@ -141,22 +175,12 @@ test('starts the original Infinity Blade I encounter automatically after offline
       assert.ok(movieSeconds >= 66 && movieSeconds < 67, `Unexpected intro playback time ${movieSeconds}`);
       const start = page.locator('.game-surface canvas[aria-hidden=true]');
       await page.locator('#play-options').waitFor({ timeout: 30000 });
-      await page.waitForFunction(() => {
-        const canvas = new OffscreenCanvas(100, 60);
-        const context = canvas.getContext('2d');
-        context.drawImage(document.querySelector('#game'), 0, 0, canvas.width, canvas.height);
-        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-        let lit = 0;
-        for (let i = 0; i < pixels.length; i += 4) {
-          if (pixels[i] + pixels[i + 1] + pixels[i + 2] > 90) lit++;
-        }
-        return lit > 1200;
-      }, undefined, { timeout: 180000, polling: 500 });
+      await page.waitForFunction(() => window.originalSceneVisible, undefined, { timeout: 180000, polling: 500 });
       await start.waitFor({ state: 'hidden', timeout: 30000 });
       assert.equal(await page.getByRole('button', { name: 'Play intro video' }).count(), 0);
       assert.equal(await page.locator('#play-screen').isVisible(), true);
       assert.equal(await page.locator('#engine-status').textContent(), 'Original engine running.');
-    }, { landscape: true, storageDirectory: profile });
+    }, { landscape: true, standalone: true, storageDirectory: profile, observe: observeInfinityBlade });
   });
 
 test('runs the original Cartoon Wars 2 new game, hero purchase, Act I combat and offline relaunch',

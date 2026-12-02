@@ -181,9 +181,12 @@ export function bindIosRunLoop(guest, objc, { frameClock, concurrent = false } =
         objc.drainAutoreleased();
         if (background) return { ...background, callbacks };
         if (signal?.aborted) break;
-        if (!timers.size || paused?.()) {
-          if (!live && !(concurrent && guest.hasThreads)) break;
-          await waitForTimer(concurrent && guest.hasThreads ? 4 : 32, signal);
+        const backgroundWork = concurrent && guest.hasThreads;
+        const isPaused = paused?.();
+        if (!timers.size || isPaused) {
+          if (!live && !backgroundWork) break;
+          if (backgroundWork && !isPaused) await guest.waitForWork(32);
+          else await waitForTimer(backgroundWork ? 4 : 32, signal);
           continue;
         }
         const [handle, timer] = [...timers].reduce((first, next) => first[1].due <= next[1].due ? first : next);
@@ -192,7 +195,9 @@ export function bindIosRunLoop(guest, objc, { frameClock, concurrent = false } =
         const wait = timer.due - now;
         if (wait > 1) {
           // Pick a timer again after yielding so touches that arrived during the wait run first.
-          await waitForTimer(Math.min(wait, live ? 32 : wait), signal);
+          const delay = Math.min(wait, live ? 32 : wait);
+          if (backgroundWork) await guest.waitForWork(delay);
+          else await waitForTimer(delay, signal);
           continue;
         }
         const missed = Math.max(0, Math.floor(-wait / timer.period));

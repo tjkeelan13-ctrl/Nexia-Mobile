@@ -10,6 +10,7 @@ const LIBRARY_STORAGE_ROOT = '__nexia_library';
 const SUPPORT_PREFIX = LIBRARY_STORAGE_ROOT + '/application-support/';
 const DEFAULTS_FILE = '__nexia_user_defaults.json';
 const INLINE_FILE = 8 * 1024 * 1024;
+const STAGED_READ_WINDOW = 64 * 1024;
 const MAX_STAGED_BYTES = 128 * 1024 * 1024;
 const INFINITY_BLADE_STAGED_BYTES = 640 * 1024 * 1024;
 const OPEN_APPEND = 0x0008;
@@ -88,6 +89,24 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     staged.delete(name);
     stagedBytes -= entry.size;
     try { await (await sessionFiles).cache.removeEntry(entry.key); } catch {}
+  }
+  function readStaged(entry, destination, start, length) {
+    const end = start + length;
+    const cached = entry.readWindow;
+    if (cached && start >= cached.start && end <= cached.start + cached.bytes.length) {
+      const offset = start - cached.start;
+      guest.bytes(destination, length).set(cached.bytes.subarray(offset, offset + length));
+      return length;
+    }
+    const windowEnd = Math.min(entry.bytes.size, start + Math.max(length, STAGED_READ_WINDOW));
+    return entry.bytes.slice(start, windowEnd).arrayBuffer().then((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length < length) throw new MissingGuestService('iOS staged file read', { allocationBytes: length });
+      // Unreal reads many small fields from staged archives. Keep one bounded window per open file.
+      if (length < STAGED_READ_WINDOW) entry.readWindow = { start, bytes };
+      guest.bytes(destination, length).set(bytes.subarray(0, length));
+      return length;
+    }, () => { throw new MissingGuestService('iOS staged file read', { allocationBytes: length }); });
   }
   const documents = resources?.documents ?? new Map();
   const bundleObject = objc.newObject(objc.hostClass('NSBundle'));
@@ -692,10 +711,7 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
       guest.bytes(destination, length);
       const start = entry.offset;
       entry.offset += length;
-      if (entry.asset) return entry.bytes.slice(start, start + length).arrayBuffer().then((buffer) => {
-        guest.bytes(destination, length).set(new Uint8Array(buffer));
-        return length;
-      }, () => { throw new MissingGuestService('iOS staged file read', { allocationBytes: length }); });
+      if (entry.asset) return readStaged(entry, destination, start, length);
       guest.bytes(destination, length).set(entry.bytes.subarray(start, start + length));
       return length;
     },
