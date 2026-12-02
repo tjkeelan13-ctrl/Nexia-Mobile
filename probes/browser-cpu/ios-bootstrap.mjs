@@ -60,6 +60,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
     _kEAGLColorFormatRGBA8: 'RGBA8', _kEAGLColorFormatRGB565: 'RGB565',
     _kCFBundleVersionKey: 'CFBundleVersion',
     _NSRunLoopCommonModes: 'NSRunLoopCommonModes', _NSDefaultRunLoopMode: 'NSDefaultRunLoopMode',
+    _kCFRunLoopDefaultMode: 'NSDefaultRunLoopMode',
     _kSecClass: 'class', _kSecClassGenericPassword: 'genp',
     _kSecAttrAccount: 'acct', _kSecAttrService: 'svce', _kSecAttrLabel: 'labl',
     _kSecAttrAccessGroup: 'agrp', _kSecAttrDescription: 'desc', _kSecAttrGeneric: 'gena',

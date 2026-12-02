@@ -3,6 +3,7 @@ import { createGuest } from './guest.mjs';
 import { bindIosAlerts } from './ios-alerts.mjs';
 import { bindIosBlocks } from './ios-blocks.mjs';
 import { bindIosFiles, iosResources } from './ios-files.mjs';
+import { bindIosFoundation } from './ios-foundation.mjs';
 import { bindIosGameKit } from './ios-gamekit.mjs';
 import { bindIosNative } from './ios-native.mjs';
 import { bindIosRunLoop } from './ios-run-loop.mjs';
@@ -243,6 +244,18 @@ async function verifyServices(guest, objc) {
   assert.equal((await objc.invoke(archiver, archive, 0, objc.stringObject(folder + '/game.archive'))).stop, 'missing-service');
 
   const loop = bindIosRunLoop(guest, objc);
+  const foundation = bindIosFoundation(guest, objc, loop.current);
+  const resolve = (name) => foundation.resolve('_' + name);
+  const cfLoop = guest.call(resolve('CFRunLoopGetCurrent')).value;
+  assert.equal(cfLoop, loop.current());
+  const reachability = guest.call(resolve('SCNetworkReachabilityCreateWithName'), [0, objc.cString('example.invalid')]).value;
+  let status;
+  const callback = guest.hostFunction('fixture-reachability', ([handle, flags]) => { status = [handle, flags]; });
+  assert.equal(guest.call(resolve('SCNetworkReachabilitySetCallback'), [reachability, callback, 0]).value, 1);
+  assert.equal(guest.call(resolve('SCNetworkReachabilityScheduleWithRunLoop'),
+    [reachability, cfLoop, objc.stringObject('NSDefaultRunLoopMode')]).value, 1);
+  await foundation.drain();
+  assert.deepEqual(status, [reachability, 0]);
   let ticks = 0;
   objc.on('NSObject', '-tick:', () => { ticks++; });
   const target = objc.newObject(objc.hostClass('NSObject'));

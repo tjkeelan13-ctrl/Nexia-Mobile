@@ -310,6 +310,7 @@ export function bindIosFoundation(guest, objc, currentRunLoop) {
     return text === undefined ? 0 : ownedString(text, encoding);
   }
   const services = {
+    _CFRunLoopGetCurrent: currentRunLoop,
     _CFBitVectorCreate([, address, length]) {
       if (length > 8 * 1024 * 1024 || (length && !address)) return 0;
       const bits = length ? guest.bytes(address, Math.ceil(length / 8)).slice() : new Uint8Array();
