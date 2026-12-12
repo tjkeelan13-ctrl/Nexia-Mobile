@@ -78,6 +78,47 @@ test('loads the current homepage online and falls back to the cached page offlin
   });
 });
 
+test('reopens the installed launcher offline when the host redirects index.html to the root', async (t) => {
+  await withLauncher(t, async ({ page, context }) => {
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    await page.locator('#import-file').setInputFiles({
+      name: 'one.ipa', mimeType: 'application/octet-stream', buffer: ipaFixture(),
+    });
+    const stored = page.getByText('IPA · ARM32 · Stored on this device', { exact: true });
+    await stored.waitFor();
+    await context.setOffline(true);
+    await page.reload();
+    await stored.waitFor();
+  }, { standalone: true, cleanUrls: true });
+});
+
+test('lets the owner sign in again when the private site session expires', async (t) => {
+  await withLauncher(t, async ({ page, context, url }) => {
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    await context.addCookies([{ url, name: 'session', value: 'expired' }]);
+    const response = await page.reload();
+    assert.equal(response.status(), 401);
+    await page.getByText('Sign in required').waitFor();
+    await context.clearCookies();
+    await page.reload();
+    await page.getByText('Choose a game file to check compatibility.').waitFor();
+  }, { cleanUrls: true });
+});
+
+test('can reopen the clean refresh and legacy Home Screen addresses offline', async (t) => {
+  await withLauncher(t, async ({ page, context, url }) => {
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    await page.goto(new URL('refresh.html', url).href);
+    assert.equal(page.url(), new URL('refresh', url).href);
+    await page.getByText('The Nexia launcher is available offline.').waitFor();
+    await context.setOffline(true);
+    await page.reload();
+    await page.getByText('Choose a game file to check compatibility.').waitFor();
+    await page.goto(new URL('home-cartoon-wars-1', url).href);
+    await page.getByText('Choose a game file to check compatibility.').waitFor();
+  }, { cleanUrls: true, standalone: true });
+});
+
 test('detects imports on one launcher and restores the last import offline without a title list', async (t) => {
   await withLauncher(t, async ({ page, context, url }) => {
     const heading = (name) => page.getByRole('heading', { level: 1, name, exact: true });

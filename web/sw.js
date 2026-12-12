@@ -3,6 +3,10 @@ const FILES = __OFFLINE_FILES__;
 const scope = new URL(self.registration.scope);
 const urls = new Set(FILES.map((file) => new URL(file, scope).href));
 const homepage = new URL('index.html', scope).href;
+const pages = new Map([[scope.href, homepage]]);
+for (const url of urls) {
+  if (url.endsWith('.html')) pages.set(url.slice(0, -5), url);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -22,11 +26,35 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
+async function loadPage(request, cache, file) {
+  let fresh;
+  try {
+    fresh = await fetch(request, { cache: 'no-cache' });
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
+  }
+  // Let the browser follow the host's clean-URL redirects and display sign-in pages.
+  if (fresh?.type === 'opaqueredirect' || fresh?.status === 401 || fresh?.status === 403) return fresh;
+  if (fresh?.ok) return fresh.redirected ? Response.redirect(fresh.url) : fresh;
+
+  const saved = await cache.match(file);
+  if (!saved) return fresh ?? Response.error();
+  if (!saved.redirected) return saved;
+
+  // WebKit rejects navigations served from a response with a redirect history.
+  // Keep the cached HTML and its security headers, dropping the network encoding.
+  const headers = new Headers(saved.headers);
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  return new Response(saved.body, { headers, status: saved.status });
+}
+
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET' || !event.request.url.startsWith(self.registration.scope)) return;
   const url = new URL(event.request.url);
   const navigation = event.request.mode === 'navigate';
-  const file = navigation && url.pathname === scope.pathname ? homepage : url.origin + url.pathname;
+  const path = url.origin + url.pathname;
+  const file = navigation ? pages.get(path) ?? path : path;
   const oldRelease = /^(?:release|blade)-[a-f0-9]{12}\//.test(url.pathname.slice(scope.pathname.length));
   if (!urls.has(file)) {
     if (oldRelease) event.respondWith((async () => (await caches.match(file)) ?? fetch(event.request))());
@@ -34,17 +62,7 @@ self.addEventListener('fetch', (event) => {
   }
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    if (navigation) {
-      try {
-        const fresh = await fetch(event.request, { cache: 'no-cache' });
-        if (fresh.ok) return fresh;
-        return (await cache.match(file)) ?? fresh;
-      } catch (error) {
-        const saved = await cache.match(file);
-        if (saved) return saved;
-        throw error;
-      }
-    }
+    if (navigation) return loadPage(event.request, cache, file);
     return (await cache.match(file)) ?? fetch(event.request);
   })());
 });

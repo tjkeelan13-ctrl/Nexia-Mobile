@@ -555,7 +555,9 @@ async function prepareOffline() {
   if (!('serviceWorker' in navigator)) throw new Error('Service workers unavailable');
   const registration = await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' });
   if (registration.active) {
-    if (location.pathname.endsWith('/refresh.html')) void registration.update().catch(() => {});
+    if (navigator.onLine && /\/refresh(?:\.html)?$/.test(location.pathname)) {
+      await registration.update().catch(() => {});
+    }
     return;
   }
   const worker = registration.installing ?? registration.waiting;

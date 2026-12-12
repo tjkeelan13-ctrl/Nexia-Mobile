@@ -30,11 +30,21 @@ function oldLauncherWorker(source) {
 }
 
 export async function withLauncher(t, execute, { landscape = false, standalone = false, observe, previousBladeBuild = false,
-  storageDirectory } = {}) {
+  storageDirectory, cleanUrls = false } = {}) {
   let newBuild = false;
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
-    const name = pathname.slice('/Nexia-Mobile/'.length) || 'index.html';
+    const path = pathname.slice('/Nexia-Mobile/'.length);
+    if (cleanUrls && /^[a-z0-9-]+\.html$/.test(path)) {
+      const page = path === 'index.html' ? '' : path.slice(0, -5);
+      response.writeHead(307, { Location: '/Nexia-Mobile/' + page }).end();
+      return;
+    }
+    const name = cleanUrls && /^[a-z0-9-]+$/.test(path) ? path + '.html' : path || 'index.html';
+    if (cleanUrls && request.headers.cookie === 'session=expired') {
+      response.writeHead(401, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' }).end('Sign in required');
+      return;
+    }
     if (!pathname.startsWith('/Nexia-Mobile/') || !/^(release-[a-f0-9]{12}\/)?(engine\/)?[a-z0-9-]+\.(html|js|mjs|wasm|css|webmanifest|png)$/.test(name)) {
       response.writeHead(404).end();
       return;
