@@ -15,15 +15,17 @@ function embeddedSource(blob) {
   });
 }
 
-export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
+export function bindIosMovies(objc, resources, canvas, notify, onStartup, audio) {
   const players = new Set();
   const events = [];
   let playbackFailures = 0;
   let closed = false;
+  let engineReady = false;
 
   function stopPlayer(player) {
     if (!player.video) return;
     player.stopWatching();
+    player.stopSound?.();
     player.video.onended = player.video.oncanplay = player.video.onerror = player.video.onplaying = null;
     player.video.pause();
     player.video.removeAttribute('src');
@@ -31,16 +33,21 @@ export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
     player.layer.remove();
     URL.revokeObjectURL(player.source);
     players.delete(player);
-    player.video = player.source = player.layer = player.play = player.stopWatching = undefined;
+    player.video = player.source = player.layer = player.play = player.stopWatching = player.skip = player.stopSound = undefined;
   }
 
   function finish(receiver, player, reason) {
     if (player.finished) return;
     player.finished = true;
     player.stopWatching?.();
+    player.stopSound?.();
+    player.video?.pause();
     if (player.layer) player.layer.style.display = 'none';
     if (reason === 1) playbackFailures++;
-    if (player.wantsPlayback) onStartup?.(reason === 1 ? 'intro-unavailable' : 'intro-ended');
+    if (player.wantsPlayback) {
+      const stage = reason === 1 ? 'intro-unavailable' : reason === 2 ? 'intro-skipped' : 'intro-ended';
+      onStartup?.(stage);
+    }
     events.push({ receiver: objc.retain(receiver), name: FINISHED, reason });
   }
 
@@ -66,6 +73,31 @@ export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
     video.preload = 'auto';
     const blob = new Blob([bytes], { type: 'video/mp4' });
     const source = URL.createObjectURL(blob);
+    let sound;
+    let track;
+    let trackStarted = false;
+    function stopSound() {
+      track?.stop();
+      track = undefined;
+    }
+    function updateSound() {
+      if (sound) sound.hidden = Boolean(track) || (!video.muted && !audio?.needsActivation);
+    }
+    function syncSound() {
+      if (!track || player.finished) return;
+      if (!video.muted) stopSound();
+      else if (document.hidden || video.paused || video.seeking || video.readyState < 2 || !player.wantsPlayback) track.stop();
+      else {
+        try {
+          if (!track.sync(video.currentTime, video.duration)) stopSound();
+          else if (!trackStarted) {
+            trackStarted = true;
+            onStartup?.('intro-soundtrack');
+          }
+        } catch { stopSound(); }
+      }
+      updateSound();
+    }
     let retrying = false;
     let retried = false;
     let watchdog;
@@ -93,6 +125,7 @@ export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
       // Some WebKit media backends misread byte ranges from large blob URLs.
       retried = retrying = true;
       stopWatching();
+      track?.stop();
       try {
         const url = await embeddedSource(blob);
         if (player.video !== video || player.finished) return;
@@ -104,23 +137,37 @@ export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
         retrying = false;
       }
     }
-    function play() {
+    function play(enablingSound = false) {
       if (player.finished) return;
       player.wantsPlayback = true;
       if (watchdog === undefined) watchPlayback();
       const attempted = video.src;
-      void video.play().catch((error) => {
+      void video.play().then(() => {
+        if (player.video !== video || player.finished) return;
+        updateSound();
+        if (enablingSound && !video.muted) onStartup?.('intro-unmuted');
+      }).catch(async (error) => {
         if (player.video !== video || player.finished || !player.wantsPlayback || video.src !== attempted) return;
         if (error.name === 'NotAllowedError') {
           if (video.muted) finish(receiver, player, 1);
           else {
+            if (sound && audio?.movieTrack) {
+              // The picker tap may have authorized Web Audio even if WebKit
+              // denied video audio. Sync the original AAC track to the film.
+              let decoded;
+              try { decoded = await audio.movieTrack(blob); } catch {}
+              if (player.video !== video || player.finished || !player.wantsPlayback || video.src !== attempted) return;
+              track = decoded;
+            }
             video.muted = true;
+            updateSound();
+            if (!track) onStartup?.('intro-muted');
             play();
           }
         } else if (error.name !== 'AbortError') void recover();
       });
     }
-    Object.assign(player, { video, layer, source, play, stopWatching, finished: false, ready: false, wantsPlayback: false });
+    Object.assign(player, { video, layer, source, play, stopWatching, stopSound, finished: false, ready: false, wantsPlayback: false });
     players.add(player);
     appearance(player);
     video.oncanplay = () => {
@@ -136,6 +183,38 @@ export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
     };
     video.onerror = recover;
     layer.append(video);
+    if (resources.game === 'infinity-blade-1') {
+      function control(label, className, action) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'intro-control ' + className;
+        button.textContent = label;
+        button.hidden = true;
+        button.addEventListener('click', action);
+        layer.append(button);
+        return button;
+      }
+      function enableSound() {
+        if (player.finished || player.video !== video || !player.wantsPlayback) return;
+        const activation = audio?.resume();
+        void Promise.resolve(activation).then(updateSound);
+        if (!video.muted || track) return;
+        // WebKit needs unmute and play in the gesture itself. Keep the current position.
+        video.muted = false;
+        play(true);
+      }
+      video.addEventListener('click', enableSound);
+      video.addEventListener('volumechange', updateSound);
+      for (const event of ['playing', 'timeupdate', 'seeked', 'volumechange']) video.addEventListener(event, syncSound);
+      for (const event of ['pause', 'waiting', 'seeking']) video.addEventListener(event, () => track?.stop());
+      sound = control('Enable sound', 'intro-sound', enableSound);
+      player.skip = control('Skip intro', 'intro-skip', () => {
+        if (!engineReady || player.video !== video || !player.wantsPlayback || player.finished) return;
+        audio?.resume();
+        finish(receiver, player, 2);
+      });
+      player.skip.hidden = !engineReady;
+    }
     canvas.parentElement.append(layer);
     video.src = source;
     return player;
@@ -212,7 +291,13 @@ export function bindIosMovies(objc, resources, canvas, notify, onStartup) {
       for (const player of players) stopPlayer(player);
       events.splice(0).forEach(({ receiver }) => objc.release(receiver));
     },
-    async drain() {
+    async drain(hasFrame = false) {
+      if (hasFrame && !engineReady) {
+        engineReady = true;
+        for (const player of players) {
+          if (player.skip) player.skip.hidden = false;
+        }
+      }
       const event = events.shift();
       if (!event) return;
       const { receiver, name, reason } = event;

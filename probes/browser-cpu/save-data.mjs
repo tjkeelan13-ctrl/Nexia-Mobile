@@ -1,5 +1,6 @@
 export const SAVE_LIMIT = 4 * 1024 * 1024;
 export const FILE_LIMIT = 128;
+export const BLOODLINE_FILE = 'SwordSave.bin';
 const encode = new TextEncoder();
 const decode = new TextDecoder('utf-8', { fatal: true });
 const MAGIC = encode.encode('NEXIAS1\n');

@@ -28,7 +28,7 @@ function coordinates(value, count) {
 }
 
 export function createUIKit(guest, objc, startup, presentLink, notify,
-  { imageCanvas, orientedScreen = false, pixelsPerPoint = 1, setIdleTimerDisabled } = {}) {
+  { imageCanvas, modeSize = [320, 480], screenScale = 1, orientedScreen = false, pixelsPerPoint = 1, setIdleTimerDisabled } = {}) {
   const { archive } = startup;
   const handles = new Map();
   let application = objc.newObject(objc.hostClass('UIApplication'), { orientation: startup.orientation });
@@ -38,7 +38,6 @@ export function createUIKit(guest, objc, startup, presentLink, notify,
   const touches = bindIosTouches(guest, objc, pixelsPerPoint);
   const screen = objc.newObject(objc.hostClass('UIScreen'), { immortal: true });
   const screenMode = objc.newObject(objc.hostClass('UIScreenMode'), { immortal: true });
-  const modeSize = [320, 480];
   const screenSize = [...modeSize];
   if (startup.orientation?.startsWith('UIInterfaceOrientationLandscape')) screenSize.reverse();
   const imageViews = bindNativeImageViews(objc, imageCanvas, ...screenSize);
@@ -47,7 +46,7 @@ export function createUIKit(guest, objc, startup, presentLink, notify,
   objc.on('UIScreen', '+mainScreen', () => screen);
   objc.onStructure('UIScreen', 'bounds', screenBounds);
   objc.onStructure('UIScreen', 'applicationFrame', screenBounds);
-  objc.on('UIScreen', '-scale', () => wordFromFloat(1));
+  objc.on('UIScreen', '-scale', () => wordFromFloat(screenScale));
   objc.on('UIScreen', '-currentMode', () => screenMode);
   objc.onStructure('UIScreenMode', 'size', () => modeSize.map(wordFromFloat));
   const pasteboards = new Map();
@@ -277,7 +276,9 @@ export function createUIKit(guest, objc, startup, presentLink, notify,
   objc.on('UIView', '-setContentMode:', (receiver, mode) => { objc.objects.get(receiver).contentMode = mode; });
   objc.on('UIView', '-contentMode', (receiver) => objc.objects.get(receiver).contentMode ?? 0);
   objc.on('UIView', '-setContentScaleFactor:', (receiver, factor) => {
-    objc.objects.get(receiver).contentScale = factor;
+    const view = objc.objects.get(receiver);
+    view.contentScale = factor;
+    if (view.layer) objc.objects.get(view.layer).scale = factor;
   });
   objc.on('UIView', '-contentScaleFactor', (receiver) => objc.objects.get(receiver).contentScale ?? wordFromFloat(1));
   objc.on('UIView', '-setHidden:', (receiver, hidden) => { objc.objects.get(receiver).hidden = Boolean(hidden); });
@@ -344,7 +345,7 @@ export function createUIKit(guest, objc, startup, presentLink, notify,
   objc.on('UIViewController', '-loadView', (receiver) => {
     const controller = objc.objects.get(receiver);
     const keyWindow = objc.objects.get(application).keyWindow;
-    const bounds = objc.objects.get(keyWindow)?.bounds ?? [0, 0, wordFromFloat(320), wordFromFloat(480)];
+    const bounds = objc.objects.get(keyWindow)?.bounds ?? [0, 0, ...modeSize.map(wordFromFloat)];
     controller.view = objc.newObject(objc.hostClass('UIView'), { bounds, children: [] });
     controller.dispose = () => objc.release(controller.view);
   });
@@ -387,7 +388,7 @@ export function createUIKit(guest, objc, startup, presentLink, notify,
     const view = objc.objects.get(receiver);
     if (!view.layer) {
       const cls = guest.callFromHost(objc.message, [view.cls.address, objc.cString('layerClass')], stack);
-      view.layer = objc.newObject(cls, { view: receiver });
+      view.layer = objc.newObject(cls, { view: receiver, scale: view.contentScale });
     }
     return view.layer;
   });

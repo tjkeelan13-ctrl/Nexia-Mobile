@@ -16,7 +16,7 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
       }
     }
     if (context.state === 'suspended' || context.state === 'interrupted') {
-      context.resume().then(activate, reportFailure);
+      return context.resume().then(activate, reportFailure);
     } else activate();
   }
   function decode(sound) {
@@ -111,6 +111,38 @@ export function createGameAudio(context, reportFailure, { waitForActivation = fa
   }
 
   return {
+    get needsActivation() { return waiting && !closed; },
+    async movieTrack(blob) {
+      // Only use an already running game context. If suspended, the player
+      // must offer a real tap. Bound decoding to the short intro.
+      if (closed || context.state !== 'running' || blob.size > 8 * 1024 * 1024) return;
+      const buffer = await context.decodeAudioData(await blob.arrayBuffer());
+      if (closed || !buffer.duration || buffer.duration > 90 || buffer.numberOfChannels > 2) return;
+      let source;
+      let started;
+      function stop() {
+        if (!source) return;
+        try { source.stop(); } catch {}
+        source.disconnect();
+        source = undefined;
+      }
+      return {
+        stop,
+        sync(time, duration) {
+          if (closed || context.state !== 'running' || !Number.isFinite(duration) ||
+              Math.abs(buffer.duration - duration) > 0.5) return false;
+          if (source && Math.abs(context.currentTime - started - time) < 0.2) return true;
+          stop();
+          if (time >= buffer.duration) return true;
+          source = context.createBufferSource();
+          source.buffer = buffer;
+          source.connect(context.destination);
+          started = context.currentTime - time;
+          source.start(0, time);
+          return true;
+        },
+      };
+    },
     async prepare(sound) {
       if (closed) return;
       try { await decode(sound); } catch {}

@@ -1,7 +1,7 @@
 import { MAX_SETTINGS_BYTES, mobileGraphicsSettings } from './infinity-blade-settings.mjs';
 import { doubleResult, int64Result, MissingGuestService } from './guest.mjs';
 import { floatFromWord, wordFromFloat } from './ios-text.mjs';
-import { decodeFiles, encodeFiles, FILE_LIMIT, member, SAVE_LIMIT } from './save-data.mjs';
+import { BLOODLINE_FILE, decodeFiles, encodeFiles, equalBytes, FILE_LIMIT, member, SAVE_LIMIT } from './save-data.mjs';
 
 const BUNDLE = '/Application/Cartoon-Wars.app';
 const DOCUMENTS = '/Documents';
@@ -21,22 +21,26 @@ const OPEN_EXCLUSIVE = 0x0800;
 const fileNameDecoder = new TextDecoder('utf-8', { fatal: true });
 export function iosResources(bundle, saveData = null, saves, info = {}) {
   const bundlePath = bundle?.applicationPath ?? BUNDLE;
-  let contentScale = 2;
+  const documents = decodeFiles(saveData);
+  const bloodline = bundle?.game === 'infinity-blade-1';
+  if (bloodline && documents.get(BLOODLINE_FILE)?.length) saves?.onCheckpoint?.('loaded');
+  async function commit(files) {
+    const current = bloodline && files.get(BLOODLINE_FILE);
+    const previous = bloodline && documents.get(BLOODLINE_FILE);
+    const unchanged = current?.length && (current === previous || equalBytes(current, previous));
+    await saves.commit(encodeFiles(files), { keepPrevious: Boolean(unchanged) });
+    if (current?.length && !unchanged) saves.onCheckpoint?.('saved');
+  }
   const isRenderConfig = name => bundle?.game === 'infinity-blade-1' &&
     /(?:^|\/)Coalesced_[A-Z]{3}(?:_full)?\.bin$/i.test(name) &&
     bundle.stat?.(name)?.size <= MAX_SETTINGS_BYTES;
   function read(name) {
     const bytes = bundle.read(name, 0);
     if (!isRenderConfig(name)) return bytes;
-    return bytes.then(original => {
-      const settings = mobileGraphicsSettings(original);
-      if (settings.contentScale !== undefined) contentScale = settings.contentScale;
-      return settings.bytes;
-    });
+    return bytes.then(original => mobileGraphicsSettings(original).bytes);
   }
   return {
     game: bundle?.game,
-    get contentScale() { return contentScale; },
     info,
     bundlePath,
     executablePath: bundle && `${bundlePath}/${bundle.executable}`,
@@ -48,8 +52,8 @@ export function iosResources(bundle, saveData = null, saves, info = {}) {
     list: (name) => bundle?.list?.(name) ?? [],
     read,
     stream: async (name) => isRenderConfig(name) ? new Blob([await read(name)]).stream() : bundle.stream(name),
-    documents: decodeFiles(saveData),
-    commit: saves ? (files) => saves.commit(encodeFiles(files)) : undefined,
+    documents,
+    commit: saves ? commit : undefined,
   };
 }
 
@@ -741,6 +745,11 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
     },
     _fsync([fd]) {
       const entry = descriptors.get(fd);
+      // Unreal syncs each 4 KiB block, even halfway through rewriting a Bloodline.
+      // Keep those blocks on this descriptor until _close publishes one complete save.
+      if (entry?.name === BLOODLINE_FILE && resources.game === 'infinity-blade-1') {
+        return entry.failed ? fileError(28) : 0;
+      }
       return entry ? flushStream(entry) : fileError(9);
     },
     _lseek([fd, low, high, origin]) {

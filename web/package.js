@@ -12,6 +12,11 @@ const crcTable = Uint32Array.from({ length: 256 }, (_, byte) => {
   for (let bit = 0; bit < 8; bit++) byte = (byte >>> 1) ^ ((byte & 1) ? 0xedb88320 : 0);
   return byte;
 });
+// Slicing by four keeps the ZIP integrity check streaming, even for large Unreal packages.
+const advanceByte = (value) => (value >>> 8) ^ crcTable[value & 255];
+const crc1 = crcTable.map(advanceByte);
+const crc2 = crc1.map(advanceByte);
+const crc3 = crc2.map(advanceByte);
 const ENGINE = 'lib/armeabi/libgameDSO.so';
 const titles = [
   { game: 'cartoon-wars-1', app: 'Cartoon-Wars', android: 'com.gamevil.cartoonwars.one.global' },
@@ -318,7 +323,13 @@ async function checkedMember(file, zip, name, minimum = 1, maximum = MAX_MEMBER)
 }
 
 function updateCrc(crc, contents) {
-  for (const byte of contents) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
+  const view = new DataView(contents.buffer, contents.byteOffset, contents.byteLength);
+  let i = 0;
+  for (; i + 4 <= contents.length; i += 4) {
+    const word = crc ^ view.getUint32(i, true);
+    crc = crc3[word & 255] ^ crc2[(word >>> 8) & 255] ^ crc1[(word >>> 16) & 255] ^ crcTable[word >>> 24];
+  }
+  for (; i < contents.length; i++) crc = advanceByte(crc ^ contents[i]);
   return crc;
 }
 

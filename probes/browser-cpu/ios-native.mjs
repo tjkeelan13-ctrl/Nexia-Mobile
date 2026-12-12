@@ -22,6 +22,8 @@ const NATIVE_SERVICES = new Map([
   ['___toupper', 3], ['___tolower', 4], ['___divsi3', 5], ['___udivsi3', 6],
   ['_pthread_mutex_lock', 7], ['_pthread_mutex_trylock', 7], ['_pthread_mutex_unlock', 8],
   ['_sinf', 9], ['_cosf', 10], ['_atan2f', 11], ['_roundf', 12], ['_floorf', 13],
+  ['_strlen', 14], ['_wcslen', 15], ['_strcasecmp', 16], ['_wcsstr', 17], ['_strcmp', 18], ['_strcpy', 19],
+  ['_ldexp', 20], ['_powf', 21], ['_acosf', 22],
 ]);
 
 function doubleFromWords(low, high) {
@@ -1161,10 +1163,9 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       }
       return taskPort;
     }
-    if (!Object.hasOwn(functions, name)) return cxx?.(name) ?? tree(name);
-    const thunk = guest.hostFunction(name, functions[name]);
+    const thunk = Object.hasOwn(functions, name) ? guest.hostFunction(name, functions[name]) : cxx?.(name) ?? tree(name);
     const service = NATIVE_SERVICES.get(name);
-    if (service !== undefined) guest.useNativeService(thunk, service);
+    if (thunk && service !== undefined) guest.useNativeService(thunk, service);
     return thunk;
   }
   resolve.close = () => pendingTimers.forEach(clearTimeout);

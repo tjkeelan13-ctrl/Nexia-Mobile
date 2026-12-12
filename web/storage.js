@@ -149,14 +149,16 @@ export async function openStorage() {
         if (state.damaged) throw new Error('Game save could not be recovered');
         return state.current?.bytes ?? null;
       },
-      commit: (bytes) => queue(async () => {
+      commit: (bytes, { keepPrevious = false } = {}) => queue(async () => {
         const { equalBytes, snapshot } = await import('./engine/save-data.mjs');
         const current = await snapshot(bytes);
         await update((state) => {
           if (state.damaged) throw new Error('Game save could not be recovered');
           const same = state.current && equalBytes(state.current.hash, current.hash);
           if (same && !state.recovered) return;
-          return { current, previous: same ? null : state.current };
+          // Settings writes between Bloodline checkpoints must not rotate out the last checkpoint.
+          const previous = keepPrevious && state.previous ? state.previous : state.current;
+          return { current, previous: same ? null : previous };
         });
       }),
       flush: () => pending,

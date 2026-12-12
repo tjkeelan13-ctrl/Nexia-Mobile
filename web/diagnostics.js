@@ -5,6 +5,8 @@ const EVENTS = new Set([
   'package-store-failed', 'package-removed', 'offline-ready', 'offline-unavailable',
   'engine-unavailable', 'engine-started', 'engine-failed', 'engine-session-ended', 'game-frame-timing', 'save-failed', 'save-restored', 'audio-failed',
   'startup-reading-executable', 'startup-starting-engine', 'startup-loading-assets', 'startup-intro-loading',
+  'startup-intro-muted', 'startup-intro-unmuted', 'startup-intro-soundtrack', 'startup-intro-skipped',
+  'checkpoint-loaded', 'checkpoint-saved',
   'startup-intro-playing', 'startup-intro-ended', 'startup-intro-unavailable', 'startup-first-frame', 'startup-timeout',
   'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-frame', 'engine-ios-stopped', 'engine-android-jni-ready',
   'engine-android-stopped', 'engine-probe-error',
@@ -71,6 +73,9 @@ function eventRecord(code, at, input, build) {
     const timing = { game: input.game, intervals: input.intervals };
     if (typeof build === 'string' && /^[a-f0-9]{12}$/.test(build)) timing.build = build;
     for (const key of TIMING_METRICS) timing[key] = input[key];
+    for (const key of ['renderWidth', 'renderHeight']) {
+      if (Number.isInteger(input[key]) && input[key] > 0 && input[key] <= 4096) timing[key] = input[key];
+    }
     return { ...entry, timing };
   }
   if (!ENGINE_EVENTS.has(code) || !input || !STOPS.has(input.stop) || !PHASES.has(input.phase)) return entry;

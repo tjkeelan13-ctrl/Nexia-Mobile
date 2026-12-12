@@ -163,7 +163,10 @@ test('starts the original Infinity Blade I encounter automatically after offline
 
       await page.evaluate(() => {
         document.addEventListener('ended', (event) => {
-          if (event.target instanceof HTMLVideoElement) window.originalIntroDuration = event.target.currentTime;
+          if (event.target instanceof HTMLVideoElement) {
+            window.originalIntroDuration = event.target.currentTime;
+            window.introAudioEnabled = !event.target.muted && event.target.volume > 0;
+          }
         }, true);
       });
       await page.locator('#import-file').setInputFiles(infinityBladeFile);
@@ -171,10 +174,18 @@ test('starts the original Infinity Blade I encounter automatically after offline
         document.querySelector('#import-error').textContent, undefined, { timeout: 60000 });
       assert.equal(await page.locator('#import-error').textContent(), '');
       await page.locator('#game[data-native-landscape]').waitFor({ timeout: 420000 });
+      assert.deepEqual(await page.locator('#game').evaluate((node) => [node.width, node.height]), [1024, 576]);
+      const sound = page.getByRole('button', { name: 'Enable sound' });
+      if (await sound.isVisible()) await sound.tap();
       // Unreal can prepare its drawable while the original intro is still on screen.
       await page.waitForFunction(() => window.originalIntroDuration > 0, undefined, { timeout: 100000 });
       const movieSeconds = await page.evaluate(() => window.originalIntroDuration);
       assert.ok(movieSeconds >= 66 && movieSeconds < 67, `Unexpected intro playback time ${movieSeconds}`);
+      assert.equal(await page.evaluate(async () => {
+        if (window.introAudioEnabled) return true;
+        const db = await (await import('./storage.js')).openStorage();
+        return (await db.loadDiagnostics()).some(({ code }) => code === 'startup-intro-soundtrack');
+      }), true);
       const start = page.locator('.game-surface canvas[aria-hidden=true]');
       await page.locator('#play-options').waitFor({ timeout: 30000 });
       await page.waitForFunction(() => window.originalSceneVisible, undefined, { timeout: 180000, polling: 500 });

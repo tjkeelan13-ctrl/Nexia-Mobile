@@ -192,6 +192,23 @@ async function verifyServices(guest, objc, wasm) {
   assert.deepEqual(storeFailures, [[request, storeError], [queue, storeError]]);
 
   const native = bindIosNative(guest, objc.allocate);
+  const lower = objc.cString('level');
+  const upper = objc.cString('LEVEL');
+  assert.equal(guest.call(native('_strlen'), [upper]).value, 5);
+  assert.equal(guest.call(native('_strcasecmp'), [lower, upper]).value, 0);
+  assert.equal(guest.call(native('_strcasecmp'), [lower, objc.cString('levels')]).value | 0, -115);
+  assert.equal(guest.call(native('_strcmp'), [lower, upper]).value, 32);
+  assert.equal(guest.call(native('_strcmp'), [lower, objc.cString('levels')]).value | 0, -1);
+  const copiedText = objc.allocate(8);
+  assert.equal(guest.call(native('_strcpy'), [copiedText, lower]).value, copiedText);
+  assert.equal(guest.string(copiedText), 'level');
+  const wideText = objc.allocate(20);
+  [0x1f30e, 66, 0x1f30e, 66, 0].forEach((point, i) => guest.writeWord(wideText + 4 * i, point));
+  assert.equal(guest.call(native('_wcslen'), [wideText]).value, 4);
+  assert.equal(guest.call(native('_wcsstr'), [wideText, wideText + 12]).value, wideText + 4);
+  assert.equal(guest.call(native('_wcsstr'), [wideText, wideText + 16]).value, wideText);
+  assert.equal(guest.call(native('_wcsstr'), [wideText + 12, wideText]).value, 0);
+  assert.equal(guest.call(native('_wcslen'), [0]).stop, 'memory-fault');
   const registerUnwind = native('__Unwind_SjLj_Register');
   const unregisterUnwind = native('__Unwind_SjLj_Unregister');
   const mainContext = 0x25a0;
@@ -258,6 +275,9 @@ async function verifyServices(guest, objc, wasm) {
   assert.equal(floatFromWord(guest.call(native('_roundf'), [wordFromFloat(-1.5)]).value), -2);
   assert.equal(floatFromWord(guest.call(native('_atan2f'), [1, -1].map(wordFromFloat)).value), Math.fround(3 * Math.PI / 4));
   assert.equal(floatFromWord(guest.call(native('_exp2f'), [wordFromFloat(-3)]).value), 0.125);
+  assert.equal(floatFromWord(guest.call(native('_powf'), [4, 1.5].map(wordFromFloat)).value), 8);
+  assert.equal(floatFromWord(guest.call(native('_powf'), [-2, 3].map(wordFromFloat)).value), -8);
+  assert.equal(floatFromWord(guest.call(native('_acosf'), [wordFromFloat(0)]).value), Math.fround(Math.PI / 2));
   assert.equal(floatFromWord(guest.call(native('_ldexpf'), [wordFromFloat(-1), -149]).value), -(2 ** -149));
   assert.equal(guest.call(native('_ldexp'), [1, 0, 1074]).value, 0);
   assert.equal(wasm.get_guest_register(1) >>> 0, 0x3ff00000);
@@ -370,6 +390,19 @@ async function verifyServices(guest, objc, wasm) {
   assert.equal(guest.call(files('_read'), [reopened, 0x2710, 4]).value, 3);
   assert.deepEqual([...guest.bytes(0x2710, 3)], [9, 3, 7]);
   await guest.callAsync(files('_close'), [reopened]);
+
+  // Settings alone must not emit a checkpoint event.
+  const events = [];
+  const game = { game: 'infinity-blade-1' };
+  const saves = { commit: async (bytes) => { saved = bytes; }, onCheckpoint: (action) => events.push(action) };
+  const bloodline = iosResources(game, saved, saves);
+  assert.deepEqual(events, []);
+  const progress = new Map(bloodline.documents).set('SwordSave.bin', Uint8Array.of(7, 8, 9));
+  await bloodline.commit(progress);
+  const reloaded = iosResources(game, saved, saves);
+  assert.deepEqual(events, ['saved', 'loaded']);
+  await reloaded.commit(new Map(reloaded.documents).set('options', Uint8Array.of(1)));
+  assert.deepEqual(events, ['saved', 'loaded']);
 
   const paths = guest.call(files('_NSSearchPathForDirectoriesInDomains'), [14, 1, 1]).value;
   const destination = guest.call(objc.message, [paths, objc.cString('objectAtIndex:'), 0]).value;

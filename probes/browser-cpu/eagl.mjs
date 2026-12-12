@@ -207,6 +207,9 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
       const { gl, objects, bindings, fixed } = context;
       const value = objects.get(id);
       if (id && value?.kind !== kind) throw failure('OpenGL object ' + kind);
+      // GL ES 2 uses one guest vertex array. Temporary client uploads and the
+      // presentation pass restore both buffer bindings before returning.
+      if (kind === 'Buffer' && context.api === 2 && bindings.get(target) === id) return;
       gl['bind' + kind](target, value?.object ?? null);
       bindings.set(target, id);
       if (kind === 'Texture' && target === gl.TEXTURE_2D) fixed.textureFormat(value?.format);
@@ -297,7 +300,9 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
     };
   }
 
+  const noAttributes = [];
   function enabledClientAttributes({ clientAttributes, enabledAttributes }) {
+    if (!clientAttributes.size) return noAttributes;
     return [...clientAttributes].filter(([index]) => enabledAttributes.has(index));
   }
 
@@ -407,11 +412,12 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
     _glUniformMatrix3fv: uniform('uniformMatrix3fv', 9, true),
     _glUniformMatrix4fv: uniform('uniformMatrix4fv', 16, true),
     _glVertexAttribPointer([index, size, type, normalized], stack) {
-      const { gl, clientAttributes, api } = getContext();
+      const context = getContext();
+      const { gl, clientAttributes, api, bindings } = context;
       const stride = guest.readWord(stack);
       const address = guest.readWord(stack + 4);
       const buffer = clientAttributes.get(index)?.buffer;
-      if (gl.getParameter(gl.ARRAY_BUFFER_BINDING)) {
+      if (api === 2 ? bindings.get(gl.ARRAY_BUFFER) : gl.getParameter(gl.ARRAY_BUFFER_BINDING)) {
         gl.vertexAttribPointer(index, size, api === 2 && type === 0x8d61 ? gl.HALF_FLOAT : type,
           Boolean(normalized), stride, address);
         clientAttributes.delete(index);
@@ -419,7 +425,8 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
         return;
       }
       const component = vertexComponentBytes.get(type);
-      if (api !== 2 || index >= gl.getParameter(gl.MAX_VERTEX_ATTRIBS) || size < 1 || size > 4 ||
+      context.maxAttributes ??= gl.getParameter(gl.MAX_VERTEX_ATTRIBS);
+      if (api !== 2 || index >= context.maxAttributes || size < 1 || size > 4 ||
           !component || stride > 255 || stride % component) throw failure('OpenGL client vertex format');
       clientAttributes.set(index, { size, type, normalized: Boolean(normalized), stride, address, width: size * component, buffer });
     },
@@ -438,7 +445,7 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
       const { gl, api } = context;
       if (!count) return;
       const attributes = enabledClientAttributes(context);
-      const bound = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+      const bound = api === 2 ? context.bindings.get(gl.ELEMENT_ARRAY_BUFFER) : gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
       if (bound && !attributes.length) gl.drawElements(mode, count, type, address);
       else {
         const indexSize = indexComponentBytes.get(type);
@@ -463,7 +470,9 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
           if (!bound) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
         }
       }
-      checkError(gl, 'WebGL draw elements');
+      // WebGL 2 already checks errors on resolve and presentation. Avoid a
+      // synchronous GPU query for every mesh in the same frame.
+      if (api !== 2) checkError(gl, 'WebGL draw elements');
       drawCalls++;
     },
     _glGenTextures: nameObject('Texture'),
@@ -656,7 +665,6 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
         if (api === 2 && name === '_glDrawArrays') {
           if (args[2]) uploadClientAttributes(context, enabledClientAttributes(context), args[1] + args[2] - 1);
           gl.drawArrays(...args.slice(0, 3));
-          checkError(gl, 'WebGL draw arrays');
           if (args[2]) drawCalls++;
           return;
         }

@@ -1,10 +1,6 @@
 // UE3 coalesced INIs contain files, sections and key/value pairs encoded as FStrings.
-const renderSettings = new Map([
-  ['MobileEnableMSAA', '0'], ['bAllowLightShafts', '0'], ['MobileModShadows', '0'],
-  ['MobileContentScaleFactor', '1.0'], ['DynamicShadows', '0'], ['DetailMode', '1'], ['ParticleLODBias', '1'], ['MaxAnisotropy', '1'],
-]);
-const frameSettings = new Map([['MaxSmoothedFrameRate', '30']]);
-const sectionsToAdjust = new Map([['SystemSettingsIPhone4S', renderSettings], ['Engine.Engine', frameSettings]]);
+// Preserve the original device profile, including its 2x scale, shadows and MSAA.
+const frameCap = '30';
 const utf16 = new TextDecoder('utf-16le');
 const latin = new TextDecoder('latin1');
 export const MAX_SETTINGS_BYTES = 2 * 1024 * 1024;
@@ -14,7 +10,6 @@ export function mobileGraphicsSettings(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let offset = 0;
   const edits = [];
-  let contentScale;
   function integer() {
     const value = view.getInt32(offset, true);
     offset += 4;
@@ -43,18 +38,13 @@ export function mobileGraphicsSettings(bytes) {
       const engine = /(?:^|[\\/])[^\\/]*Engine\.ini$/i.test(string(field()));
       for (let sections = count(); sections > 0; sections--) {
         const name = field();
-        const options = engine && sectionsToAdjust.get(string(name));
+        const frameSettings = engine && string(name) === 'Engine.Engine';
         for (let pairs = count(); pairs > 0; pairs--) {
           const key = field(), value = field();
-          if (!options) continue;
-          const option = string(key);
-          const setting = options.get(option);
-          if (setting !== undefined && value.length >= setting.length && value.length <= 5 &&
-              /^(?:true|false|[0-9]+(?:\.[0-9]+)?)$/i.test(string(value))) {
-            if (option === 'MaxSmoothedFrameRate' && !(Number(string(value)) > 30)) continue;
-            if (option === 'MobileContentScaleFactor') contentScale = Number(setting);
-            edits.push([value, setting]);
-          }
+          if (!frameSettings || value.length < frameCap.length || value.length > 5 ||
+              string(key) !== 'MaxSmoothedFrameRate') continue;
+          const limit = string(value);
+          if (/^[0-9]+(?:\.[0-9]+)?$/.test(limit) && Number(limit) > Number(frameCap)) edits.push(value);
         }
       }
     }
@@ -64,10 +54,10 @@ export function mobileGraphicsSettings(bytes) {
   }
   if (offset !== bytes.length || !edits.length) return { bytes };
   const result = new Uint8Array(bytes);
-  for (const [{ start, width, length }, setting] of edits) {
+  for (const { start, width, length } of edits) {
     // Zero-padded decimal literals preserve both FString lengths and opaque file offsets.
-    const literal = setting.padStart(length, '0');
+    const literal = frameCap.padStart(length, '0');
     for (let i = 0; i < length; i++) result[start + i * width] = literal.charCodeAt(i);
   }
-  return { bytes: result, contentScale };
+  return { bytes: result };
 }

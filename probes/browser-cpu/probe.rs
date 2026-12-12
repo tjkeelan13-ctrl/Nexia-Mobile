@@ -71,6 +71,15 @@ enum NativeService {
     Atan2Float,
     RoundFloat,
     FloorFloat,
+    StringLength,
+    WideLength,
+    CompareCaseInsensitive,
+    WideSubstring,
+    CompareStrings,
+    CopyString,
+    ScaleDouble,
+    PowerFloat,
+    AcosFloat,
 }
 
 struct Region {
@@ -203,7 +212,27 @@ impl GuestProbe {
         Some(())
     }
 
-    fn native_call(&mut self, number: u32, regs: &[u32; 16]) -> Option<u32> {
+    // Only accelerate terminated strings in one mapping. The host handles split
+    // mappings, invalid addresses and the original per-service capacity errors.
+    fn string_bytes(&self, address: u32, limit: usize) -> Option<&[u8]> {
+        let (index, range) = self.data_range(address, 1)?;
+        let bytes = &self.regions[index].bytes[range.start..];
+        let end = bytes.iter().take(limit).position(|&byte| byte == 0)?;
+        Some(&bytes[..end])
+    }
+
+    fn wide_bytes(&self, address: u32) -> Option<&[u8]> {
+        let (index, range) = self.data_range(address, 4)?;
+        let bytes = &self.regions[index].bytes[range.start..];
+        for (i, word) in bytes.chunks_exact(4).take(16384).enumerate() {
+            let point = u32::from_le_bytes(word.try_into().ok()?);
+            if point == 0 { return Some(&bytes[..i * 4]); }
+            char::from_u32(point)?;
+        }
+        None
+    }
+
+    fn native_call(&mut self, number: u32, regs: &mut [u32; 16]) -> Option<u32> {
         let service = (*self.native_services.get(number as usize)?)?;
         if regs[15] != HOST_BASE + number * 8 + 4 {
             return None;
@@ -233,6 +262,57 @@ impl GuestProbe {
             NativeService::Atan2Float => (f64::from(f32::from_bits(a)).atan2(f64::from(f32::from_bits(b))) as f32).to_bits(),
             NativeService::RoundFloat => f32::from_bits(a).round().to_bits(),
             NativeService::FloorFloat => f32::from_bits(a).floor().to_bits(),
+            NativeService::ScaleDouble => {
+                // ARM's soft-float ABI returns a double in r0:r1. A power of two
+                // only changes the exponent when both values are normal.
+                let exponent = ((b >> 20) & 0x7ff) as i32;
+                let scaled = exponent.checked_add(c as i32)?;
+                if !(1..2047).contains(&exponent) || !(1..2047).contains(&scaled) { return None; }
+                regs[1] = (b & 0x800f_ffff) | ((scaled as u32) << 20);
+                a
+            }
+            NativeService::PowerFloat => {
+                let base = f64::from(f32::from_bits(a));
+                let exponent = f64::from(f32::from_bits(b));
+                if !base.is_finite() || !exponent.is_finite() || base < 0.0 { return None; }
+                (base.powf(exponent) as f32).to_bits()
+            }
+            NativeService::AcosFloat => (f64::from(f32::from_bits(a)).acos() as f32).to_bits(),
+            NativeService::StringLength => self.string_bytes(a, 65536)?.len() as u32,
+            NativeService::WideLength => (self.wide_bytes(a)?.len() / 4) as u32,
+            NativeService::CopyString => {
+                let size = self.string_bytes(b, 16384)?.len() as u32 + 1;
+                self.copy(a, b, size)?;
+                a
+            }
+            NativeService::CompareCaseInsensitive => {
+                let left = self.string_bytes(a, 16384)?;
+                let right = self.string_bytes(b, 16384)?;
+                for i in 0..=left.len().min(right.len()) {
+                    let x = left.get(i).copied().unwrap_or(0).to_ascii_lowercase();
+                    let y = right.get(i).copied().unwrap_or(0).to_ascii_lowercase();
+                    if x != y { return Some((x as u32).wrapping_sub(y as u32)); }
+                }
+                0
+            }
+            NativeService::CompareStrings => {
+                let left = self.string_bytes(a, 65536)?;
+                let right = self.string_bytes(b, 65536)?;
+                for (&x, &y) in left.iter().zip(right) {
+                    if x != y { return Some((x as u32).wrapping_sub(y as u32)); }
+                }
+                // Match the C++ bridge's length difference for a common prefix.
+                (left.len() as u32).wrapping_sub(right.len() as u32)
+            }
+            NativeService::WideSubstring => {
+                let text = self.wide_bytes(a)?;
+                let key = self.wide_bytes(b)?;
+                if key.is_empty() { return Some(a); }
+                if key.len() > 256 { return None; }
+                // Search only at guest wchar_t boundaries. The result is a byte address.
+                (0..text.len()).step_by(4).find(|&i| text[i..].starts_with(key))
+                    .map_or(0, |i| a + i as u32)
+            }
         })
     }
 }
@@ -464,6 +544,15 @@ pub extern "C" fn register_native_service(thunk: u32, service: u32) {
         11 => NativeService::Atan2Float,
         12 => NativeService::RoundFloat,
         13 => NativeService::FloorFloat,
+        14 => NativeService::StringLength,
+        15 => NativeService::WideLength,
+        16 => NativeService::CompareCaseInsensitive,
+        17 => NativeService::WideSubstring,
+        18 => NativeService::CompareStrings,
+        19 => NativeService::CopyString,
+        20 => NativeService::ScaleDouble,
+        21 => NativeService::PowerFloat,
+        22 => NativeService::AcosFloat,
         _ => return,
     };
     GUEST.with_borrow_mut(|guest| {
@@ -519,7 +608,7 @@ pub extern "C" fn probe_guest(cpsr: u32, budget: u32) -> u32 {
             // Only consume native calls at their registered ARM bridge trampolines.
             // A guest SVC elsewhere must still go through the regular checks.
             if cpu.cpsr() & CPSR_THUMB != 0 { break result; }
-            let Some(value) = guest.native_call(number, cpu.regs()) else { break result; };
+            let Some(value) = guest.native_call(number, cpu.regs_mut()) else { break result; };
             cpu.regs_mut()[0] = value;
             if budget == 0 { break CpuState::Normal; }
         };

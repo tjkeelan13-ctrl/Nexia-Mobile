@@ -53,7 +53,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   } : undefined;
   const runLoop = bindIosRunLoop(guest, objc, { frameClock, concurrent: infinityBlade });
   const foundation = bindIosFoundation(guest, objc, runLoop.current);
-  const movies = bindIosMovies(objc, resources, host.graphics?.canvas, foundation.notify, host.onStartup);
+  const movies = bindIosMovies(objc, resources, host.graphics?.canvas, foundation.notify, host.onStartup, host.audio);
   const graphics = bindEagl(guest, objc, host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
@@ -176,8 +176,10 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       let phase = 'uikit';
       try {
         ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify, {
+          // Unreal draws at 2x. Its UIKit input and overlays stay in logical points.
+          modeSize: infinityBlade ? [288, 512] : undefined,
+          screenScale: infinityBlade ? 2 : 1,
           orientedScreen: infinityBlade, imageCanvas: infinityBlade ? host.graphics?.canvas : undefined,
-          pixelsPerPoint: infinityBlade ? () => resources?.contentScale ?? 2 : 1,
           setIdleTimerDisabled: host.setIdleTimerDisabled,
         });
         let result = await ui.launch(mainClasses, !host.paused?.());
@@ -202,7 +204,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
             if (pushRegistration) return pushRegistration;
             const connection = await foundation.drain();
             if (connection) return connection;
-            const movie = await movies.drain();
+            const movie = await movies.drain(graphics.frames > 0);
             if (movie) return movie;
             const sound = await audio.drain();
             if (sound) return sound;

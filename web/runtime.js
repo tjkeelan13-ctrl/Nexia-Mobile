@@ -26,9 +26,10 @@ export async function startRuntime(adapter, { canvas, file, game, save, diagnost
       saves: {
         load: () => save.load(),
         flush: () => save.flush(),
-        async commit(bytes) {
+        onCheckpoint: (action) => diagnostics.add('checkpoint-' + action),
+        async commit(bytes, options) {
           try {
-            await save.commit(bytes);
+            await save.commit(bytes, options);
           } catch (error) {
             diagnostics.add('save-failed');
             onSaveFailed?.();

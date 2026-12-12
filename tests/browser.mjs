@@ -364,6 +364,36 @@ test('fits the scene into the safe viewport without a reserved Exit gutter', asy
   }, { landscape: true });
 });
 
+test('fits the widescreen drawable and its touch targets between iPhone safe areas', async (t) => {
+  await withLauncher(t, async ({ page }) => {
+    for (const [width, height] of [[874, 402], [402, 874]]) {
+      await page.setViewportSize({ width, height });
+      const { screen, box, menu, point } = await page.evaluate(async () => {
+        const { toGameViewport } = await import('./touch.js');
+        const play = document.querySelector('#play-screen');
+        play.hidden = false;
+        play.toggleAttribute('data-widescreen', true);
+        play.style.setProperty('--safe-left', '62px');
+        play.style.setProperty('--safe-right', '48px');
+        play.style.setProperty('--safe-bottom', '21px');
+        const game = document.querySelector('#game');
+        game.toggleAttribute('data-native-landscape', true);
+        const options = document.querySelector('#play-options');
+        options.hidden = false;
+        const box = game.getBoundingClientRect();
+        return { screen: document.querySelector('.game-viewport').getBoundingClientRect().toJSON(),
+          box: box.toJSON(), menu: options.getBoundingClientRect().toJSON(),
+          point: toGameViewport(box.x + box.width / 4, box.y + box.height * 0.9, box, 512, 288) };
+      });
+      assert.ok(Math.abs(box.width - Math.min(screen.width, screen.height * 16 / 9)) < 0.5);
+      assert.ok(Math.abs(box.height * 16 / 9 - box.width) < 0.5);
+      assert.ok(box.left >= 62 && box.right <= width - 48 && box.bottom <= height - 21);
+      assert.ok(menu.width > 0 && menu.height > 0 && (menu.right <= box.left + 0.5 || menu.bottom <= box.top + 0.5));
+      assert.ok(point.inside && Math.abs(point.x - 128) < 0.1 && Math.abs(point.y - 259.2) < 0.1);
+    }
+  }, { landscape: true });
+});
+
 test('suppresses WebKit selection and zoom gestures while preserving game taps', async (t) => {
   await withLauncher(t, async ({ page }) => {
     const input = await page.evaluate(async () => {
@@ -862,7 +892,7 @@ test('automatically retries intro playback and completes when Safari blocks or s
             if (mode === 'decode' && scheme === 'blob') {
               return Promise.reject(new DOMException('Decode failed', 'NotSupportedError'));
             }
-            if (mode === 'blocked' || (mode === 'muted' && !video.muted)) {
+            if (mode === 'blocked' || (mode === 'muted' && !video.muted) || (mode === 'enable' && attempts.length === 1)) {
               return Promise.reject(new DOMException('Playback denied', 'NotAllowedError'));
             }
             return Promise.resolve();
@@ -870,14 +900,17 @@ test('automatically retries intro playback and completes when Safari blocks or s
           return video;
         };
         const completed = [];
+        const stages = [];
+        let resumed = 0;
         const movies = bindIosMovies(objc, {
+          game: mode === 'enable' ? 'infinity-blade-1' : undefined,
           bundleMember: (path) => path,
           has: (path) => path === 'intro.mp4',
           read: () => Uint8Array.of(1, 2, 3),
         }, canvas, (name, _sender, info) => {
           const reason = objc.objects.get(info).values.get('MPMoviePlayerPlaybackDidFinishReasonUserInfoKey');
           completed.push([name, objc.objects.get(reason).number]);
-        });
+        }, (stage) => stages.push(stage), { resume() { resumed++; } });
         try {
           const address = objc.newObject(objc.hostClass('MPMoviePlayerController'));
           const url = objc.newObject(objc.hostClass('NSURL'), { path: 'intro.mp4' });
@@ -886,6 +919,20 @@ test('automatically retries intro playback and completes when Safari blocks or s
           if (mode === 'stalled') watchdog();
           const source = await playback;
           await new Promise(queueMicrotask);
+          if (mode === 'enable') {
+            const sound = root.querySelector('.intro-sound');
+            const skip = root.querySelector('.intro-skip');
+            if (!skip.hidden || sound.hidden || !video.muted) throw new Error('Missing muted fallback');
+            skip.click();
+            if (!movies.playing) throw new Error('Skipped before the first drawable');
+            sound.click();
+            await new Promise(queueMicrotask);
+            if (video.muted || !sound.hidden || resumed !== 1) throw new Error('Tap did not activate both audio paths');
+            await movies.drain(true);
+            if (skip.hidden) throw new Error('Skip unavailable after first frame');
+            skip.click();
+            video.dispatchEvent(new Event('ended'));
+          }
           if (mode === 'stalled') watchdog();
           if (mode === 'decode' || mode === 'muted') {
             video.dispatchEvent(new Event('ended'));
@@ -895,7 +942,7 @@ test('automatically retries intro playback and completes when Safari blocks or s
           const buttons = root.querySelectorAll('button').length;
           await movies.drain();
           await movies.drain();
-          return { attempts, source: source.startsWith('data:') ? source : 'blob', completed,
+          return { ...(mode === 'enable' ? { stages } : {}), attempts, source: source.startsWith('data:') ? source : 'blob', completed,
             failures: movies.failures, hidden, buttons, attached: root.contains(video) };
         } finally {
           document.createElement = create;
@@ -907,6 +954,10 @@ test('automatically retries intro playback and completes when Safari blocks or s
       }, mode);
       const completed = (reason) => [['MPMoviePlayerPlaybackDidFinishNotification', reason]];
       const expected = { hidden: true, buttons: 0, attached: false };
+      assert.deepEqual(await runMovie('enable'), {
+        ...expected, buttons: 2, completed: completed(2), attempts: [['blob', false], ['blob', true], ['blob', false]],
+        stages: ['intro-loading', 'intro-muted', 'intro-unmuted', 'intro-skipped'], source: 'blob', failures: 0,
+      });
       assert.deepEqual(await runMovie('decode'), {
         ...expected, completed: completed(0), attempts: [['blob', false], ['data', false]], source: 'data:video/mp4;base64,AQID', failures: 0,
       });
@@ -1086,6 +1137,56 @@ test('commits per-package saves across browser reloads and keeps them after file
     assert.deepEqual(saves, [[2, 4, 8], null]);
   });
 });
+
+test('publishes only closed Bloodline saves and preserves the previous checkpoint across settings writes',
+  { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
+    await withLauncher(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const [{ openStorage }, { createGuest }, { createObjc }, { bindIosFiles, iosResources }, { decodeFiles }] = await Promise.all([
+          import('./storage.js'), import('./engine/guest.mjs'), import('./engine/objc.mjs'),
+          import('./engine/ios-files.mjs'), import('./engine/save-data.mjs'),
+        ]);
+        const { instance } = await WebAssembly.instantiateStreaming(fetch('./engine/runtime.wasm'));
+        const guest = createGuest(instance.exports, []);
+        const objc = createObjc(guest, {});
+        const slot = (await openStorage()).saveSlot('b'.repeat(64));
+        const actions = [];
+        const resources = iosResources({ game: 'infinity-blade-1', has: () => false }, null, {
+          ...slot, onCheckpoint: (action) => actions.push(action),
+        });
+        const files = bindIosFiles(guest, objc, resources);
+        const path = objc.cString('/Documents/SwordSave.bin');
+        const data = objc.allocate(4);
+        guest.bytes(data, 4).set([1, 2, 3, 4]);
+        const read = async () => Array.from(decodeFiles(await slot.load()).get('SwordSave.bin') ?? []);
+        const call = async (name, ...args) => {
+          const r = await guest.callAsync(files(name), args);
+          if (r.stop !== 'return' || r.value === 0xffffffff) throw new Error(name);
+          return r.value;
+        };
+        try {
+          const first = await call('_open', path, 0x0601);
+          await call('_write', first, data, 2);
+          await call('_close', first);
+          const second = await call('_open', path, 0x0601);
+          await call('_write', second, data + 2, 1);
+          await call('_fsync', second);
+          const partial = await read();
+          await call('_write', second, data + 3, 1);
+          await call('_fsync', second);
+          await call('_close', second);
+          await resources.commit(new Map(resources.documents).set('preferences', Uint8Array.of(5)));
+          const latest = await read();
+          await slot.restorePrevious();
+          return { partial, latest, previous: await read(), actions };
+        } finally {
+          await files.close();
+          guest.close();
+        }
+      });
+      assert.deepEqual(result, { partial: [1, 2], latest: [3, 4], previous: [1, 2], actions: ['saved', 'saved'] });
+    });
+  });
 
 test('keeps a previous valid save after failed writes and recovers a damaged latest save', async (t) => {
   await withLauncher(t, async ({ page }) => {

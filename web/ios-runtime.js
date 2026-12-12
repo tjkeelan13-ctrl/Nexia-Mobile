@@ -65,7 +65,7 @@ export const iosRuntime = {
     const timing = starting ? createFrameTiming() : undefined;
     function suspendFrameTiming() {
       const sample = timing?.suspend();
-      if (sample) onFrameTiming?.({ game, ...sample });
+      if (sample) onFrameTiming?.({ game, ...sample, renderWidth: canvas.width, renderHeight: canvas.height });
     }
     let wakeLock;
     let requestedWakeLock = false;
@@ -160,7 +160,7 @@ export const iosRuntime = {
           onStartup: infinityBlade ? (stage) => {
             if (!starting) return;
             if (stage === 'intro-loading' || stage === 'intro-playing') introActive = true;
-            if (stage === 'intro-ended' || stage === 'intro-unavailable') introActive = false;
+            if (stage === 'intro-ended' || stage === 'intro-skipped' || stage === 'intro-unavailable') introActive = false;
             onStartup?.(stage);
             finishStartup();
           } : undefined,
@@ -177,8 +177,7 @@ export const iosRuntime = {
           input: () => pending.splice(0, 32),
           graphics: {
             canvas,
-            scale: infinityBlade ? 1 : drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
-            multisampling: !infinityBlade,
+            scale: infinityBlade ? 2 : drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
             onFrame(size) {
               if (timing && !introActive && !background && !hostPaused) timing.present(performance.now());
               logicalSize = size;

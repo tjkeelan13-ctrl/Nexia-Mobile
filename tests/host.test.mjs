@@ -16,7 +16,7 @@ import { drawableScale } from '../web/ios-runtime.js';
 import { layoutIosText } from '../probes/browser-cpu/ios-text.mjs';
 import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
 
-test('applies the mobile render options only to the original iPhone graphics section', () => {
+test('caps frame smoothing without overriding the original iPhone graphics profile', () => {
   const integer = value => { const word = Buffer.alloc(4); word.writeInt32LE(value); return word; };
   function field(value, wide = true) {
     return Buffer.concat([integer((wide ? -1 : 1) * (value.length + 1)),
@@ -35,10 +35,9 @@ test('applies the mobile render options only to the original iPhone graphics sec
   for (const wide of [true, false]) {
     const original = settings(wide);
     const copy = Buffer.from(original);
-    const expected = { shadows: '0000', detail: '1', scale: '1.0', cap: '30' };
+    const expected = { cap: '30' };
     const result = mobileGraphicsSettings(original);
     assert.deepEqual(Buffer.from(result.bytes), settings(wide, expected));
-    assert.equal(result.contentScale, 1);
     assert.deepEqual(Buffer.from(mobileGraphicsSettings(settings(wide, { cap: '25' })).bytes),
       settings(wide, { ...expected, cap: '25' }));
     assert.deepEqual(original, copy);
@@ -76,6 +75,7 @@ test('first audio activation skips expired intro sounds and starts music at the 
     createGain: () => ({ gain: {}, connect() {} }),
   };
   const audio = createGameAudio(context, () => failures.push(true), { waitForActivation: true });
+  assert.equal(audio.needsActivation, true);
   const sound = (length) => ({ samples: new Int16Array(length), channels: 1, sampleRate: 4 });
   audio.resume();
   audio.play(sound(10));
@@ -89,11 +89,42 @@ test('first audio activation skips expired intro sounds and starts music at the 
   audio.resume();
   await Promise.resolve();
   assert.deepEqual(starts, [{ duration: 10, offset: 3.5 }]);
+  assert.equal(audio.needsActivation, false);
   assert.deepEqual(failures, []);
 
   audio.play(sound(10));
   await Promise.resolve();
   assert.deepEqual(starts.at(-1), { duration: 2.5, offset: 0 });
+});
+
+test('uses only active game audio for a muted intro and synchronizes after a stall or seek', async () => {
+  const starts = [];
+  let stops = 0, decodes = 0;
+  const context = {
+    state: 'suspended', currentTime: 5, destination: {},
+    async decodeAudioData() { decodes++; return { duration: 66.33, numberOfChannels: 2 }; },
+    createBufferSource() {
+      return { connect() {}, disconnect() {}, start(_, time) { starts.push(time); }, stop() { stops++; } };
+    },
+  };
+  const audio = createGameAudio(context, assert.fail);
+  const movie = new Blob(['intro']);
+  assert.equal(await audio.movieTrack(movie), undefined);
+  context.state = 'running';
+  assert.equal(await audio.movieTrack({ size: 9 * 1024 * 1024 }), undefined);
+  const track = await audio.movieTrack(movie);
+  assert.equal(decodes, 1);
+  assert.equal(track.sync(0, 50), false);
+  assert.ok(track.sync(0, 66.33));
+  context.currentTime = 6;
+  assert.ok(track.sync(1.05, 66.33));
+  assert.ok(track.sync(6, 66.33));
+  track.stop();
+  assert.ok(track.sync(7, 66.33));
+  track.stop();
+  track.stop();
+  assert.deepEqual(starts, [0, 6, 7]);
+  assert.equal(stops, 3);
 });
 
 test('processes queued input before a late iOS game tick and skips the stalled simulation time', async () => {
@@ -202,7 +233,8 @@ test('preserves the SHA-256 package ID using bounded reads', async () => {
 });
 
 test('streams an IPA asset and validates its full decompressed length and checksum', async () => {
-  const content = Buffer.alloc(256 * 1024, 0x6d);
+  const content = Buffer.alloc(256 * 1024 + 3, 0x6d);
+  content.set([0, 254, 1], content.length - 3);
   const root = 'Payload/Cartoon-Wars.app/';
   const name = 'Data/asset.bin';
   const zip = makeZip([

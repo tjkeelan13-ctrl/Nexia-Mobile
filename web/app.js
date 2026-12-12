@@ -1,7 +1,7 @@
 import { createDiagnostics } from './diagnostics.js';
 import { readGameIcon } from './game-icon.js';
 import { fingerprint, gameName, inspectPackage } from './package.js';
-import { isPlayableIpa } from './ios-runtime.js';
+import { iosRuntime, isPlayableIpa } from './ios-runtime.js';
 import { runtimeFor, startRuntime } from './runtime.js';
 import { openStorage } from './storage.js';
 import { bindGameGestures } from './touch.js';
@@ -59,6 +59,7 @@ const startupMessages = {
   'starting-engine': 'Starting the original engine…',
   'intro-loading': 'Preparing the intro…',
   'intro-ended': 'Loading the opening scene…',
+  'intro-skipped': 'Loading the opening scene…',
   'intro-unavailable': 'The intro could not play. Loading the opening scene…',
   'loading-assets': 'Loading the original game files…',
   'startup-timeout': 'The game did not finish starting.',
@@ -147,7 +148,7 @@ function render() {
 }
 
 function retainInstallation() {
-  if (installed) void navigator.storage?.persist?.().catch(() => {});
+  if (installed || active?.metadata.game === 'infinity-blade-1') void navigator.storage?.persist?.().catch(() => {});
 }
 
 function holdGame(packageId) {
@@ -161,10 +162,22 @@ function holdGame(packageId) {
   });
 }
 
+// File hashing can outlast the picker's transient user activation.
+const audioFailed = () => diagnostics.add('audio-failed');
+let pickerAudio;
+function discardPickerAudio() {
+  void pickerAudio?.close().catch(audioFailed);
+  pickerAudio = undefined;
+}
+picker.addEventListener('click', () => {
+  if (!busy && storage) pickerAudio ??= iosRuntime.openAudio(audioFailed);
+});
+picker.addEventListener('cancel', discardPickerAudio);
 picker.addEventListener('change', async () => {
   const file = picker.files[0];
   picker.value = '';
-  if (!file || busy || !storage) return;
+  if (!file || busy || !storage) return discardPickerAudio();
+  pickerAudio?.resume();
   busy = true;
   render();
   element('package-status').textContent = 'Reading game file…';
@@ -193,7 +206,11 @@ picker.addEventListener('change', async () => {
     busy = false;
     render();
   }
-  if (playable && !feedback.textContent && (installed || active?.metadata.game === 'infinity-blade-1')) void startGame();
+  if (playable && !feedback.textContent && (installed || active?.metadata.game === 'infinity-blade-1')) {
+    const audio = pickerAudio;
+    pickerAudio = undefined;
+    void startGame(audio);
+  } else discardPickerAudio();
 });
 
 remove.addEventListener('click', async () => {
@@ -301,9 +318,9 @@ async function leaveGame() {
   render();
 }
 
-async function startGame() {
+async function startGame(preparedAudio) {
   const adapter = runtimeFor(active?.metadata.kind, playable);
-  if (!adapter || busy || gameController) return;
+  if (!adapter || busy || gameController) return preparedAudio?.close().catch(audioFailed);
   if (installed) {
     try { void screen.orientation?.lock?.('landscape').catch(() => {}); } catch {}
   }
@@ -315,6 +332,7 @@ async function startGame() {
   playScreen.hidden = false;
   const startupNotice = element('startup-notice');
   const infinityBlade = active.metadata.game === 'infinity-blade-1';
+  playScreen.toggleAttribute('data-widescreen', infinityBlade);
   element('game-loading').hidden = infinityBlade;
   element('save-warning').hidden = true;
   const fresh = canvas.cloneNode(false);
@@ -339,12 +357,11 @@ async function startGame() {
       renderStartup();
     }, 20000);
   }
-  const audioFailed = () => diagnostics.add('audio-failed');
   const stopped = 'The original engine stopped. Export diagnostics to report the failure.';
   const status = element('engine-status');
   try {
     // Use the launch tap before acquiring the asynchronous Web Lock.
-    gameAudio = adapter.openAudio(audioFailed);
+    gameAudio = preparedAudio ?? adapter.openAudio(audioFailed);
     releaseGame = await holdGame(active.metadata.id);
     if (!releaseGame) {
       failure = 'This game is open in another window.';
@@ -358,8 +375,9 @@ async function startGame() {
       presentAlert,
       presentLink,
       onStartup(stage) {
-        startupStage = stage;
         diagnostics.add(stage === 'startup-timeout' ? stage : `startup-${stage}`);
+        if (stage === 'intro-muted' || stage === 'intro-unmuted' || stage === 'intro-soundtrack') return;
+        startupStage = stage;
         renderStartup();
       },
       onSaveFailed() { element('save-warning').hidden = false; },
@@ -392,7 +410,7 @@ async function startGame() {
     if (failure && !session) status.textContent = failure;
   }
 }
-play.addEventListener('click', startGame);
+play.addEventListener('click', () => void startGame());
 
 function exportDiagnostics(status) {
   const data = diagnostics.export({
@@ -437,17 +455,25 @@ async function showSaves() {
     await session?.flush();
     const state = await storage.saveSlot(id).inspect();
     if (!deviceDialog.open || active?.metadata.id !== id) return;
+    let hasBloodline = false;
     if (state.current) {
-      const { encodeBackup } = await import('./engine/save-data.mjs');
+      const { BLOODLINE_FILE, decodeFiles, encodeBackup } = await import('./engine/save-data.mjs');
       if (!deviceDialog.open) return;
+      const hasProgress = (snapshot) => Boolean(decodeFiles(snapshot.bytes).get(BLOODLINE_FILE)?.length);
+      const bloodline = active.metadata.game === 'infinity-blade-1';
+      hasBloodline = bloodline && hasProgress(state.current);
       backupLink.href = URL.createObjectURL(new Blob([encodeBackup(id, state.current)], { type: 'application/octet-stream' }));
       const name = active.metadata.game === 'cartoon-wars-1' ? 'cartoon-wars' : active.metadata.game;
       backupLink.download = `${name ?? 'cartoon-wars'}.nexiasave`;
       backupLink.hidden = false;
-      restorePrevious.hidden = !state.previous;
+      restorePrevious.hidden = !state.previous || (bloodline && !hasProgress(state.previous));
     }
     if (state.damaged) status.textContent = 'The local save is damaged. Restore a save backup to continue.';
     else if (state.recovered) status.textContent = 'The previous valid save was recovered.';
+    else if (active.metadata.game === 'infinity-blade-1') {
+      status.textContent = hasBloodline ? 'Bloodline saved on this device.' :
+        'No Bloodline checkpoint yet. The game saves progress automatically at checkpoints.';
+    }
     else if (state.current?.savedAt) {
       const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(state.current.savedAt);
       status.textContent = `Last saved ${time}`;
