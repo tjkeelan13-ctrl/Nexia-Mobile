@@ -112,18 +112,8 @@ button:focus-visible, #import-label:has(.file-input:focus-visible) { outline: 2p
   transform: translate(-50%, -50%);
 }
 #game-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none; }
-.intro-control {
-  position: absolute;
-  top: 0.5rem;
-  min-height: 44px;
-  padding-inline: 1rem;
-  font-size: 0.9rem;
-  border: 1px solid #ffffff55;
-  border-radius: 2rem;
-  background: #101216dc;
-}
-.intro-sound { left: 0.5rem; color: #d5eb9b; }
-.intro-skip { right: 0.5rem; }
+.intro-film { cursor: pointer; }
+.intro-film video { pointer-events: none; }
 #startup-notice {
   position: absolute;
   z-index: 3;

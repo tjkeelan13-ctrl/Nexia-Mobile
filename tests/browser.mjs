@@ -854,7 +854,7 @@ test('draws a guest GLES2 shader with both single-sample and multisample renderb
     });
   });
 
-test('automatically retries intro playback and completes when Safari blocks or stalls the movie',
+test('uses intro taps for sound and skip, and recovers from blocked or stalled playback',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE, timeout: 15000 }, async (t) => {
     await withLauncher(t, async ({ page }) => {
       const runMovie = (mode) => page.evaluate(async (mode) => {
@@ -879,6 +879,7 @@ test('automatically retries intro playback and completes when Safari blocks or s
           watchdog = callback;
           return -1;
         };
+        const taps = ['early', 'ready', 'denied', 'audible', 'track'].includes(mode);
         const attempts = [];
         document.createElement = (tag, options) => {
           const node = create(tag, options);
@@ -888,11 +889,12 @@ test('automatically retries intro playback and completes when Safari blocks or s
           video.play = () => {
             const scheme = video.src.split(':')[0];
             attempts.push([scheme, video.muted]);
-            if (attempts.length === 2) replayed(video.src);
+            if (attempts.length === (mode === 'audible' ? 1 : 2)) replayed(video.src);
             if (mode === 'decode' && scheme === 'blob') {
               return Promise.reject(new DOMException('Decode failed', 'NotSupportedError'));
             }
-            if (mode === 'blocked' || (mode === 'muted' && !video.muted) || (mode === 'enable' && attempts.length === 1)) {
+            if (mode === 'blocked' || (['muted', 'denied'].includes(mode) && !video.muted) ||
+                (taps && mode !== 'audible' && attempts.length === 1)) {
               return Promise.reject(new DOMException('Playback denied', 'NotAllowedError'));
             }
             return Promise.resolve();
@@ -903,14 +905,17 @@ test('automatically retries intro playback and completes when Safari blocks or s
         const stages = [];
         let resumed = 0;
         const movies = bindIosMovies(objc, {
-          game: mode === 'enable' ? 'infinity-blade-1' : undefined,
+          game: taps ? 'infinity-blade-1' : undefined,
           bundleMember: (path) => path,
           has: (path) => path === 'intro.mp4',
           read: () => Uint8Array.of(1, 2, 3),
         }, canvas, (name, _sender, info) => {
           const reason = objc.objects.get(info).values.get('MPMoviePlayerPlaybackDidFinishReasonUserInfoKey');
           completed.push([name, objc.objects.get(reason).number]);
-        }, (stage) => stages.push(stage), { resume() { resumed++; } });
+        }, (stage) => stages.push(stage), {
+          resume() { resumed++; },
+          movieTrack: mode === 'track' ? async () => ({ sync: () => true, stop() {} }) : undefined,
+        });
         try {
           const address = objc.newObject(objc.hostClass('MPMoviePlayerController'));
           const url = objc.newObject(objc.hostClass('NSURL'), { path: 'intro.mp4' });
@@ -919,18 +924,28 @@ test('automatically retries intro playback and completes when Safari blocks or s
           if (mode === 'stalled') watchdog();
           const source = await playback;
           await new Promise(queueMicrotask);
-          if (mode === 'enable') {
-            const sound = root.querySelector('.intro-sound');
-            const skip = root.querySelector('.intro-skip');
-            if (!skip.hidden || sound.hidden || !video.muted) throw new Error('Missing muted fallback');
-            skip.click();
-            if (!movies.playing) throw new Error('Skipped before the first drawable');
-            sound.click();
-            await new Promise(queueMicrotask);
-            if (video.muted || !sound.hidden || resumed !== 1) throw new Error('Tap did not activate both audio paths');
-            await movies.drain(true);
-            if (skip.hidden) throw new Error('Skip unavailable after first frame');
-            skip.click();
+          if (taps) {
+            const film = root.querySelector('.intro-film');
+            if (!film || video.controls || root.querySelector('button')) throw new Error('Unexpected movie controls');
+            if (mode !== 'early') await movies.drain(true);
+            if (mode !== 'audible' && mode !== 'track') {
+              if (!video.muted) throw new Error('Missing muted fallback');
+              film.click();
+              await new Promise((resolve) => setTimer(resolve, 0));
+              if (video.muted !== (mode === 'denied') || resumed !== 1 || !movies.playing) {
+                throw new Error('First tap must activate sound without skipping');
+              }
+            }
+            if (mode === 'early') {
+              film.click();
+              if (!movies.playing) throw new Error('Skipped before the first drawable');
+              await movies.drain(true);
+            }
+            if (!movies.playing || film.getAttribute('aria-label') !== 'Continue to game') {
+              throw new Error('Expected movie to stay on screen until a fresh tap');
+            }
+            film.click();
+            film.click();
             video.dispatchEvent(new Event('ended'));
           }
           if (mode === 'stalled') watchdog();
@@ -942,7 +957,7 @@ test('automatically retries intro playback and completes when Safari blocks or s
           const buttons = root.querySelectorAll('button').length;
           await movies.drain();
           await movies.drain();
-          return { ...(mode === 'enable' ? { stages } : {}), attempts, source: source.startsWith('data:') ? source : 'blob', completed,
+          return { ...(taps ? { stages } : {}), attempts, source: source.startsWith('data:') ? source : 'blob', completed,
             failures: movies.failures, hidden, buttons, attached: root.contains(video) };
         } finally {
           document.createElement = create;
@@ -954,9 +969,22 @@ test('automatically retries intro playback and completes when Safari blocks or s
       }, mode);
       const completed = (reason) => [['MPMoviePlayerPlaybackDidFinishNotification', reason]];
       const expected = { hidden: true, buttons: 0, attached: false };
-      assert.deepEqual(await runMovie('enable'), {
-        ...expected, buttons: 2, completed: completed(2), attempts: [['blob', false], ['blob', true], ['blob', false]],
-        stages: ['intro-loading', 'intro-muted', 'intro-unmuted', 'intro-skipped'], source: 'blob', failures: 0,
+      const skipped = { ...expected, completed: completed(2), source: 'blob', failures: 0 };
+      for (const mode of ['early', 'ready']) {
+        assert.deepEqual(await runMovie(mode), {
+          ...skipped, attempts: [['blob', false], ['blob', true], ['blob', false]],
+          stages: ['intro-loading', 'intro-muted', 'intro-unmuted', 'intro-skipped'],
+        });
+      }
+      assert.deepEqual(await runMovie('audible'), {
+        ...skipped, attempts: [['blob', false]], stages: ['intro-loading', 'intro-skipped'],
+      });
+      assert.deepEqual(await runMovie('track'), {
+        ...skipped, attempts: [['blob', false], ['blob', true]], stages: ['intro-loading', 'intro-skipped'],
+      });
+      assert.deepEqual(await runMovie('denied'), {
+        ...skipped, attempts: [['blob', false], ['blob', true], ['blob', false], ['blob', true]],
+        stages: ['intro-loading', 'intro-muted', 'intro-muted', 'intro-skipped'],
       });
       assert.deepEqual(await runMovie('decode'), {
         ...expected, completed: completed(0), attempts: [['blob', false], ['data', false]], source: 'data:video/mp4;base64,AQID', failures: 0,

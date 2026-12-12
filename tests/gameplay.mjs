@@ -173,10 +173,13 @@ test('starts the original Infinity Blade I encounter automatically after offline
       await page.waitForFunction(() => document.querySelector('#game-title').textContent === 'Infinity Blade I' ||
         document.querySelector('#import-error').textContent, undefined, { timeout: 60000 });
       assert.equal(await page.locator('#import-error').textContent(), '');
+      const movie = page.locator('.intro-film');
+      await movie.waitFor({ timeout: 120000 });
+      await page.waitForFunction(() => document.querySelector('.intro-film video')?.currentTime > 0.5);
+      assert.equal(await movie.locator('button, video[controls]').count(), 0);
+      if (await movie.getAttribute('aria-label') === 'Turn on intro sound') await movie.tap();
       await page.locator('#game[data-native-landscape]').waitFor({ timeout: 420000 });
       assert.deepEqual(await page.locator('#game').evaluate((node) => [node.width, node.height]), [768, 432]);
-      const sound = page.getByRole('button', { name: 'Enable sound' });
-      if (await sound.isVisible()) await sound.tap();
       // Unreal can prepare its drawable while the original intro is still on screen.
       await page.waitForFunction(() => window.originalIntroDuration > 0, undefined, { timeout: 100000 });
       const movieSeconds = await page.evaluate(() => window.originalIntroDuration);
@@ -190,6 +193,7 @@ test('starts the original Infinity Blade I encounter automatically after offline
       await page.locator('#play-options').waitFor({ timeout: 30000 });
       await page.waitForFunction(() => window.originalSceneVisible, undefined, { timeout: 180000, polling: 500 });
       await start.waitFor({ state: 'hidden', timeout: 30000 });
+      assert.equal(await movie.count(), 0);
       assert.equal(await page.getByRole('button', { name: 'Play intro video' }).count(), 0);
       assert.equal(await page.locator('#play-screen').isVisible(), true);
       assert.equal(await page.locator('#engine-status').textContent(), 'Original engine running.');
