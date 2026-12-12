@@ -171,6 +171,8 @@ test('starts the original Infinity Blade I encounter automatically after offline
         document.querySelector('#import-error').textContent, undefined, { timeout: 60000 });
       assert.equal(await page.locator('#import-error').textContent(), '');
       await page.locator('#game[data-native-landscape]').waitFor({ timeout: 420000 });
+      // Unreal can prepare its drawable while the original intro is still on screen.
+      await page.waitForFunction(() => window.originalIntroDuration > 0, undefined, { timeout: 100000 });
       const movieSeconds = await page.evaluate(() => window.originalIntroDuration);
       assert.ok(movieSeconds >= 66 && movieSeconds < 67, `Unexpected intro playback time ${movieSeconds}`);
       const start = page.locator('.game-surface canvas[aria-hidden=true]');

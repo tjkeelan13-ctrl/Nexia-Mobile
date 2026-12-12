@@ -64,6 +64,13 @@ enum NativeService {
     Lower,
     DivideSigned,
     DivideUnsigned,
+    MutexLock,
+    MutexUnlock,
+    SinFloat,
+    CosFloat,
+    Atan2Float,
+    RoundFloat,
+    FloorFloat,
 }
 
 struct Region {
@@ -73,6 +80,12 @@ struct Region {
 }
 
 impl Region {
+    #[inline]
+    fn fixed<const N: usize>(&self, address: u32) -> Option<&[u8; N]> {
+        let offset = address.wrapping_sub(self.start) as usize;
+        self.bytes.get(offset..)?.get(..N)?.try_into().ok()
+    }
+
     fn range(&self, address: u32, count: u32) -> Option<Range<usize>> {
         let start = address.checked_sub(self.start)? as usize;
         let end = start.checked_add(count as usize)?;
@@ -84,8 +97,9 @@ impl Region {
 struct GuestProbe {
     regions: Vec<Region>,
     code_region: Cell<usize>,
-    read_region: Cell<usize>,
-    write_region: Cell<usize>,
+    // Direct-mapped data translations avoid a binary search when a loop alternates
+    // between its stack, heap and globals. The bounds are checked on every hit.
+    data_regions: [Cell<usize>; 32],
     mapped_bytes: usize,
     memory_limit: usize,
     texture_pixels: Vec<u32>,
@@ -97,6 +111,8 @@ struct GuestProbe {
     thread: u32,
     threads: BTreeMap<u32, (GuestFrame, Vec<GuestFrame>)>,
     native_services: Vec<Option<NativeService>>,
+    // Only uncontended, single-depth POSIX locks enter this table. Zero means unlocked.
+    fast_mutexes: BTreeMap<u32, u32>,
 }
 
 struct GuestFrame {
@@ -138,10 +154,32 @@ impl GuestProbe {
         Some((index, range))
     }
 
+    #[inline]
+    fn data_slot(&self, address: u32) -> &Cell<usize> {
+        let page = address >> 12;
+        &self.data_regions[((page ^ (page >> 8)) & 31) as usize]
+    }
+
+    #[inline]
+    fn data_range(&self, address: u32, count: u32) -> Option<(usize, Range<usize>)> {
+        self.mapped_range(self.data_slot(address), address, count)
+    }
+
+    #[inline]
+    fn fixed_read<const N: usize>(&self, slot: &Cell<usize>, address: u32) -> Option<&[u8; N]> {
+        if let Some(bytes) = self.regions.get(slot.get()).and_then(|r| r.fixed(address)) {
+            return Some(bytes);
+        }
+        let index = self.regions.partition_point(|region| region.start <= address).checked_sub(1)?;
+        let bytes = self.regions[index].fixed(address)?;
+        slot.set(index);
+        Some(bytes)
+    }
+
     fn copy(&mut self, dest: u32, source: u32, count: u32) -> Option<()> {
         if count == 0 { return Some(()); }
-        let (from, source_range) = self.mapped_range(&self.read_region, source, count)?;
-        let (to, dest_range) = self.mapped_range(&self.write_region, dest, count)?;
+        let (from, source_range) = self.data_range(source, count)?;
+        let (to, dest_range) = self.data_range(dest, count)?;
         if !self.regions[to].writable { return None; }
 
         match to.cmp(&from) {
@@ -180,6 +218,21 @@ impl GuestProbe {
             NativeService::Upper | NativeService::Lower => a,
             NativeService::DivideSigned => (a as i32).checked_div(b as i32)? as u32,
             NativeService::DivideUnsigned => a.checked_div(b)?,
+            NativeService::MutexLock | NativeService::MutexUnlock => {
+                let owner = self.thread + 1;
+                let lock = self.fast_mutexes.get_mut(&a)?;
+                match service {
+                    NativeService::MutexLock if *lock == 0 => *lock = owner,
+                    NativeService::MutexUnlock if *lock == owner => *lock = 0,
+                    _ => return None,
+                }
+                0
+            }
+            NativeService::SinFloat => (f64::from(f32::from_bits(a)).sin() as f32).to_bits(),
+            NativeService::CosFloat => (f64::from(f32::from_bits(a)).cos() as f32).to_bits(),
+            NativeService::Atan2Float => (f64::from(f32::from_bits(a)).atan2(f64::from(f32::from_bits(b))) as f32).to_bits(),
+            NativeService::RoundFloat => f32::from_bits(a).round().to_bits(),
+            NativeService::FloorFloat => f32::from_bits(a).floor().to_bits(),
         })
     }
 }
@@ -196,14 +249,32 @@ impl GuestMem for GuestProbe {
     }
 
     #[inline]
+    fn code_word(&self, address: u32) -> Option<&[u8; 4]> {
+        self.fixed_read(&self.code_region, address)
+    }
+
+    #[inline]
+    fn data_bytes<const N: usize>(&self, address: u32) -> Option<&[u8; N]> {
+        self.fixed_read(self.data_slot(address), address)
+    }
+
+    #[inline]
+    fn data_bytes_mut<const N: usize>(&mut self, address: u32) -> Option<&mut [u8; N]> {
+        let (index, range) = self.data_range(address, N as u32)?;
+        let region = &mut self.regions[index];
+        if !region.writable { return None; }
+        region.bytes.get_mut(range)?.try_into().ok()
+    }
+
+    #[inline]
     fn get_bytes_fallible(&self, address: ConstVoidPtr, count: u32) -> Option<&[u8]> {
-        let (index, range) = self.mapped_range(&self.read_region, address.to_bits(), count)?;
+        let (index, range) = self.data_range(address.to_bits(), count)?;
         self.regions[index].bytes.get(range)
     }
 
     #[inline]
     fn get_bytes_fallible_mut(&mut self, address: ConstVoidPtr, count: u32) -> Option<&mut [u8]> {
-        let (index, range) = self.mapped_range(&self.write_region, address.to_bits(), count)?;
+        let (index, range) = self.data_range(address.to_bits(), count)?;
         let region = &mut self.regions[index];
         if !region.writable { return None; }
         region.bytes.get_mut(range)
@@ -348,6 +419,12 @@ pub extern "C" fn get_guest_register(index: usize) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn guest_register_file() -> *mut u32 {
+    // Host calls run between CPU slices. Thread switches copy the active registers into this array.
+    GUEST.with_borrow_mut(|guest| guest.registers.as_mut_ptr())
+}
+
+#[no_mangle]
 pub extern "C" fn get_supervisor_call() -> u32 {
     GUEST.with_borrow(|guest| guest.supervisor_call)
 }
@@ -380,6 +457,13 @@ pub extern "C" fn register_native_service(thunk: u32, service: u32) {
         4 => NativeService::Lower,
         5 => NativeService::DivideSigned,
         6 => NativeService::DivideUnsigned,
+        7 => NativeService::MutexLock,
+        8 => NativeService::MutexUnlock,
+        9 => NativeService::SinFloat,
+        10 => NativeService::CosFloat,
+        11 => NativeService::Atan2Float,
+        12 => NativeService::RoundFloat,
+        13 => NativeService::FloorFloat,
         _ => return,
     };
     GUEST.with_borrow_mut(|guest| {
@@ -388,6 +472,16 @@ pub extern "C" fn register_native_service(thunk: u32, service: u32) {
         }
         guest.native_services[number] = Some(service);
     });
+}
+
+#[no_mangle]
+pub extern "C" fn register_unlocked_mutex(address: u32) {
+    GUEST.with_borrow_mut(|guest| { guest.fast_mutexes.insert(address, 0); });
+}
+
+#[no_mangle]
+pub extern "C" fn take_mutex_owner(address: u32) -> u32 {
+    GUEST.with_borrow_mut(|guest| guest.fast_mutexes.remove(&address).unwrap_or(0))
 }
 
 #[no_mangle]

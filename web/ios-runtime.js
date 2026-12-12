@@ -1,5 +1,6 @@
 import { openIosBundle } from './package.js';
 import { createGameAudio } from './game-audio.js';
+import { createFrameTiming } from './diagnostics.js';
 
 const playableBuilds = {
   'cartoon-wars-1': { id: 'Cartoon-Wars', build: '1.1.4' },
@@ -37,7 +38,7 @@ export const iosRuntime = {
       audioFailed();
     }
   },
-  async start({ canvas, packageFile, game, saves, presentAlert, presentLink, onStartup, onStop, onEnd, gameAudio, audioFailed, signal }) {
+  async start({ canvas, packageFile, game, saves, presentAlert, presentLink, onStartup, onStop, onEnd, onFrameTiming, gameAudio, audioFailed, signal }) {
     canvas.removeAttribute('data-native-landscape');
     const stop = new AbortController();
     const closeFromHost = () => stop.abort();
@@ -54,6 +55,18 @@ export const iosRuntime = {
     let logicalSize;
     let idleTimerDisabled = false;
     let starting = game === 'infinity-blade-1';
+    let introActive = false;
+    function finishStartup() {
+      if (!starting || !ready || introActive) return;
+      starting = false;
+      onStartup?.('first-frame');
+      void updateWakeLock();
+    }
+    const timing = starting ? createFrameTiming() : undefined;
+    function suspendFrameTiming() {
+      const sample = timing?.suspend();
+      if (sample) onFrameTiming?.({ game, ...sample });
+    }
     let wakeLock;
     let requestedWakeLock = false;
     const shouldKeepScreenAwake = () => (starting || idleTimerDisabled) && !background && !hostPaused && !stop.signal.aborted;
@@ -85,6 +98,7 @@ export const iosRuntime = {
       if (background !== hidden) {
         background = hidden;
         pendingVisibility = hidden;
+        if (hidden) suspendFrameTiming();
       }
       if (hidden) void saves.flush();
       updateAudio();
@@ -143,7 +157,13 @@ export const iosRuntime = {
         const report = await runIosBundle(wasm.instance.exports, bundle, {
           saves, audio: gameAudio, signal: stop.signal, paused: () => background || hostPaused,
           autoStartSplash: infinityBlade,
-          onStartup: infinityBlade ? (stage) => { if (starting) onStartup?.(stage); } : undefined,
+          onStartup: infinityBlade ? (stage) => {
+            if (!starting) return;
+            if (stage === 'intro-loading' || stage === 'intro-playing') introActive = true;
+            if (stage === 'intro-ended' || stage === 'intro-unavailable') introActive = false;
+            onStartup?.(stage);
+            finishStartup();
+          } : undefined,
           visibility() {
             const next = pendingVisibility;
             pendingVisibility = undefined;
@@ -158,16 +178,14 @@ export const iosRuntime = {
           graphics: {
             canvas,
             scale: infinityBlade ? 1 : drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
+            multisampling: !infinityBlade,
             onFrame(size) {
+              if (timing && !introActive && !background && !hostPaused) timing.present(performance.now());
               logicalSize = size;
               if (ready) return;
               canvas.toggleAttribute('data-native-landscape', size.width > size.height);
               ready = true;
-              if (starting) {
-                starting = false;
-                onStartup?.('first-frame');
-                void updateWakeLock();
-              }
+              finishStartup();
               resolveFrame();
             },
           },
@@ -184,6 +202,7 @@ export const iosRuntime = {
           rejectFrame(new Error('Original game stopped'));
         }
       } finally {
+        suspendFrameTiming();
         stop.abort();
         signal?.removeEventListener('abort', closeFromHost);
         await gameAudio?.close().catch(audioFailed);
@@ -205,6 +224,7 @@ export const iosRuntime = {
       rotation: logicalSize.width > logicalSize.height ? undefined : 'left',
       dimensions: () => logicalSize,
       pause(paused) {
+        if (paused) suspendFrameTiming();
         hostPaused = paused;
         updateAudio();
         void updateWakeLock();

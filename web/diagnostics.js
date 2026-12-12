@@ -3,7 +3,7 @@ const EVENTS = new Set([
   'host-opened', 'storage-unavailable', 'package-imported', 'archive-size', 'invalid-archive',
   'missing-zip-directory', 'truncated-ios-executable', 'unsupported-package', 'unsupported-engine', 'encrypted-ios-executable',
   'package-store-failed', 'package-removed', 'offline-ready', 'offline-unavailable',
-  'engine-unavailable', 'engine-started', 'engine-failed', 'engine-session-ended', 'save-failed', 'save-restored', 'audio-failed',
+  'engine-unavailable', 'engine-started', 'engine-failed', 'engine-session-ended', 'game-frame-timing', 'save-failed', 'save-restored', 'audio-failed',
   'startup-reading-executable', 'startup-starting-engine', 'startup-loading-assets', 'startup-intro-loading',
   'startup-intro-playing', 'startup-intro-ended', 'startup-intro-unavailable', 'startup-first-frame', 'startup-timeout',
   'engine-ios-uikit', 'engine-ios-nib', 'engine-ios-graphics', 'engine-ios-frame', 'engine-ios-stopped', 'engine-android-jni-ready',
@@ -30,8 +30,49 @@ const WORDS = ['pc', 'link', 'instruction', 'graphicsError', 'graphicsParameter'
   'relocations', 'bindings', 'dependencies', 'initializers', 'completed', 'jniVersion', 'allocationBytes', 'objcHeapBytes',
   'objcLiveObjects', 'guestThread', 'videoFailures', 'mappedBytes', 'mappedLimit', 'mappings'];
 
+const WINDOW_INTERVALS = 300;
+const TIMING_METRICS = ['durationMs', 'averageFps', 'medianFrameMs', 'p95FrameMs'];
+
+export function createFrameTiming() {
+  const intervals = new Float64Array(WINDOW_INTERVALS);
+  let previous;
+  let index = 0;
+  let count = 0;
+  let changed = false;
+  return {
+    present(now) {
+      if (previous !== undefined && now >= previous) {
+        intervals[index] = now - previous;
+        index = (index + 1) % intervals.length;
+        count = Math.min(count + 1, intervals.length);
+        changed = true;
+      }
+      previous = now;
+    },
+    suspend() {
+      previous = undefined;
+      if (!changed) return;
+      changed = false;
+      const sorted = intervals.slice(0, count).sort();
+      const duration = sorted.reduce((sum, interval) => sum + interval, 0);
+      if (!duration) return;
+      const tenths = (n) => Math.round(n * 10) / 10;
+      return { intervals: count, durationMs: tenths(duration), averageFps: tenths(1000 * count / duration),
+        medianFrameMs: tenths(sorted[Math.ceil(count * 0.5) - 1]), p95FrameMs: tenths(sorted[Math.ceil(count * 0.95) - 1]) };
+    },
+  };
+}
+
 function eventRecord(code, at, input, build) {
   const entry = { code, at };
+  if (code === 'game-frame-timing') {
+    if (input?.game !== 'infinity-blade-1' || !Number.isInteger(input.intervals) || input.intervals < 1 ||
+        input.intervals > WINDOW_INTERVALS || !TIMING_METRICS.every((key) => Number.isFinite(input[key]) && input[key] >= 0)) return entry;
+    const timing = { game: input.game, intervals: input.intervals };
+    if (typeof build === 'string' && /^[a-f0-9]{12}$/.test(build)) timing.build = build;
+    for (const key of TIMING_METRICS) timing[key] = input[key];
+    return { ...entry, timing };
+  }
   if (!ENGINE_EVENTS.has(code) || !input || !STOPS.has(input.stop) || !PHASES.has(input.phase)) return entry;
   const engine = { phase: input.phase, stop: input.stop };
   if (typeof build === 'string' && /^[a-f0-9]{12}$/.test(build)) engine.build = build;
@@ -50,7 +91,10 @@ function eventRecord(code, at, input, build) {
 
 export function createDiagnostics(history = [], persist = async () => {}, build) {
   const events = history.filter((entry) => EVENTS.has(entry?.code) && Number.isFinite(entry.at))
-    .slice(-LIMIT).map(({ code, at, engine }) => eventRecord(code, at, engine, engine?.build));
+    .slice(-LIMIT).map(({ code, at, engine, timing }) => {
+      const details = code === 'game-frame-timing' ? timing : engine;
+      return eventRecord(code, at, details, details?.build);
+    });
   let writes = Promise.resolve();
   return {
     add(code, engine) {

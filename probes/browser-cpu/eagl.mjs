@@ -49,7 +49,7 @@ function upgradeGles2Shader(source, fragment) {
   return '#version 300 es\n' + prefix + '\n' + declarations + upgraded.slice(prefix.length);
 }
 
-export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {}) {
+export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, multisampling = true } = {}) {
   let current = 0;
   const contexts = new Map();
   let frames = 0;
@@ -514,12 +514,16 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {
     },
     _glRenderbufferStorageMultisampleAPPLE([target, samples, internal, width], stack) {
       const { gl, objects, bindings } = getContext();
-      if (typeof gl.renderbufferStorageMultisample !== 'function') throw failure('WebGL multisample renderbuffer');
       const height = guest.readWord(stack);
-      const available = gl.getInternalformatParameter(target, internal, gl.SAMPLES);
-      const count = Math.max(0, ...Array.from(available ?? []).filter((value) => value <= samples));
-      if (samples && !count) throw failure('WebGL multisample count');
-      gl.renderbufferStorageMultisample(target, count, internal, width, height);
+      if (multisampling) {
+        if (typeof gl.renderbufferStorageMultisample !== 'function') throw failure('WebGL multisample renderbuffer');
+        const available = gl.getInternalformatParameter(target, internal, gl.SAMPLES);
+        const count = Math.max(0, ...Array.from(available ?? []).filter((value) => value <= samples));
+        if (samples && !count) throw failure('WebGL multisample count');
+        gl.renderbufferStorageMultisample(target, count, internal, width, height);
+      } else {
+        gl.renderbufferStorage(target, internal, width, height);
+      }
       checkError(gl, 'WebGL multisample storage');
       const buffer = objects.get(bindings.get(gl.RENDERBUFFER));
       if (buffer) Object.assign(buffer, { hostWidth: width, hostHeight: height });
@@ -543,6 +547,10 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1 } = {
     },
     _glGetIntegerv([property, dest]) {
       const { gl, bindings, fixed, viewport } = getContext();
+      if (!multisampling && property === gl.MAX_SAMPLES) {
+        guest.writeWord(dest, 0);
+        return;
+      }
       if (property === 0x8df9) { // GL_NUM_SHADER_BINARY_FORMATS. The bridge compiles shader source.
         guest.writeWord(dest, 0);
         return;

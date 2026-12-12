@@ -94,8 +94,9 @@ export function bindIosTouches(guest, objc, pixelsPerPoint = 1) {
         if (enabled.stop !== 'return') return enabled;
         if (!enabled.value) return undefined;
       }
+      const scale = typeof pixelsPerPoint === 'function' ? pixelsPerPoint() : pixelsPerPoint;
       touch = objc.newObject(objc.hostClass('UITouch'), {
-        target: objc.retain(target), pixelsPerPoint: overlayTarget ? 1 : pixelsPerPoint,
+        target: objc.retain(target), pixelsPerPoint: overlayTarget ? 1 : scale,
         dispose: () => objc.release(target),
       });
       active.set(id, touch);

@@ -11,8 +11,12 @@ export function bindIosCxx(guest, allocate, release, staticAllocate) {
   let streamUsers = 0;
 
   function cLength(pointer) {
-    for (let length = 0; length < MAX_STRING; length++) {
-      if (!guest.bytes(pointer + length, 1)[0]) return length;
+    let length = 0;
+    while (length < MAX_STRING) {
+      const bytes = guest.span(pointer + length, MAX_STRING - length);
+      const end = bytes.indexOf(0);
+      if (end >= 0) return length + end;
+      length += bytes.length;
     }
     throw new MissingGuestService('Guest C string length');
   }

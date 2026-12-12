@@ -1,3 +1,4 @@
+import { MAX_SETTINGS_BYTES, mobileGraphicsSettings } from './infinity-blade-settings.mjs';
 import { doubleResult, int64Result, MissingGuestService } from './guest.mjs';
 import { floatFromWord, wordFromFloat } from './ios-text.mjs';
 import { decodeFiles, encodeFiles, FILE_LIMIT, member, SAVE_LIMIT } from './save-data.mjs';
@@ -20,8 +21,22 @@ const OPEN_EXCLUSIVE = 0x0800;
 const fileNameDecoder = new TextDecoder('utf-8', { fatal: true });
 export function iosResources(bundle, saveData = null, saves, info = {}) {
   const bundlePath = bundle?.applicationPath ?? BUNDLE;
+  let contentScale = 2;
+  const isRenderConfig = name => bundle?.game === 'infinity-blade-1' &&
+    /(?:^|\/)Coalesced_[A-Z]{3}(?:_full)?\.bin$/i.test(name) &&
+    bundle.stat?.(name)?.size <= MAX_SETTINGS_BYTES;
+  function read(name) {
+    const bytes = bundle.read(name, 0);
+    if (!isRenderConfig(name)) return bytes;
+    return bytes.then(original => {
+      const settings = mobileGraphicsSettings(original);
+      if (settings.contentScale !== undefined) contentScale = settings.contentScale;
+      return settings.bytes;
+    });
+  }
   return {
     game: bundle?.game,
+    get contentScale() { return contentScale; },
     info,
     bundlePath,
     executablePath: bundle && `${bundlePath}/${bundle.executable}`,
@@ -31,8 +46,8 @@ export function iosResources(bundle, saveData = null, saves, info = {}) {
     has: (name) => Boolean(name && bundle?.has(name)),
     stat: (name) => name && bundle?.stat?.(name),
     list: (name) => bundle?.list?.(name) ?? [],
-    read: (name) => bundle.read(name, 0),
-    stream: (name) => bundle.stream(name),
+    read,
+    stream: async (name) => isRenderConfig(name) ? new Blob([await read(name)]).stream() : bundle.stream(name),
     documents: decodeFiles(saveData),
     commit: saves ? (files) => saves.commit(encodeFiles(files)) : undefined,
   };

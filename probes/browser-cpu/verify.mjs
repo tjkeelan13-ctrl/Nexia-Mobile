@@ -15,6 +15,98 @@ assert.equal(instance.exports.probe_thumb(), 42);
 console.log('ARM and Thumb arithmetic and supervisor-call handling passed in WebAssembly.');
 
 {
+  const wasm = instance.exports;
+  const start = 0x4000;
+  function runLoop(value, budget, steps, aliased = false) {
+    wasm.reset_guest();
+    const pointer = wasm.reserve_guest_region(start, 12, false);
+    // ADDS r4,#3; LSLS r6,r6,#1; CMP.W r6,#-1; BGT loop; SVC #7
+    const code = new Uint16Array(wasm.memory.buffer, pointer, 6);
+    code.set([aliased ? 0x3603 : 0x3403, 0x0076, 0xf1b6, 0x3fff, 0xdcfa, 0xdf07]);
+    wasm.set_guest_register(15, start);
+    wasm.set_guest_register(4, 0xfffffffe);
+    wasm.set_guest_register(6, value);
+    let flags = 0x30;
+    let stop = 0;
+    for (let n = 0; n < budget && stop === 0; n += steps) {
+      stop = wasm.probe_guest(flags, Math.min(steps, budget - n));
+      flags = wasm.get_guest_cpsr();
+    }
+    return [stop, flags, ...Array.from({ length: 16 }, (_, i) => wasm.get_guest_register(i))];
+  }
+  for (const value of [0, 1, 0x1234, 0x40000000, 0x80000000, 0xc0000001, 0xffffffff]) {
+    for (const budget of [1, 5, 8, 9, 25, 101, 132]) {
+      assert.deepEqual(runLoop(value, budget, budget), runLoop(value, budget, 1));
+    }
+  }
+  assert.deepEqual(runLoop(7, 100, 100, true), runLoop(7, 100, 1, true));
+
+  wasm.reset_guest();
+  let pointer = wasm.reserve_guest_region(start, 2, false);
+  new DataView(wasm.memory.buffer).setUint16(pointer, 0x2031, true); // MOVS r0,#49
+  wasm.set_guest_register(15, start);
+  assert.equal(wasm.probe_guest(0x30, 1), 0);
+  assert.equal(wasm.get_guest_register(0), 49);
+  new DataView(wasm.memory.buffer).setUint16(pointer, 0xf240, true); // MOVW crossing mappings
+  const next = wasm.reserve_guest_region(start + 2, 2, true);
+  new DataView(wasm.memory.buffer).setUint16(next, 0x002a, true);
+  wasm.set_guest_register(15, start);
+  assert.equal(wasm.probe_guest(0x30, 1), 0);
+  assert.equal(wasm.get_guest_register(0), 42);
+  assert.equal(wasm.release_guest_region(start, 2), 1);
+  wasm.set_guest_register(15, start);
+  assert.equal(wasm.probe_guest(0x30, 1), 2);
+  pointer = wasm.reserve_guest_region(start, 2, true);
+  new DataView(wasm.memory.buffer).setUint16(pointer, 0x2013, true);
+  wasm.set_guest_register(15, start);
+  assert.equal(wasm.probe_guest(0x30, 1), 0);
+  assert.equal(wasm.get_guest_register(0), 19);
+  wasm.reset_guest();
+}
+
+// Exercise register-list transfers on one mapping, adjacent mappings, and a faulting tail.
+{
+  const wasm = instance.exports;
+  const code = 0x4000, data = 0x8000;
+  function transfer(instruction, values, regions) {
+    wasm.reset_guest();
+    const program = wasm.reserve_guest_region(code, 4, false);
+    new Uint16Array(wasm.memory.buffer, program, instruction.length).set(instruction);
+    const spans = [];
+    let address = data;
+    for (const [words, writable] of regions) {
+      const pointer = wasm.reserve_guest_region(address, words.length * 4, writable);
+      new Uint32Array(wasm.memory.buffer, pointer, words.length).set(words);
+      spans.push([pointer, words.length]);
+      address += words.length * 4;
+    }
+    for (const [reg, value] of values) wasm.set_guest_register(reg, value);
+    wasm.set_guest_register(15, code);
+    const stop = wasm.probe_guest(0x30, 1);
+    const word = i => wasm.get_guest_register(i) >>> 0;
+    return { stop, word, flags: wasm.get_guest_cpsr(),
+      data: spans.flatMap(([p, n]) => [...new Uint32Array(wasm.memory.buffer, p, n)]) };
+  }
+  for (const split of [false, true]) {
+    const parts = values => split ? [[values.slice(0, 1), true], [values.slice(1), true]] : [[values, true]];
+    let t = transfer([0xb50a], [[13, data + 12], [1, 9], [3, 12], [14, 43]], parts([0, 0, 0]));
+    assert.deepEqual([t.stop, t.word(13), ...t.data], [0, data, 9, 12, 43]);
+    t = transfer([0xbd0a], [[13, data]], parts([11, 7, 0x4541]));
+    assert.deepEqual([t.stop, t.word(1), t.word(3), t.word(13), t.word(15), t.flags & 32],
+      [0, 11, 7, data + 12, 0x4540, 32]);
+    t = transfer([0xe8b0, 0x800a], [[0, data]], parts([31, 78, 0x4540]));
+    assert.deepEqual([t.stop, t.word(0), t.word(1), t.word(3), t.word(15), t.flags & 32],
+      [0, data + 12, 31, 78, 0x4540, 0]);
+    t = transfer([0xc803], [[0, data]], parts([77, 88]));
+    assert.deepEqual([t.stop, t.word(0), t.word(1)], [0, 77, 88]);
+  }
+  let t = transfer([0xb50a], [[13, data + 12], [1, 9], [3, 12], [14, 43]], [[[0], true], [[0, 0], false]]);
+  assert.deepEqual([t.stop, t.word(13), t.word(15), ...t.data], [2, data, code + 2, 9, 0, 0]);
+  t = transfer([0xe8b0, 0x800a], [[0, data], [3, 71]], [[[8], true]]);
+  assert.deepEqual([t.stop, t.word(0), t.word(1), t.word(3), t.word(15)], [2, data, 8, 71, code + 4]);
+}
+
+{
   const guest = createGuest(instance.exports, []);
   const resolve = bindIosNative(guest);
   const call = (service, ...args) => {
@@ -36,8 +128,34 @@ console.log('ARM and Thumb arithmetic and supervisor-call handling passed in Web
   assert.equal(call('___divsi3', 0x80000000, -1), 0x80000000);
   assert.equal(call('___udivsi3', 9, 2), 4);
   assert.equal(call('___udivsi3', 9, 0), 0);
+  const float = new Float32Array(1);
+  const bits = new Uint32Array(float.buffer);
+  const word = value => { float[0] = value; return bits[0]; };
+  for (const value of [-Infinity, -2.5, -0.5, -0, 0, 0.5, 1.5, 8192, Infinity]) {
+    const input = word(value);
+    assert.equal(call('_roundf', input), word(Math.sign(value) * Math.round(Math.abs(value))));
+    assert.equal(call('_floorf', input), word(Math.floor(value)));
+    if (Number.isFinite(value)) {
+      assert.equal(call('_sinf', input), word(Math.sin(value)));
+      assert.equal(call('_cosf', input), word(Math.cos(value)));
+    }
+    assert.equal(call('_atan2f', input, word(-0)), word(Math.atan2(value, -0)));
+  }
+  assert.equal(call('_pthread_mutex_init', address, 0), 0);
+  assert.equal(call('_pthread_mutex_trylock', address), 0);
+  assert.equal(call('_pthread_mutex_trylock', address), 16);
+  assert.equal(call('_pthread_mutex_destroy', address), 16);
+  assert.equal(call('_pthread_mutex_unlock', address), 0);
+  assert.equal(call('_pthread_mutex_unlock', address), 1);
+  assert.equal(call('_pthread_mutex_destroy', address), 0);
+  assert.equal(call('_pthread_mutex_trylock', address), 22);
   guest.unmap(region);
   assert.equal(guest.call(resolve('_memset'), [address, 1, 2]).stop, 'memory-fault');
+  const grow = guest.hostFunction('grow guest memory', ([value]) => {
+    instance.exports.memory.grow(1);
+    return value + 1;
+  });
+  assert.equal(guest.call(grow, [41]).value, 42);
   guest.close();
 }
 

@@ -3,10 +3,11 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { bindUpgradeCheckpoint } from '../probes/browser-cpu/cartoon-wars-save.mjs';
+import { mobileGraphicsSettings } from '../probes/browser-cpu/infinity-blade-settings.mjs';
 import { decodeWave } from '../probes/browser-cpu/ios-audio.mjs';
 import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
 import { bindIosRunLoop } from '../probes/browser-cpu/ios-run-loop.mjs';
-import { createDiagnostics } from '../web/diagnostics.js';
+import { createDiagnostics, createFrameTiming } from '../web/diagnostics.js';
 import { createGameAudio } from '../web/game-audio.js';
 import { fingerprint, inspectPackage, openIosBundle } from '../web/package.js';
 import { runtimeFor } from '../web/runtime.js';
@@ -14,6 +15,39 @@ import { toGameViewport, toViewport } from '../web/touch.js';
 import { drawableScale } from '../web/ios-runtime.js';
 import { layoutIosText } from '../probes/browser-cpu/ios-text.mjs';
 import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
+
+test('applies the mobile render options only to the original iPhone graphics section', () => {
+  const integer = value => { const word = Buffer.alloc(4); word.writeInt32LE(value); return word; };
+  function field(value, wide = true) {
+    return Buffer.concat([integer((wide ? -1 : 1) * (value.length + 1)),
+      Buffer.from(value + '\0', wide ? 'utf16le' : 'latin1')]);
+  }
+  function settings(wide, { shadows = 'True', detail = '2', scale = '2.0', cap = '35' } = {}) {
+    return Buffer.concat([integer(1), field('Config/TestEngine.ini', wide), integer(3),
+      field('SystemSettingsIPhone4S', wide), integer(4),
+      field('DynamicShadows', wide), field(shadows, wide),
+      field('DetailMode', wide), field(detail, wide),
+      field('MobileContentScaleFactor', wide), field(scale, wide),
+      field('GameplayOption', wide), field('True', wide),
+      field('Engine.Engine', wide), integer(1), field('MaxSmoothedFrameRate', wide), field(cap, wide),
+      field('OtherDevice', wide), integer(1), field('DynamicShadows', wide), field('True', wide)]);
+  }
+  for (const wide of [true, false]) {
+    const original = settings(wide);
+    const copy = Buffer.from(original);
+    const expected = { shadows: '0000', detail: '1', scale: '1.0', cap: '30' };
+    const result = mobileGraphicsSettings(original);
+    assert.deepEqual(Buffer.from(result.bytes), settings(wide, expected));
+    assert.equal(result.contentScale, 1);
+    assert.deepEqual(Buffer.from(mobileGraphicsSettings(settings(wide, { cap: '25' })).bytes),
+      settings(wide, { ...expected, cap: '25' }));
+    assert.deepEqual(original, copy);
+    const truncated = original.subarray(0, -3);
+    assert.deepEqual(mobileGraphicsSettings(truncated), { bytes: truncated });
+    const unsupported = Buffer.concat([original, Buffer.from([1, 2])]);
+    assert.equal(mobileGraphicsSettings(unsupported).bytes, unsupported);
+  }
+});
 
 test('first audio activation skips expired intro sounds and starts music at the current position', async (t) => {
   let time = 0;
@@ -252,6 +286,22 @@ test('lays out text at its original point size with wrapping, clipping, and elli
   assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 3 }).lines, ['…def']);
   assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 4 }).lines, ['abc…']);
   assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 5 }).lines, ['ab…f']);
+});
+
+test('samples the last 300 intervals between original frames and excludes time spent paused', () => {
+  const timing = createFrameTiming();
+  for (let i = 0; i <= 300; i++) timing.present(i * 100);
+  assert.equal(timing.suspend().averageFps, 10);
+  assert.equal(timing.suspend(), undefined);
+  for (let i = 0; i <= 300; i++) timing.present(90000 + i * 1000 / 30);
+  const sample = timing.suspend();
+  assert.deepEqual(sample, { intervals: 300, durationMs: 10000, averageFps: 30, medianFrameMs: 33.3, p95FrameMs: 33.3 });
+  const build = '1234567890ab';
+  const diagnostics = createDiagnostics([], undefined, build);
+  diagnostics.add('game-frame-timing', { game: 'infinity-blade-1', ...sample, filename: 'PRIVATE' });
+  const previous = diagnostics.export({ build }).events;
+  const restored = createDiagnostics(previous).export({ build: 'abc' }).events;
+  assert.deepEqual(restored[0].timing, { game: 'infinity-blade-1', build, ...sample });
 });
 
 test('limits diagnostics and exports only known event codes and timestamps', () => {

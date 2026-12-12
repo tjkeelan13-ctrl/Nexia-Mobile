@@ -20,6 +20,8 @@ const STATIC_MUTEX_TYPES = new Map([[0x32aaaba7, 0], [0x32aaaba1, 1], [0x32aaaba
 const NATIVE_SERVICES = new Map([
   ['_memcpy', 0], ['_memmove', 0], ['_memset', 1], ['_bzero', 2],
   ['___toupper', 3], ['___tolower', 4], ['___divsi3', 5], ['___udivsi3', 6],
+  ['_pthread_mutex_lock', 7], ['_pthread_mutex_trylock', 7], ['_pthread_mutex_unlock', 8],
+  ['_sinf', 9], ['_cosf', 10], ['_atan2f', 11], ['_roundf', 12], ['_floorf', 13],
 ]);
 
 function doubleFromWords(low, high) {
@@ -178,7 +180,15 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
   function mutex(address) {
     if (!address) return;
     const current = mutexes.get(address);
-    if (current) return current;
+    if (current) {
+      // Reclaim the lock before inspecting its owner or queuing a waiter.
+      const owner = guest.takeMutexOwner?.(address);
+      if (owner) {
+        current.owner = owner - 1;
+        current.depth = 1;
+      }
+      return current;
+    }
     const type = STATIC_MUTEX_TYPES.get(guest.readWord(address));
     if (type === undefined) return;
     const lock = { type, depth: 0, waiters: [] };
@@ -202,8 +212,12 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
     lock.depth++;
     return 0;
   }
-  function unlock(lock) {
-    if (--lock.depth || !lock.waiters.length) return;
+  function unlock(address, lock) {
+    if (--lock.depth) return;
+    if (!lock.waiters.length) {
+      guest.registerUnlockedMutex?.(address);
+      return;
+    }
     const { owner, resolve } = lock.waiters.shift();
     lock.owner = owner;
     lock.depth = 1;
@@ -239,7 +253,7 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
         Promise.resolve(lockMutex(mutexAddress, false, owner)).then((locked) => resolve(locked || result));
       }
       conditionWaiters.push(resume);
-      unlock(lock);
+      unlock(mutexAddress, lock);
       if (timeout !== undefined) {
         timer = setTimeout(() => resume(60), Math.min(timeout, 2147483647)); // ETIMEDOUT
         pendingTimers.add(timer);
@@ -801,6 +815,7 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       if (!address || type === undefined) return 22;
       guest.bytes(address, 4);
       mutexes.set(address, { type, depth: 0, waiters: [] });
+      guest.registerUnlockedMutex?.(address);
       return 0;
     },
     _pthread_mutex_lock: ([address]) => lockMutex(address, false),
@@ -809,7 +824,7 @@ export function bindIosNative(guest, staticAllocate, heapCapacity = CAPACITY) {
       const lock = mutex(address);
       if (!lock) return 22;
       if (!lock.depth || lock.owner !== guest.currentThread) return 1; // EPERM
-      unlock(lock);
+      unlock(address, lock);
       return 0;
     },
     _pthread_cond_init([address, attributes]) {

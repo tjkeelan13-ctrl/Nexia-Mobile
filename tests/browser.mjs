@@ -645,10 +645,10 @@ test('uploads a guest texture and presents a fixed-function frame in WebKit', { 
   });
 });
 
-test('draws a guest GLES2 shader and resolves its multisampled renderbuffer',
+test('draws a guest GLES2 shader with both single-sample and multisample renderbuffers',
   { skip: !process.env.NEXIA_ENGINE_WASM_FILE }, async (t) => {
     await withLauncher(t, async ({ page }) => {
-      const pixel = await page.evaluate(async () => {
+      const draw = (multisampling) => page.evaluate(async (multisampling) => {
         const [{ bindEagl }, { createGuest }, { createObjc }, { wordFromFloat }] = await Promise.all([
           import('./engine/eagl.mjs'), import('./engine/guest.mjs'),
           import('./engine/objc.mjs'), import('./engine/ios-text.mjs'),
@@ -659,7 +659,7 @@ test('draws a guest GLES2 shader and resolves its multisampled renderbuffer',
         const canvas = new OffscreenCanvas(8, 8);
         const gl = canvas.getContext('webgl2', { alpha: false, depth: true, stencil: true, antialias: false });
         const color = new Uint8Array(4);
-        const bridge = bindEagl(guest, objc, { canvas,
+        const bridge = bindEagl(guest, objc, { canvas, multisampling,
           onFrame: () => gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color) });
         const cls = objc.hostClass('EAGLContext');
         const context = objc.newObject(cls);
@@ -693,6 +693,9 @@ test('draws a guest GLES2 shader and resolves its multisampled renderbuffer',
         call('FramebufferRenderbuffer', gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorBuffer);
         call('BindRenderbuffer', gl.RENDERBUFFER, drawBuffer);
         call('RenderbufferStorageMultisampleAPPLE', gl.RENDERBUFFER, 4, gl.RGBA8, 8, 8);
+        call('GetIntegerv', gl.MAX_SAMPLES, 0x2290);
+        call('GetRenderbufferParameteriv', gl.RENDERBUFFER, gl.RENDERBUFFER_SAMPLES, 0x2294);
+        const samplesSupported = guest.readWord(0x2290) > 0 && guest.readWord(0x2294) > 0;
         call('BindFramebuffer', gl.FRAMEBUFFER, source);
         call('FramebufferRenderbuffer', gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, drawBuffer);
         const shader = (type, source) => {
@@ -768,12 +771,15 @@ test('draws a guest GLES2 shader and resolves its multisampled renderbuffer',
         }
         bridge.close();
         guest.close();
-        return { rgba: [...color], guestRead, clientDraws, restoredBindings };
-      });
-      assert.deepEqual(pixel, {
+        return { rgba: [...color], guestRead, clientDraws, restoredBindings, samplesSupported };
+      }, multisampling);
+      const expected = {
         rgba: [0, 255, 0, 255], guestRead: [0, 255, 0, 255, 1, 1, 1, 1],
         clientDraws: Array.from({ length: 3 }, () => [0, 255, 0, 255]), restoredBindings: true,
-      });
+      };
+      for (const multisampling of [true, false]) {
+        assert.deepEqual(await draw(multisampling), { ...expected, samplesSupported: multisampling });
+      }
     });
   });
 

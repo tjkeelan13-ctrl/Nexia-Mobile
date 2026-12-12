@@ -42,6 +42,8 @@ export function int64Result(value) {
 
 export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   const maps = [];
+  let lastMap;
+  let memoryView;
   const services = [];
   const names = new Map();
   const threads = new Map();
@@ -54,12 +56,40 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   let browserTasks;
   const threadExitCallbacks = [];
   wasm.reset_guest();
+  const registerOffset = wasm.guest_register_file() >>> 0;
+  let registerWords;
+  function registers() {
+    const buffer = wasm.memory.buffer;
+    if (registerWords?.buffer !== buffer) registerWords = new Uint32Array(buffer, registerOffset, 16);
+    return registerWords;
+  }
+
+  function afterAddress(address) {
+    let low = 0;
+    let high = maps.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (maps[mid].address <= address) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
+  function findMap(address, length) {
+    if (!Number.isInteger(address) || !Number.isInteger(length) || length < 0) throw new GuestMemoryError(address, length);
+    const end = address + length;
+    if (lastMap && address >= lastMap.address && end <= lastMap.end) return lastMap;
+    const region = maps[afterAddress(address) - 1];
+    if (!region || end > region.end) throw new GuestMemoryError(address, length);
+    lastMap = region;
+    return region;
+  }
 
   function tryMap(address, length, writable, contents = []) {
     const offset = wasm.reserve_guest_region(address, length, Number(writable)) >>> 0;
     if (!offset) return;
-    const region = { address, length, offset };
-    maps.push(region);
+    const region = { address, length, offset, end: address + length };
+    maps.splice(afterAddress(address), 0, region);
     new Uint8Array(wasm.memory.buffer, offset, contents.length).set(contents);
     return region;
   }
@@ -76,13 +106,11 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
       throw new Error('Unknown guest region');
     }
     maps.splice(index, 1);
+    if (lastMap === region) lastMap = undefined;
   }
 
   function bytes(address, length) {
-    const map = maps.find((r) => address >= r.address && address + length <= r.address + r.length);
-    if (!map || !Number.isInteger(address) || !Number.isInteger(length) || length < 0) {
-      throw new GuestMemoryError(address, length);
-    }
+    const map = findMap(address, length);
     return new Uint8Array(wasm.memory.buffer, map.offset + address - map.address, length);
   }
 
@@ -90,8 +118,19 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     const span = bytes(address, length);
     return new DataView(span.buffer, span.byteOffset, span.byteLength);
   };
-  const readWord = (address) => view(address, 4).getUint32(0, true);
-  const writeWord = (address, word) => view(address, 4).setUint32(0, word, true);
+  function dataView() {
+    const buffer = wasm.memory.buffer;
+    if (memoryView?.buffer !== buffer) memoryView = new DataView(buffer);
+    return memoryView;
+  }
+  function readWord(address) {
+    const map = findMap(address, 4);
+    return dataView().getUint32(map.offset + address - map.address, true);
+  }
+  function writeWord(address, word) {
+    const map = findMap(address, 4);
+    dataView().setUint32(map.offset + address - map.address, word, true);
+  }
 
   for (const segment of segments) map(segment.address, segment.length, segment.writable, segment.contents);
   map(stackTop + 16 - STACK_SIZE, STACK_SIZE, true);
@@ -112,8 +151,7 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   const returnAddress = hostFunction('guest-return');
 
   function span(address, limit) {
-    const map = maps.find((region) => address >= region.address && address < region.address + region.length);
-    if (!map || !Number.isInteger(address)) throw new GuestMemoryError(address, 1);
+    const map = findMap(address, 1);
     const offset = address - map.address;
     return new Uint8Array(wasm.memory.buffer, map.offset + offset, Math.min(limit, map.length - offset));
   }
@@ -157,13 +195,13 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
 
   function* execute(entry, args = [], status = 0x10, initialRegisters = [], cooperative = false, background = false) {
     if (args.length > 4) throw new Error('This entry probe accepts up to four register arguments');
-    for (let i = 0; i < 16; i++) wasm.set_guest_register(i, initialRegisters[i] ?? 0);
-    args.forEach((value, i) => wasm.set_guest_register(i, value));
-    wasm.set_guest_register(13, initialRegisters[13] || stackTop);
-    wasm.set_guest_register(14, returnAddress);
-    wasm.set_guest_register(15, (entry & 0xfffffffe) >>> 0);
+    let words = registers();
+    for (let i = 0; i < 16; i++) words[i] = initialRegisters[i] ?? 0;
+    words.set(args);
+    words[13] = initialRegisters[13] || stackTop;
+    words[14] = returnAddress;
+    words[15] = entry & 0xfffffffe;
     let cpsr = status | ((entry & 1) ? THUMB : 0);
-    const register = (index) => wasm.get_guest_register(index) >>> 0;
     let instructionSlices = 0;
     let hostCalls = 0;
     let lastService;
@@ -176,7 +214,8 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
     while (background || (instructionSlices < 1024 && hostCalls < hostLimit)) {
       if (signal?.aborted) return { stop: 'cancelled' };
       const stop = STOPS[wasm.probe_guest(cpsr, 16384)];
-      const pc = register(15);
+      words = registers();
+      const pc = words[15];
       if (stop === 'budget') {
         cpsr = wasm.get_guest_cpsr();
         if (shouldYield(++instructionSlices, background ? 4 : 32, 1)) {
@@ -185,42 +224,46 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
         }
         continue;
       }
-      if (stop !== 'supervisor-call') return { stop, link: register(14), ...faultInstruction() };
+      if (stop !== 'supervisor-call') return { stop, link: words[14], ...faultInstruction() };
       if (shouldYield(++hostCalls, 4096, 256)) {
         yield yieldToBrowser();
+        words = registers();
         if (browserTaskScheduling) yieldAt = performance.now() + GUEST_SLICE_MS;
       }
       const id = wasm.get_supervisor_call() >>> 0;
       const svc = services[id];
       if (!svc || HOST_BASE + id * THUNK_SIZE + 4 !== pc) return { stop: 'guest-supervisor-call', pc, id };
-      if (id === 0) return { stop: 'return', pc, value: register(0) };
-      if (!svc.handler) return { stop: 'missing-service', service: svc.name, pc, link: register(14) };
+      if (id === 0) return { stop: 'return', pc, value: words[0] };
+      if (!svc.handler) return { stop: 'missing-service', service: svc.name, pc, link: words[14] };
       lastService = svc.name;
       try {
-        let value = svc.handler([register(0), register(1), register(2), register(3)], register(13));
+        let value = svc.handler([words[0], words[1], words[2], words[3]], words[13]);
         if (typeof value?.then === 'function') value = yield value;
         if (signal?.aborted) return { stop: 'cancelled' };
+        // A host service or another runnable thread may have grown WebAssembly memory.
+        words = registers();
         cpsr = wasm.get_guest_cpsr();
         if (value?.[tailCall]) {
           const address = value[tailCall];
-          value.args.forEach((argument, index) => wasm.set_guest_register(index, argument));
-          wasm.set_guest_register(15, (address & 0xfffffffe) >>> 0);
+          words.set(value.args);
+          words[15] = address & 0xfffffffe;
           cpsr = (cpsr & ~THUMB) | ((address & 1) ? THUMB : 0);
         } else if (value?.[registerResult]) {
-          value[registerResult].forEach((word, i) => wasm.set_guest_register(i, word));
+          words.set(value[registerResult]);
         } else {
-          wasm.set_guest_register(0, value ?? 0);
+          words[0] = value ?? 0;
         }
       } catch (error) {
         if (error instanceof GuestMemoryError) {
-          return { stop: 'memory-fault', service: svc.name, pc, link: register(14),
+          return { stop: 'memory-fault', service: svc.name, pc, link: registers()[14],
             faultAddress: error.address, faultLength: error.length };
         }
         if (!(error instanceof MissingGuestService)) throw error;
-        return { stop: 'missing-service', service: error.message, pc, link: register(14), bridge: svc.name, ...error.details };
+        return { stop: 'missing-service', service: error.message, pc, link: registers()[14], bridge: svc.name, ...error.details };
       }
     }
-    return { stop: 'execution-budget', pc: register(15), link: register(14), hostCalls, instructionSlices,
+    words = registers();
+    return { stop: 'execution-budget', pc: words[15], link: words[14], hostCalls, instructionSlices,
       ...(hostCalls === hostLimit ? { service: lastService } : {}) };
   }
 
@@ -343,6 +386,8 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
   }
 
   return { map, tryMap, unmap, bytes, span, string, readWord, writeWord, hostFunction, call, callAsync, callFromHost,
+    registerUnlockedMutex: wasm.register_unlocked_mutex,
+    takeMutexOwner: wasm.take_mutex_owner,
     useNativeService: (thunk, service) => wasm.register_native_service?.(thunk, service),
     useBrowserTaskScheduling() { browserTaskScheduling = typeof MessageChannel === 'function'; },
     waitForWork,
@@ -370,6 +415,8 @@ export function createGuest(wasm, segments, signal, stackTop = STACK_TOP) {
         browserTasks.pending.splice(0).forEach((resolve) => resolve());
       }
       threads.clear();
+      lastMap = undefined;
+      memoryView = undefined;
       maps.length = 0;
       wasm.reset_guest();
     } };

@@ -177,8 +177,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       try {
         ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify, {
           orientedScreen: infinityBlade, imageCanvas: infinityBlade ? host.graphics?.canvas : undefined,
-          // Infinity Blade's landscape game view uses its original Retina input scale.
-          pixelsPerPoint: infinityBlade ? 2 : 1,
+          pixelsPerPoint: infinityBlade ? () => resources?.contentScale ?? 2 : 1,
           setIdleTimerDisabled: host.setIdleTimerDisabled,
         });
         let result = await ui.launch(mainClasses, !host.paused?.());

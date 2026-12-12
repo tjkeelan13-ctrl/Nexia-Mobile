@@ -1,12 +1,21 @@
 diff --git a/src/interpreter/arm.rs b/src/interpreter/arm.rs
-index 6474735..2c05871 100644
+index 6474735..44f5736 100644
 --- a/src/interpreter/arm.rs
 +++ b/src/interpreter/arm.rs
-@@ -17,7 +17,7 @@
+@@ -10,14 +10,14 @@
+ //! branches (B/BL/BX/BLX), sign/zero extends, bitfield ops, REV/CLZ and the
+ //! barrier no-ops. IT blocks and VFP/coprocessor are handled elsewhere.
+ //!
+-//! Contract (see mod.rs): `exec_arm` returns `Option<CpuState>`:
++//! Contract (see mod.rs): `exec_arm` returns `Option<Step>`:
+ //!   * `None`          — encoding not recognised by this group.
+ //!   * `Some(Normal)`  — executed; PC has been advanced / branched.
+ //!   * `Some(Svc(imm))`— SVC trap.
  //!   * `Some(Error(MemoryError))` — a data access faulted (PC already advanced).
  
- use crate::{CpuError, CpuState};
+-use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
++use super::Step;
 +use crate::mem::GuestMem;
  
  impl super::InterpreterCpu {
@@ -16,48 +25,322 @@ index 6474735..2c05871 100644
      }
  
 -    pub(super) fn exec_arm(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    pub(super) fn exec_arm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    pub(super) fn exec_arm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let cond = insn >> 28;
  
          // Unconditional (cond == 0xF) space: BLX(imm), PLD, barriers (the latter
+@@ -92,13 +92,13 @@ impl super::InterpreterCpu {
+         // Conditional-but-failed: skip (advance PC).
+         if !self.cond_passed(cond) {
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // ----- SVC (host-call) fallback: svc #imm (0xefxxxxxx after cond strip) -----
+         if (insn & 0x0f00_0000) == 0x0f00_0000 {
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Svc(insn & 0x00ff_ffff));
++            return Some(self.supervisor_call(insn & 0x00ff_ffff));
+         }
+ 
+         // ----- Branch / branch-with-link (immediate): cond 101L imm24 -----
+@@ -111,7 +111,7 @@ impl super::InterpreterCpu {
+                 self.regs[14] = pc.wrapping_add(4);
+             }
+             self.regs[15] = pc_read.wrapping_add(off);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // ----- BX / BLX / BXJ (register), CLZ : cond 0001 0010 ... 0001/0011 Rm -----
+@@ -121,7 +121,7 @@ impl super::InterpreterCpu {
+             let rm = (insn & 0xf) as usize;
+             let target = self.get_reg(rm);
+             self.bx_write_pc(target);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         if (insn & 0x0fff_fff0) == 0x012f_ff30 {
+             // BLX Rm
+@@ -129,7 +129,7 @@ impl super::InterpreterCpu {
+             let target = self.get_reg(rm);
+             self.regs[14] = pc.wrapping_add(4);
+             self.bx_write_pc(target);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         if (insn & 0x0fff_0ff0) == 0x016f_0f10 {
+             // CLZ Rd, Rm
+@@ -137,7 +137,7 @@ impl super::InterpreterCpu {
+             let rm = (insn & 0xf) as usize;
+             self.regs[rd] = self.get_reg(rm).leading_zeros();
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // ----- Multiply family: cond 0000 ... 1001 (bits 27..24 == 0, bits7..4==1001)
+@@ -177,7 +177,7 @@ impl super::InterpreterCpu {
+                 self.regs[rd] = (self.get_reg(rd) & 0x0000_ffff) | (imm16 << 16);
+             }
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // ----- Data processing (immediate / reg / reg-shifted-reg) -----
 @@ -210,7 +210,7 @@ impl super::InterpreterCpu {
          None
      }
  
 -    fn exec_arm_uncond(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn exec_arm_uncond(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn exec_arm_uncond(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          // BLX (immediate): 1111 101H imm24 — always switches to Thumb.
          if (insn & 0xfe00_0000) == 0xfa00_0000 {
              let h = (insn >> 24) & 1;
-@@ -464,7 +464,7 @@ impl super::InterpreterCpu {
+@@ -220,7 +220,7 @@ impl super::InterpreterCpu {
+             self.regs[14] = pc.wrapping_add(4);
+             // Target is current ARM PC + off, set Thumb bit.
+             self.bx_write_pc(pc_read.wrapping_add(off) | 1);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         // PLD / PLI / barriers (DMB/DSB/ISB) / CLREX / NOP-ish: treat as no-op.
+         // DMB: 1111 0101 0111 1111 1111 0000 0101 xxxx
+@@ -228,7 +228,7 @@ impl super::InterpreterCpu {
+         if (insn & 0xfff0_0000) == 0xf550_0000 {
+             // PLD (immediate/literal) — hint, no-op.
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         if (insn & 0xffff_fff0) == 0xf57f_f040 // DSB
+             || (insn & 0xffff_fff0) == 0xf57f_f050 // DMB
+@@ -237,7 +237,7 @@ impl super::InterpreterCpu {
+         // CLREX
+         {
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         // Advanced SIMD (NEON) — the unconditional encodings: data-processing
+         // 1111 001x (0xf2/0xf3) and element/structure load/store 1111 0100
+@@ -251,7 +251,7 @@ impl super::InterpreterCpu {
+     }
+ 
+     /// Data-processing: AND/EOR/SUB/RSB/ADD/ADC/SBC/RSC/TST/TEQ/CMP/CMN/ORR/MOV/BIC/MVN.
+-    fn exec_data_proc(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn exec_data_proc(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let is_imm = insn & (1 << 25) != 0;
+         // Register-shifted-register requires bit4==1 && bit7==0 in the reg form;
+         // bit7==1 with bit4==1 in non-imm space is the extra-ldst/media we already
+@@ -388,7 +388,7 @@ impl super::InterpreterCpu {
+                 // BXWritePC in ARMv7 for DP write: actually BranchWritePC (stays
+                 // ARM, aligns to 4). Use bx_write_pc with bit0 cleared.
+                 self.bx_write_pc(result & !1);
+-                return Some(CpuState::Normal);
++                return Some(Step::Normal);
+             }
+             self.regs[rd] = result;
+         }
+@@ -403,11 +403,11 @@ impl super::InterpreterCpu {
+         }
+ 
+         self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     /// MUL (A==0) / MLA (A==1). 32-bit result; S sets N,Z.
+-    fn exec_mul_mla(&mut self, insn: u32, pc: u32) -> CpuState {
++    fn exec_mul_mla(&mut self, insn: u32, pc: u32) -> Step {
+         let a = insn & (1 << 21) != 0;
+         let s = insn & (1 << 20) != 0;
+         let rd = ((insn >> 16) & 0xf) as usize;
+@@ -425,11 +425,11 @@ impl super::InterpreterCpu {
+             self.set_nz(result);
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        CpuState::Normal
++        Step::Normal
+     }
+ 
+     /// UMULL/UMLAL/SMULL/SMLAL. bit22=U/S(0=unsigned),bit21=A(accumulate).
+-    fn exec_mull(&mut self, insn: u32, pc: u32) -> CpuState {
++    fn exec_mull(&mut self, insn: u32, pc: u32) -> Step {
+         let signed = insn & (1 << 22) != 0;
+         let accumulate = insn & (1 << 21) != 0;
+         let s = insn & (1 << 20) != 0;
+@@ -460,11 +460,11 @@ impl super::InterpreterCpu {
+             }
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        CpuState::Normal
++        Step::Normal
      }
  
      /// Extra load/store: LDRH/STRH/LDRSB/LDRSH/LDRD/STRD.
 -    fn exec_extra_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> CpuState {
-+    fn exec_extra_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> CpuState {
++    fn exec_extra_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Step {
          let p = insn & (1 << 24) != 0; // pre-index
          let u = insn & (1 << 23) != 0; // add
          let imm_form = insn & (1 << 22) != 0; // 1 = immediate offset
-@@ -561,7 +561,7 @@ impl super::InterpreterCpu {
+@@ -550,18 +550,18 @@ impl super::InterpreterCpu {
+ 
+         if fault {
+             self.regs[15] = pc.wrapping_add(4);
+-            return CpuState::Error(CpuError::MemoryError);
++            return Step::MemoryError;
+         }
+ 
+         if wback && rn != 15 {
+             self.regs[rn] = offset_addr;
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        CpuState::Normal
++        Step::Normal
      }
  
      /// Single data transfer: LDR/STR/LDRB/STRB (immediate-12 or register+shift).
 -    fn exec_single_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> CpuState {
-+    fn exec_single_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> CpuState {
++    fn exec_single_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Step {
          let is_reg = insn & (1 << 25) != 0;
          let p = insn & (1 << 24) != 0;
          let u = insn & (1 << 23) != 0;
-@@ -661,7 +661,7 @@ impl super::InterpreterCpu {
+@@ -642,7 +642,7 @@ impl super::InterpreterCpu {
+ 
+         if fault {
+             self.regs[15] = pc.wrapping_add(4);
+-            return CpuState::Error(CpuError::MemoryError);
++            return Step::MemoryError;
+         }
+ 
+         if wback && rn != 15 {
+@@ -653,15 +653,15 @@ impl super::InterpreterCpu {
+             // LDR PC: interworking.
+             let v = self.regs[15];
+             self.bx_write_pc(v);
+-            return CpuState::Normal;
++            return Step::Normal;
+         }
+ 
+         self.regs[15] = pc.wrapping_add(4);
+-        CpuState::Normal
++        Step::Normal
      }
  
      /// LDM/STM (IA/IB/DA/DB), writeback, LDM with PC in list.
 -    fn exec_ldm_stm(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> CpuState {
-+    fn exec_ldm_stm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> CpuState {
++    fn exec_ldm_stm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Step {
          let p = insn & (1 << 24) != 0; // before
          let u = insn & (1 << 23) != 0; // increment
          let w = insn & (1 << 21) != 0; // writeback
+@@ -672,7 +672,7 @@ impl super::InterpreterCpu {
+         if count == 0 {
+             // Unpredictable; treat as no-op advancing PC.
+             self.regs[15] = pc.wrapping_add(4);
+-            return CpuState::Normal;
++            return Step::Normal;
+         }
+ 
+         let base = self.get_reg(rn);
+@@ -726,7 +726,7 @@ impl super::InterpreterCpu {
+ 
+         if fault {
+             self.regs[15] = pc.wrapping_add(4);
+-            return CpuState::Error(CpuError::MemoryError);
++            return Step::MemoryError;
+         }
+ 
+         // Writeback: new base = base ± count*4.
+@@ -746,15 +746,15 @@ impl super::InterpreterCpu {
+ 
+         if let Some(v) = pc_loaded {
+             self.bx_write_pc(v);
+-            return CpuState::Normal;
++            return Step::Normal;
+         }
+ 
+         self.regs[15] = pc.wrapping_add(4);
+-        CpuState::Normal
++        Step::Normal
+     }
+ 
+     /// Media instructions: UXTB/SXTB/UXTH/SXTH/UBFX/SBFX/BFI/BFC/REV.
+-    fn exec_media(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn exec_media(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         // Sign/zero extends: cond 0110 1mm0 1111 Rd rot 00 0111 Rm
+         //   SXTB:  0110 1010 1111 ...  (op 0x6A)
+         //   SXTH:  0110 1011 1111 ...  (op 0x6B)
+@@ -773,25 +773,25 @@ impl super::InterpreterCpu {
+                     // SXTB
+                     self.regs[rd] = (rotated as u8) as i8 as i32 as u32;
+                     self.regs[15] = pc.wrapping_add(4);
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 0x6b => {
+                     // SXTH
+                     self.regs[rd] = (rotated as u16) as i16 as i32 as u32;
+                     self.regs[15] = pc.wrapping_add(4);
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 0x6e => {
+                     // UXTB
+                     self.regs[rd] = rotated & 0xff;
+                     self.regs[15] = pc.wrapping_add(4);
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 0x6f => {
+                     // UXTH
+                     self.regs[rd] = rotated & 0xffff;
+                     self.regs[15] = pc.wrapping_add(4);
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 _ => {}
+             }
+@@ -803,7 +803,7 @@ impl super::InterpreterCpu {
+             let rm = (insn & 0xf) as usize;
+             self.regs[rd] = self.get_reg(rm).swap_bytes();
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         // REV16: 0110 1011 1111 Rd 1111 1011 Rm
+         if (insn & 0x0fff_0ff0) == 0x06bf_0fb0 {
+@@ -812,7 +812,7 @@ impl super::InterpreterCpu {
+             let v = self.get_reg(rm);
+             self.regs[rd] = ((v & 0x00ff_00ff) << 8) | ((v >> 8) & 0x00ff_00ff);
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // SBFX: cond 0111 101 widthm1 Rd lsb 101 Rn
+@@ -838,7 +838,7 @@ impl super::InterpreterCpu {
+                 (((field << shift) as i32) >> shift) as u32
+             };
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // BFI / BFC: cond 0111 110 msb Rd lsb 001 Rn
+@@ -866,7 +866,7 @@ impl super::InterpreterCpu {
+                 }
+             }
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         None
 diff --git a/src/interpreter/mod.rs b/src/interpreter/mod.rs
-index 1fae166..09347f9 100644
+index 1fae166..ea364b1 100644
 --- a/src/interpreter/mod.rs
 +++ b/src/interpreter/mod.rs
 @@ -18,7 +18,7 @@
@@ -69,76 +352,177 @@ index 1fae166..09347f9 100644
  
  mod arm;
  mod thumb16;
-@@ -62,6 +62,8 @@ impl CpuContext {
+@@ -29,6 +29,21 @@ const CPSR_THUMB: u32 = 0x0000_0020;
+ const CPSR_USER_MODE: u32 = 0x0000_0010;
+ const PC: usize = 15;
+ 
++fn register_list(mut mask: u32) -> impl Iterator<Item = usize> {
++    std::iter::from_fn(move || {
++        if mask == 0 { return None; }
++        let reg = mask.trailing_zeros() as usize;
++        mask &= mask - 1;
++        Some(reg)
++    })
++}
++
++// Return a scalar from the instruction decoders. Carrying the supervisor-call
++// payload in every normal return forces aggregate results through Wasm memory.
++#[repr(u8)]
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Step { Normal, Svc, MemoryError, UndefinedInstruction, Breakpoint }
++
+ /// CPU context for guest thread switches. Layout is the interpreter's own (only
+ /// the interpreter reads it); when the dynarmic backend is also compiled (P1
+ /// differential harness) this must be made bit-compatible with that backend's
+@@ -62,6 +77,9 @@ impl CpuContext {
  }
  
  pub struct InterpreterCpu {
++    svc_number: u32,
 +    fault_pc: u32,
 +    fault_thumb: bool,
      regs: [u32; 16],
      /// VFP/NEON register file (s0-s31 / d0-d31 alias), as raw words.
      extregs: [u32; 64],
-@@ -110,6 +112,8 @@ pub struct InterpreterCpu {
+@@ -110,6 +128,9 @@ pub struct InterpreterCpu {
  impl InterpreterCpu {
      pub fn new(null_page_count: u32) -> Box<Self> {
          Box::new(InterpreterCpu {
++            svc_number: 0,
 +            fault_pc: 0,
 +            fault_thumb: false,
              regs: [0; 16],
              extregs: [0; 64],
              cpsr: CPSR_USER_MODE,
-@@ -402,28 +406,28 @@ impl InterpreterCpu {
+@@ -402,62 +423,80 @@ impl InterpreterCpu {
      }
  
      // ----- data memory access (fault-aware; None/false = MemoryError) -----
 -    pub(super) fn data_r_u32(&self, mem: &Mem, addr: u32) -> Option<u32> {
+-        if addr < self.null_segment_size {
+-            return None;
+-        }
+-        let b = mem.get_bytes_fallible(Ptr::from_bits(addr), 4)?;
+-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++    #[inline(always)]
 +    pub(super) fn data_r_u32(&self, mem: &impl GuestMem, addr: u32) -> Option<u32> {
-         if addr < self.null_segment_size {
-             return None;
-         }
-         let b = mem.get_bytes_fallible(Ptr::from_bits(addr), 4)?;
-         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++        if addr < self.null_segment_size { return None; }
++        Some(u32::from_le_bytes(*mem.data_bytes::<4>(addr)?))
      }
 -    pub(super) fn data_r_u16(&self, mem: &Mem, addr: u32) -> Option<u16> {
+-        if addr < self.null_segment_size {
+-            return None;
+-        }
+-        let b = mem.get_bytes_fallible(Ptr::from_bits(addr), 2)?;
+-        Some(u16::from_le_bytes([b[0], b[1]]))
++    #[inline(always)]
 +    pub(super) fn data_r_u16(&self, mem: &impl GuestMem, addr: u32) -> Option<u16> {
-         if addr < self.null_segment_size {
-             return None;
-         }
-         let b = mem.get_bytes_fallible(Ptr::from_bits(addr), 2)?;
-         Some(u16::from_le_bytes([b[0], b[1]]))
++        if addr < self.null_segment_size { return None; }
++        Some(u16::from_le_bytes(*mem.data_bytes::<2>(addr)?))
      }
 -    pub(super) fn data_r_u8(&self, mem: &Mem, addr: u32) -> Option<u8> {
+-        if addr < self.null_segment_size {
+-            return None;
+-        }
+-        let b = mem.get_bytes_fallible(Ptr::from_bits(addr), 1)?;
+-        Some(b[0])
++    #[inline(always)]
 +    pub(super) fn data_r_u8(&self, mem: &impl GuestMem, addr: u32) -> Option<u8> {
-         if addr < self.null_segment_size {
-             return None;
-         }
-         let b = mem.get_bytes_fallible(Ptr::from_bits(addr), 1)?;
-         Some(b[0])
++        if addr < self.null_segment_size { return None; }
++        Some(mem.data_bytes::<1>(addr)?[0])
      }
 -    pub(super) fn data_w_u32(&self, mem: &mut Mem, addr: u32, val: u32) -> bool {
-+    pub(super) fn data_w_u32(&self, mem: &mut impl GuestMem, addr: u32, val: u32) -> bool {
-         if addr < self.null_segment_size {
-             return false;
-         }
-@@ -435,7 +439,7 @@ impl InterpreterCpu {
-             None => false,
-         }
+-        if addr < self.null_segment_size {
+-            return false;
+-        }
+-        match mem.get_bytes_fallible_mut(Ptr::from_bits(addr), 4) {
+-            Some(b) => {
+-                b.copy_from_slice(&val.to_le_bytes());
+-                true
+-            }
+-            None => false,
+-        }
++    #[inline(always)]
++    fn write_data<const N: usize>(&self, mem: &mut impl GuestMem, addr: u32, bytes: [u8; N]) -> bool {
++        if addr < self.null_segment_size { return false; }
++        let Some(dest) = mem.data_bytes_mut::<N>(addr) else { return false; };
++        *dest = bytes;
++        true
      }
 -    pub(super) fn data_w_u16(&self, mem: &mut Mem, addr: u32, val: u16) -> bool {
+-        if addr < self.null_segment_size {
+-            return false;
+-        }
+-        match mem.get_bytes_fallible_mut(Ptr::from_bits(addr), 2) {
+-            Some(b) => {
+-                b.copy_from_slice(&val.to_le_bytes());
+-                true
++    #[inline(always)]
++    pub(super) fn data_w_u32(&self, mem: &mut impl GuestMem, addr: u32, val: u32) -> bool {
++        self.write_data(mem, addr, val.to_le_bytes())
++    }
++    #[inline(always)]
 +    pub(super) fn data_w_u16(&self, mem: &mut impl GuestMem, addr: u32, val: u16) -> bool {
-         if addr < self.null_segment_size {
-             return false;
++        self.write_data(mem, addr, val.to_le_bytes())
++    }
++    #[inline(always)]
++    pub(super) fn data_w_u8(&self, mem: &mut impl GuestMem, addr: u32, val: u8) -> bool {
++        self.write_data(mem, addr, [val])
++    }
++
++    /// Register-list transfers visit registers in ascending order. The split-mapping
++    /// path commits each successful word before reporting the first fault.
++    fn load_registers(&mut self, mem: &impl GuestMem, mut addr: u32, mask: u32) -> Result<Option<u32>, ()> {
++        if mask == 0 { return Ok(None); }
++        if addr < self.null_segment_size { return Err(()); }
++        let null_size = self.null_segment_size;
++        let mut target = None;
++        let mut put = |reg, value| {
++            if reg == PC { target = Some(value); } else { self.regs[reg] = value; }
++        };
++        if let Some(bytes) = mem.get_bytes_fallible(Ptr::from_bits(addr), 4 * mask.count_ones()) {
++            for (reg, word) in register_list(mask).zip(bytes.chunks_exact(4)) {
++                put(reg, u32::from_le_bytes(word.try_into().unwrap()));
++            }
++        } else {
++            for reg in register_list(mask) {
++                if addr < null_size { return Err(()); }
++                let bytes = mem.get_bytes_fallible(Ptr::from_bits(addr), 4).ok_or(())?;
++                put(reg, u32::from_le_bytes(bytes.try_into().unwrap()));
++                addr = addr.wrapping_add(4);
+             }
+-            None => false,
          }
-@@ -447,7 +451,7 @@ impl InterpreterCpu {
-             None => false,
-         }
++        Ok(target)
      }
 -    pub(super) fn data_w_u8(&self, mem: &mut Mem, addr: u32, val: u8) -> bool {
-+    pub(super) fn data_w_u8(&self, mem: &mut impl GuestMem, addr: u32, val: u8) -> bool {
-         if addr < self.null_segment_size {
-             return false;
+-        if addr < self.null_segment_size {
+-            return false;
+-        }
+-        match mem.get_bytes_fallible_mut(Ptr::from_bits(addr), 1) {
+-            Some(b) => {
+-                b[0] = val;
+-                true
++
++    fn store_registers(&self, mem: &mut impl GuestMem, mut addr: u32, mask: u32) -> Result<(), ()> {
++        if mask == 0 { return Ok(()); }
++        if addr < self.null_segment_size { return Err(()); }
++        if let Some(bytes) = mem.get_bytes_fallible_mut(Ptr::from_bits(addr), 4 * mask.count_ones()) {
++            for (reg, word) in register_list(mask).zip(bytes.chunks_exact_mut(4)) {
++                word.copy_from_slice(&self.get_reg(reg).to_le_bytes());
++            }
++        } else {
++            for reg in register_list(mask) {
++                if !self.data_w_u32(mem, addr, self.get_reg(reg)) { return Err(()); }
++                addr = addr.wrapping_add(4);
+             }
+-            None => false,
          }
-@@ -490,28 +494,43 @@ impl InterpreterCpu {
++        Ok(())
+     }
+ 
+     // ----- VFP/NEON extension register access -----
+@@ -490,35 +529,93 @@ impl InterpreterCpu {
      }
  
      /// Fetch a code halfword. `None` = fetch fault (null page / unmapped).
@@ -153,143 +537,790 @@ index 1fae166..09347f9 100644
          Some(u16::from_le_bytes([b[0], b[1]]))
      }
 -    fn read_code_u32(&self, mem: &Mem, addr: u32) -> Option<u32> {
+-        if addr < self.null_segment_size {
+-            return None;
++    #[inline]
 +    fn read_code_u32(&self, mem: &impl GuestMem, addr: u32) -> Option<u32> {
-         if addr < self.null_segment_size {
-             return None;
-         }
-         let p: ConstVoidPtr = Ptr::from_bits(addr);
--        let b = mem.get_bytes_fallible(p, 4)?;
-+        let b = mem.get_code_fallible(p, 4)?;
-         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-     }
- 
--    pub fn run_or_step(&mut self, mem: &mut Mem, ticks: Option<&mut u64>) -> CpuState {
++        if addr < self.null_segment_size { return None; }
++        Some(u32::from_le_bytes(*mem.code_word(addr)?))
++    }
++
 +    pub fn fault_instruction(&self) -> (u32, bool) {
 +        (self.fault_pc, self.fault_thumb)
 +    }
 +
-+    fn step_recording_fault(&mut self, mem: &mut impl GuestMem) -> CpuState {
++    fn supervisor_call(&mut self, number: u32) -> Step {
++        self.svc_number = number;
++        Step::Svc
++    }
++
++    fn step_recording_fault(&mut self, mem: &mut impl GuestMem) -> Step {
 +        let pc = self.regs[PC];
 +        let thumb = self.is_thumb();
 +        let state = self.step_one(mem);
-+        if matches!(state, CpuState::Error(_)) {
++        if matches!(state, Step::MemoryError | Step::UndefinedInstruction | Step::Breakpoint) {
 +            self.fault_pc = pc;
 +            self.fault_thumb = thumb;
-+        }
+         }
+-        let p: ConstVoidPtr = Ptr::from_bits(addr);
+-        let b = mem.get_bytes_fallible(p, 4)?;
+-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 +        state
+     }
+ 
+-    pub fn run_or_step(&mut self, mem: &mut Mem, ticks: Option<&mut u64>) -> CpuState {
+-        match ticks {
+-            None => self.step_one(mem),
++    /// Collapse complete iterations of a Thumb leading-zero count. All four
++    /// instructions only affect two low registers, the flags and the PC.
++    fn run_shift_count_loop(&mut self, mem: &impl GuestMem, budget: &mut u64) {
++        if *budget < 4 || !self.is_thumb() || self.in_it_block() { return; }
++        let pc = self.regs[PC];
++        if pc < self.null_segment_size { return; }
++        let Some(code) = mem.get_code_fallible(Ptr::from_bits(pc), 10) else { return; };
++        let half = |i: usize| u16::from_le_bytes([code[i], code[i + 1]]);
++        let add = half(0);
++        let shift = half(2);
++        let counter = ((add >> 8) & 7) as usize;
++        let value = (shift & 7) as usize;
++        // ADDS Rc,#imm8; LSLS Rv,Rv,#1; CMP.W Rv,#-1; BGT back to ADDS.
++        if add & 0xf800 != 0x3000 || shift != (0x0040 | (value as u16) * 9) ||
++            counter == value || half(4) != (0xf1b0 | value as u16) ||
++            half(6) != 0x3fff || half(8) != 0xdcfa { return; }
++
++        let word = self.regs[value];
++        let first = word << 1;
++        let mut iterations = *budget / 4;
++        if first != 0 { iterations = iterations.min(1 + u64::from(first.leading_zeros())); }
++        let shifted = if iterations >= 32 { 0 } else { word << iterations };
++        self.regs[value] = shifted;
++        self.regs[counter] = self.regs[counter].wrapping_add((iterations as u32).wrapping_mul(u32::from(add & 255)));
++        let (result, carry, overflow) = Self::add_with_carry(shifted, 0, true);
++        self.set_nzcv(result, carry, overflow);
++        if (shifted as i32) < 0 { self.regs[PC] = pc.wrapping_add(10); }
++        *budget -= iterations * 4;
 +    }
 +
 +    pub fn run_or_step(&mut self, mem: &mut impl GuestMem, ticks: Option<&mut u64>) -> CpuState {
-         match ticks {
--            None => self.step_one(mem),
++        let step = match ticks {
 +            None => self.step_recording_fault(mem),
              Some(budget) => loop {
 -                let st = self.step_one(mem);
++                let pc = self.regs[PC];
 +                let st = self.step_recording_fault(mem);
                  *budget = budget.saturating_sub(1);
++                if !cfg!(any(debug_assertions, feature = "interp_debug", feature = "interp_hb")) &&
++                    matches!(st, Step::Normal) && self.regs[PC].wrapping_add(8) == pc {
++                    self.run_shift_count_loop(mem, budget);
++                }
                  match st {
-                     CpuState::Normal if *budget > 0 => continue,
-@@ -533,7 +552,7 @@ impl InterpreterCpu {
+-                    CpuState::Normal if *budget > 0 => continue,
+-                    CpuState::Normal => return CpuState::Normal,
+-                    halt => return halt, // Svc / Error: return immediately
++                    Step::Normal if *budget > 0 => continue,
++                    halt => break halt,
+                 }
+             },
++        };
++        match step {
++            Step::Normal => CpuState::Normal,
++            Step::Svc => CpuState::Svc(self.svc_number),
++            Step::MemoryError => CpuState::Error(CpuError::MemoryError),
++            Step::UndefinedInstruction => CpuState::Error(CpuError::UndefinedInstruction),
++            Step::Breakpoint => CpuState::Error(CpuError::Breakpoint),
+         }
+     }
+ 
+@@ -533,20 +630,25 @@ impl InterpreterCpu {
          }
      }
  
 -    fn step_one(&mut self, mem: &mut Mem) -> CpuState {
-+    fn step_one(&mut self, mem: &mut impl GuestMem) -> CpuState {
++    fn step_one(&mut self, mem: &mut impl GuestMem) -> Step {
          let pc = self.regs[PC];
          let thumb = self.is_thumb();
  
+         // ---- instruction fetch (variable length) ----
+         let (insn, len): (u32, u32) = if thumb {
+-            let Some(hw0) = self.read_code_u16(mem, pc) else {
+-                return CpuState::Error(CpuError::MemoryError);
++            // Most Thumb-2 pairs live in one mapping. At a mapping boundary a
++            // 16-bit instruction only needs its own halfword, and a wide one
++            // may have its second halfword in the following mapping.
++            let pair = self.read_code_u32(mem, pc);
++            let Some(hw0) = pair.map(|word| word as u16).or_else(|| self.read_code_u16(mem, pc)) else {
++                return Step::MemoryError;
+             };
+             // Thumb-2 32-bit if top 5 bits are 0b11101 / 0b11110 / 0b11111.
+             let is32 = (hw0 & 0xf800) >= 0xe800;
+             if is32 {
+-                let Some(hw1) = self.read_code_u16(mem, pc + 2) else {
+-                    return CpuState::Error(CpuError::MemoryError);
++                let Some(hw1) = pair.map(|word| (word >> 16) as u16)
++                    .or_else(|| self.read_code_u16(mem, pc.wrapping_add(2))) else {
++                    return Step::MemoryError;
+                 };
+                 ((hw0 as u32) << 16 | hw1 as u32, 4)
+             } else {
+@@ -554,7 +656,7 @@ impl InterpreterCpu {
+             }
+         } else {
+             let Some(w) = self.read_code_u32(mem, pc) else {
+-                return CpuState::Error(CpuError::MemoryError);
++                return Step::MemoryError;
+             };
+             (w, 4)
+         };
+@@ -567,7 +669,7 @@ impl InterpreterCpu {
+         if !thumb && (insn & 0xff00_0000) == 0xef00_0000 {
+             let imm24 = insn & 0x00ff_ffff;
+             self.regs[PC] = pc.wrapping_add(4);
+-            return CpuState::Svc(imm24);
++            return self.supervisor_call(imm24);
+         }
+ 
+         // [TEX-FASTPATH] 摩尔庄园专用:-[CCTexture2D initWithImage:resolutionType:] 的
+@@ -612,7 +714,7 @@ impl InterpreterCpu {
+                 self.regs[1] = r1;
+                 self.set_nzcv(0, true, false);
+                 self.regs[PC] = 0x002e7126;
+-                return CpuState::Normal;
++                return Step::Normal;
+             }
+         }
+ 
+@@ -895,7 +997,7 @@ impl InterpreterCpu {
+                 );
+                 self.dump_trace();
+                 self.regs[PC] = pc;
+-                return CpuState::Error(CpuError::UndefinedInstruction);
++                return Step::UndefinedInstruction;
+             }
+         }
+ 
+@@ -905,7 +1007,7 @@ impl InterpreterCpu {
+         if thumb && len == 2 && (insn & 0xff00) == 0xbf00 && (insn & 0x000f) != 0 {
+             self.set_itstate((insn & 0x00ff) as u8);
+             self.regs[PC] = pc.wrapping_add(2);
+-            return CpuState::Normal;
++            return Step::Normal;
+         }
+         // Instructions inside an IT block take their condition from ITSTATE[7:4].
+         let in_it = self.in_it_block();
+@@ -913,7 +1015,7 @@ impl InterpreterCpu {
+             // Condition false: skip (advance PC + ITSTATE), do not execute.
+             self.regs[PC] = pc.wrapping_add(len);
+             self.it_advance();
+-            return CpuState::Normal;
++            return Step::Normal;
+         }
+ 
+         // ---- P1: dispatch to executors ----
+@@ -928,7 +1030,7 @@ impl InterpreterCpu {
+         };
+         if let Some(st) = handled {
+             // Advance ITSTATE after a normally-executed in-IT-block instruction.
+-            if in_it && matches!(st, CpuState::Normal) {
++            if in_it && matches!(st, Step::Normal) {
+                 self.it_advance();
+             }
+             return st;
+@@ -946,6 +1048,6 @@ impl InterpreterCpu {
+             insn
+         );
+         self.dump_trace();
+-        CpuState::Error(CpuError::UndefinedInstruction)
++        Step::UndefinedInstruction
+     }
+ }
 diff --git a/src/interpreter/thumb16.rs b/src/interpreter/thumb16.rs
-index 6525917..5d75634 100644
+index 6525917..8bc2ceb 100644
 --- a/src/interpreter/thumb16.rs
 +++ b/src/interpreter/thumb16.rs
-@@ -17,12 +17,12 @@
+@@ -16,13 +16,13 @@
+ //!  - IT blocks (`0xBF00..=0xBFFF` with cond nibble): another group.
  //!  - VFP / coprocessor: another group.
  
- use crate::{CpuError, CpuState};
+-use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
++use super::Step;
 +use crate::mem::GuestMem;
  
  const PC: usize = 15;
  
  impl super::InterpreterCpu {
 -    pub(super) fn exec_thumb16(&mut self, hw: u16, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    pub(super) fn exec_thumb16(&mut self, hw: u16, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    pub(super) fn exec_thumb16(&mut self, hw: u16, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let next = pc.wrapping_add(2);
          let hw = hw as u32;
  
+@@ -50,7 +50,7 @@ impl super::InterpreterCpu {
+                     self.set_reg(rd, res);
+                     self.set_nzcv_dp(res, c, v);
+                     self.regs[PC] = next;
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 if (opcode5 >> 1) == 0b0111 {
+                     // ADD/SUB immediate-3. bit9 selects: 0=ADD, 1=SUB.
+@@ -66,7 +66,7 @@ impl super::InterpreterCpu {
+                     self.set_reg(rd, res);
+                     self.set_nzcv_dp(res, c, v);
+                     self.regs[PC] = next;
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 // Otherwise: LSL/LSR/ASR (immediate). bits[12:11] = op2
+                 //   00 = LSL, 01 = LSR, 10 = ASR  (11 belongs to add/sub above,
+@@ -82,7 +82,7 @@ impl super::InterpreterCpu {
+                 self.set_reg(rd, res);
+                 self.set_nzcv_dp(res, c, self.flag_v());
+                 self.regs[PC] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+ 
+             // ============================================================
+@@ -117,7 +117,7 @@ impl super::InterpreterCpu {
+                     }
+                 }
+                 self.regs[PC] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+ 
+             // ============================================================
+@@ -141,9 +141,9 @@ impl super::InterpreterCpu {
+                 match self.data_r_u32(mem, addr) {
+                     Some(v) => {
+                         self.set_reg(rt, v);
+-                        Some(CpuState::Normal)
++                        Some(Step::Normal)
+                     }
+-                    None => Some(CpuState::Error(CpuError::MemoryError)),
++                    None => Some(Step::MemoryError),
+                 }
+             }
+ 
+@@ -166,14 +166,14 @@ impl super::InterpreterCpu {
+                     match self.data_r_u32(mem, addr) {
+                         Some(v) => {
+                             self.set_reg(rt, v);
+-                            Some(CpuState::Normal)
++                            Some(Step::Normal)
+                         }
+-                        None => Some(CpuState::Error(CpuError::MemoryError)),
++                        None => Some(Step::MemoryError),
+                     }
+                 } else if self.data_w_u32(mem, addr, self.get_reg(rt)) {
+-                    Some(CpuState::Normal)
++                    Some(Step::Normal)
+                 } else {
+-                    Some(CpuState::Error(CpuError::MemoryError))
++                    Some(Step::MemoryError)
+                 }
+             }
+ 
+@@ -191,14 +191,14 @@ impl super::InterpreterCpu {
+                     match self.data_r_u8(mem, addr) {
+                         Some(v) => {
+                             self.set_reg(rt, v as u32);
+-                            Some(CpuState::Normal)
++                            Some(Step::Normal)
+                         }
+-                        None => Some(CpuState::Error(CpuError::MemoryError)),
++                        None => Some(Step::MemoryError),
+                     }
+                 } else if self.data_w_u8(mem, addr, self.get_reg(rt) as u8) {
+-                    Some(CpuState::Normal)
++                    Some(Step::Normal)
+                 } else {
+-                    Some(CpuState::Error(CpuError::MemoryError))
++                    Some(Step::MemoryError)
+                 }
+             }
+ 
+@@ -216,14 +216,14 @@ impl super::InterpreterCpu {
+                     match self.data_r_u16(mem, addr) {
+                         Some(v) => {
+                             self.set_reg(rt, v as u32);
+-                            Some(CpuState::Normal)
++                            Some(Step::Normal)
+                         }
+-                        None => Some(CpuState::Error(CpuError::MemoryError)),
++                        None => Some(Step::MemoryError),
+                     }
+                 } else if self.data_w_u16(mem, addr, self.get_reg(rt) as u16) {
+-                    Some(CpuState::Normal)
++                    Some(Step::Normal)
+                 } else {
+-                    Some(CpuState::Error(CpuError::MemoryError))
++                    Some(Step::MemoryError)
+                 }
+             }
+ 
+@@ -240,14 +240,14 @@ impl super::InterpreterCpu {
+                     match self.data_r_u32(mem, addr) {
+                         Some(v) => {
+                             self.set_reg(rt, v);
+-                            Some(CpuState::Normal)
++                            Some(Step::Normal)
+                         }
+-                        None => Some(CpuState::Error(CpuError::MemoryError)),
++                        None => Some(Step::MemoryError),
+                     }
+                 } else if self.data_w_u32(mem, addr, self.get_reg(rt)) {
+-                    Some(CpuState::Normal)
++                    Some(Step::Normal)
+                 } else {
+-                    Some(CpuState::Error(CpuError::MemoryError))
++                    Some(Step::MemoryError)
+                 }
+             }
+ 
+@@ -267,7 +267,7 @@ impl super::InterpreterCpu {
+                     self.set_reg(rd, v);
+                 }
+                 self.regs[PC] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+ 
+             // ============================================================
+@@ -288,13 +288,13 @@ impl super::InterpreterCpu {
+                 if cond == 0xe {
+                     // UDF (permanently undefined)
+                     self.regs[PC] = next;
+-                    return Some(CpuState::Error(CpuError::UndefinedInstruction));
++                    return Some(Step::UndefinedInstruction);
+                 }
+                 if cond == 0xf {
+                     // SVC #imm8
+                     let imm8 = hw & 0xff;
+                     self.regs[PC] = next;
+-                    return Some(CpuState::Svc(imm8));
++                    return Some(self.supervisor_call(imm8));
+                 }
+                 // B<cond> label  (imm8 << 1, sign-extended, relative to PC+4)
+                 let imm32 = (((hw & 0xff) as i8 as i32) << 1) as u32;
+@@ -304,7 +304,7 @@ impl super::InterpreterCpu {
+                 } else {
+                     self.regs[PC] = next;
+                 }
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+ 
+             // ============================================================
+@@ -320,7 +320,7 @@ impl super::InterpreterCpu {
+                 let signed = ((imm11 << 1) as i32) << 20 >> 20; // sign-extend bit 11→bit31
+                 let target = self.get_reg(15).wrapping_add(signed as u32);
+                 self.bx_write_pc(target | 1);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+ 
+             // 0b1111: Thumb-32 (BL/BLX/coproc/etc.) → not us
+@@ -331,7 +331,7 @@ impl super::InterpreterCpu {
+     // ----------------------------------------------------------------
+     // 0x4000-0x43FF: data-processing (register)
+     // ----------------------------------------------------------------
+-    fn dp_register(&mut self, hw: u32, next: u32) -> Option<CpuState> {
++    fn dp_register(&mut self, hw: u32, next: u32) -> Option<Step> {
+         let op = (hw >> 6) & 0xf;
+         let rdn = (hw & 7) as usize; // Rd / Rdn
+         let rm = ((hw >> 3) & 7) as usize; // Rm / Rs
+@@ -469,13 +469,13 @@ impl super::InterpreterCpu {
+             self.cpsr = (self.cpsr & !0xf000_0000) | saved_nzcv;
+         }
+         self.regs[PC] = next;
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ----------------------------------------------------------------
+     // 0x4400-0x47FF: special data instructions, branch/exchange
+     // ----------------------------------------------------------------
+-    fn special_data(&mut self, hw: u32, pc: u32, next: u32) -> Option<CpuState> {
++    fn special_data(&mut self, hw: u32, pc: u32, next: u32) -> Option<Step> {
+         let op = (hw >> 8) & 3; // bits[9:8]
+         // Rm is bits[6:3] (full 4-bit register number).
+         let rm = ((hw >> 3) & 0xf) as usize;
+@@ -495,7 +495,7 @@ impl super::InterpreterCpu {
+                     self.set_reg(rdn, res);
+                     self.regs[PC] = next;
+                 }
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b01 => {
+                 // CMP Rn, Rm  (high registers); sets flags
+@@ -503,7 +503,7 @@ impl super::InterpreterCpu {
+                     Self::add_with_carry(self.get_reg(rdn), !self.get_reg(rm), true);
+                 self.set_nzcv(res, c, v);
+                 self.regs[PC] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b10 => {
+                 // MOV Rd, Rm  (high registers; no flags)
+@@ -516,7 +516,7 @@ impl super::InterpreterCpu {
+                     self.set_reg(rdn, v);
+                     self.regs[PC] = next;
+                 }
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             _ => {
+                 // 0b11: BX / BLX (register).  bit7 selects BLX (link).
+@@ -528,7 +528,7 @@ impl super::InterpreterCpu {
+                 }
+                 self.bx_write_pc(target);
+                 let _ = pc;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+         }
+     }
 @@ -536,7 +536,7 @@ impl super::InterpreterCpu {
      // ----------------------------------------------------------------
      // 0x5000-0x5FFF: load/store register offset
      // ----------------------------------------------------------------
 -    fn ldst_reg_offset(&mut self, hw: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn ldst_reg_offset(&mut self, hw: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn ldst_reg_offset(&mut self, hw: u32, next: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let op = (hw >> 9) & 7; // bits[11:9]
          let rm = ((hw >> 6) & 7) as usize;
          let rn = ((hw >> 3) & 7) as usize;
-@@ -618,7 +618,7 @@ impl super::InterpreterCpu {
+@@ -609,16 +609,16 @@ impl super::InterpreterCpu {
+             }
+         };
+         if ok {
+-            Some(CpuState::Normal)
++            Some(Step::Normal)
+         } else {
+-            Some(CpuState::Error(CpuError::MemoryError))
++            Some(Step::MemoryError)
+         }
+     }
+ 
      // ----------------------------------------------------------------
      // 0xB000-0xBFFF: miscellaneous 16-bit instructions
      // ----------------------------------------------------------------
 -    fn misc(&mut self, hw: u32, pc: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn misc(&mut self, hw: u32, pc: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn misc(&mut self, hw: u32, pc: u32, next: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let top = (hw >> 8) & 0xf; // bits[11:8]
          match top {
              0b0000 => {
-@@ -737,7 +737,7 @@ impl super::InterpreterCpu {
+@@ -632,7 +632,7 @@ impl super::InterpreterCpu {
+                 };
+                 self.set_reg(13, v);
+                 self.regs[PC] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b0001 | 0b0011 | 0b1001 | 0b1011 => {
+                 // CBZ / CBNZ  (1011 x0 i1 1 imm5 Rn ; bit11 = nonzero, bit8 = i)
+@@ -652,7 +652,7 @@ impl super::InterpreterCpu {
+                 } else {
+                     self.regs[PC] = next;
+                 }
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b0010 => {
+                 // SXTH/SXTB/UXTH/UXTB  (bits[7:6] select)
+@@ -667,7 +667,7 @@ impl super::InterpreterCpu {
+                 };
+                 self.set_reg(rd, res);
+                 self.regs[PC] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b0100 | 0b0101 | 0b1100 | 0b1101 => {
+                 // PUSH (0b010) / POP (0b110): bit11 = L (1=POP).
+@@ -706,17 +706,17 @@ impl super::InterpreterCpu {
+                     _ => {
+                         // 0b10 not a valid REV op here → undefined
+                         self.regs[PC] = next;
+-                        return Some(CpuState::Error(CpuError::UndefinedInstruction));
++                        return Some(Step::UndefinedInstruction);
+                     }
+                 };
+                 self.set_reg(rd, res);
+                 self.regs[PC] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b1110 => {
+                 // BKPT #imm8
+                 self.regs[PC] = next;
+-                Some(CpuState::Error(CpuError::Breakpoint))
++                Some(Step::Breakpoint)
+             }
+             0b1111 => {
+                 // IT and hints (NOP/YIELD/WFE/WFI/SEV).
+@@ -726,7 +726,7 @@ impl super::InterpreterCpu {
+                 } else {
+                     // Hints: treat as NOP.
+                     self.regs[PC] = next;
+-                    Some(CpuState::Normal)
++                    Some(Step::Normal)
+                 }
+             }
+             _ => {
+@@ -737,62 +737,34 @@ impl super::InterpreterCpu {
      }
  
      /// PUSH: store registers in `list` to a full-descending stack at SP.
 -    fn push(&mut self, list: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn push(&mut self, list: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn push(&mut self, list: u32, next: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let count = list.count_ones();
          let sp = self.get_reg(13);
          let start = sp.wrapping_sub(4 * count);
-@@ -759,7 +759,7 @@ impl super::InterpreterCpu {
+-        let mut addr = start;
+-        for i in 0..16 {
+-            if list & (1 << i) != 0 {
+-                // Lowest-numbered register at lowest address.
+-                if !self.data_w_u32(mem, addr, self.get_reg(i)) {
+-                    self.set_reg(13, start);
+-                    self.regs[PC] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
+-                }
+-                addr = addr.wrapping_add(4);
+-            }
+-        }
++        let written = self.store_registers(mem, start, list);
+         self.set_reg(13, start);
+         self.regs[PC] = next;
+-        Some(CpuState::Normal)
++        Some(if written.is_ok() { Step::Normal } else { Step::MemoryError })
      }
  
      /// POP: load registers in `list` from a full-descending stack at SP.
 -    fn pop(&mut self, list: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn pop(&mut self, list: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn pop(&mut self, list: u32, next: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let count = list.count_ones();
          let sp = self.get_reg(13);
-         let mut addr = sp;
-@@ -792,7 +792,7 @@ impl super::InterpreterCpu {
+-        let mut addr = sp;
+-        let new_sp = sp.wrapping_add(4 * count);
+-        let mut pc_target: Option<u32> = None;
+-        for i in 0..16 {
+-            if list & (1 << i) != 0 {
+-                let Some(v) = self.data_r_u32(mem, addr) else {
+-                    self.set_reg(13, new_sp);
+-                    self.regs[PC] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
+-                };
+-                if i == 15 {
+-                    pc_target = Some(v);
+-                } else {
+-                    self.set_reg(i, v);
+-                }
+-                addr = addr.wrapping_add(4);
+-            }
+-        }
+-        self.set_reg(13, new_sp);
+-        if let Some(t) = pc_target {
+-            self.bx_write_pc(t);
+-        } else {
+-            self.regs[PC] = next;
++        let loaded = self.load_registers(mem, sp, list);
++        self.set_reg(13, sp.wrapping_add(4 * count));
++        self.regs[PC] = next;
++        match loaded {
++            Ok(Some(target)) => { self.bx_write_pc(target); Some(Step::Normal) }
++            Ok(None) => Some(Step::Normal),
++            Err(()) => Some(Step::MemoryError),
+         }
+-        Some(CpuState::Normal)
+     }
+ 
      // ----------------------------------------------------------------
      // 0xC000-0xCFFF: LDM/STM (increment after)
      // ----------------------------------------------------------------
 -    fn ldm_stm(&mut self, hw: u32, next: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn ldm_stm(&mut self, hw: u32, next: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn ldm_stm(&mut self, hw: u32, next: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let load = (hw >> 11) & 1 != 0;
          let rn = ((hw >> 8) & 7) as usize;
          let list = hw & 0xff;
+@@ -801,41 +773,14 @@ impl super::InterpreterCpu {
+         let new_base = base.wrapping_add(4 * count);
+         // Writeback unless (LDM and Rn in list): then no writeback.
+         let wback = !(load && (list & (1 << rn) != 0));
+-        let mut addr = base;
+-
+-        if load {
+-            for i in 0..8 {
+-                if list & (1 << i) != 0 {
+-                    let Some(v) = self.data_r_u32(mem, addr) else {
+-                        if wback {
+-                            self.set_reg(rn, new_base);
+-                        }
+-                        self.regs[PC] = next;
+-                        return Some(CpuState::Error(CpuError::MemoryError));
+-                    };
+-                    self.set_reg(i, v);
+-                    addr = addr.wrapping_add(4);
+-                }
+-            }
++        let completed = if load {
++            self.load_registers(mem, base, list).is_ok()
+         } else {
+-            for i in 0..8 {
+-                if list & (1 << i) != 0 {
+-                    if !self.data_w_u32(mem, addr, self.get_reg(i)) {
+-                        if wback {
+-                            self.set_reg(rn, new_base);
+-                        }
+-                        self.regs[PC] = next;
+-                        return Some(CpuState::Error(CpuError::MemoryError));
+-                    }
+-                    addr = addr.wrapping_add(4);
+-                }
+-            }
+-        }
+-        if wback {
+-            self.set_reg(rn, new_base);
+-        }
++            self.store_registers(mem, base, list).is_ok()
++        };
++        if wback { self.set_reg(rn, new_base); }
+         self.regs[PC] = next;
+-        Some(CpuState::Normal)
++        Some(if completed { Step::Normal } else { Step::MemoryError })
+     }
+ }
+ 
 diff --git a/src/interpreter/thumb32.rs b/src/interpreter/thumb32.rs
-index 3f8f4cf..e50c9e8 100644
+index 3f8f4cf..eca3add 100644
 --- a/src/interpreter/thumb32.rs
 +++ b/src/interpreter/thumb32.rs
-@@ -22,7 +22,7 @@
+@@ -21,8 +21,8 @@
+ //!   * `Some(Error(MemoryError))` — a load/store faulted; PC advanced first.
  
  use super::InterpreterCpu;
- use crate::{CpuError, CpuState};
+-use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
++use super::Step;
 +use crate::mem::GuestMem;
  
  impl InterpreterCpu {
      /// Decode + execute a 32-bit Thumb-2 instruction.
-@@ -33,7 +33,7 @@ impl InterpreterCpu {
+@@ -33,8 +33,8 @@ impl InterpreterCpu {
          hw0: u16,
          hw1: u16,
          pc: u32,
 -        mem: &mut Mem,
+-    ) -> Option<CpuState> {
 +        mem: &mut impl GuestMem,
-     ) -> Option<CpuState> {
++    ) -> Option<Step> {
          let insn = ((hw0 as u32) << 16) | hw1 as u32;
  
-@@ -386,7 +386,7 @@ impl InterpreterCpu {
+         // Top-level split per ARM ARM A6.3: bits[15:11] of hw0 select the class.
+@@ -124,7 +124,7 @@ impl InterpreterCpu {
+     //  Data-processing: immediate (op1 == 0b10, op == 0)
+     //  Covers modified-immediate and plain-binary-immediate.
+     // ===================================================================
+-    fn t32_data_immediate(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn t32_data_immediate(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let i = (insn >> 26) & 1; // hw0 bit 10
+         let op = (insn >> 20) & 0x1f; // hw0[9:4] minus top? actually insn[24:20]
+         let rn = ((insn >> 16) & 0xf) as usize;
+@@ -158,7 +158,7 @@ impl InterpreterCpu {
+                     self.set_reg(rd, self.get_reg(rn).wrapping_add(imm12));
+                 }
+                 self.regs[15] = pc.wrapping_add(4);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b00100 => {
+                 // MOVW (T3): imm16 = imm4:i:imm3:imm8
+@@ -166,7 +166,7 @@ impl InterpreterCpu {
+                 let imm16 = (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8;
+                 self.set_reg(rd, imm16);
+                 self.regs[15] = pc.wrapping_add(4);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b01010 => {
+                 // SUBW (SUB imm12, T4) / ADR (sub form, if rn==15)
+@@ -178,7 +178,7 @@ impl InterpreterCpu {
+                     self.set_reg(rd, self.get_reg(rn).wrapping_sub(imm12));
+                 }
+                 self.regs[15] = pc.wrapping_add(4);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b01100 => {
+                 // MOVT (T1): top imm16 into rd[31:16]
+@@ -187,7 +187,7 @@ impl InterpreterCpu {
+                 let cur = self.get_reg(rd) & 0x0000_ffff;
+                 self.set_reg(rd, cur | (imm16 << 16));
+                 self.regs[15] = pc.wrapping_add(4);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b10100 => {
+                 // SBFX (T1)
+@@ -199,7 +199,7 @@ impl InterpreterCpu {
+                 let res = Self::sign_extend(field, width);
+                 self.set_reg(rd, res);
+                 self.regs[15] = pc.wrapping_add(4);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b10110 => {
+                 // BFI / BFC (T1). msb in imm5 field (insn[4:0]); lsb same as above.
+@@ -207,7 +207,7 @@ impl InterpreterCpu {
+                 let msb = insn & 0x1f;
+                 if msb < lsb {
+                     self.regs[15] = pc.wrapping_add(4);
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 let width = msb - lsb + 1;
+                 let mask = if width >= 32 {
+@@ -224,7 +224,7 @@ impl InterpreterCpu {
+                 };
+                 self.set_reg(rd, dest | src);
+                 self.regs[15] = pc.wrapping_add(4);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b11100 => {
+                 // UBFX (T1)
+@@ -240,7 +240,7 @@ impl InterpreterCpu {
+                 let res = (val >> lsb) & mask;
+                 self.set_reg(rd, res);
+                 self.regs[15] = pc.wrapping_add(4);
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             _ => None,
+         }
+@@ -257,7 +257,7 @@ impl InterpreterCpu {
+         imm32: u32,
+         carry: bool,
+         pc: u32,
+-    ) -> Option<CpuState> {
++    ) -> Option<Step> {
+         let n = self.get_reg(rn);
+         match op4 {
+             0b0000 => {
+@@ -379,14 +379,14 @@ impl InterpreterCpu {
+             _ => return None,
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ===================================================================
      //  op1 == 0b01 : Load/store multiple, dual, exclusive, table branch,
      //  and data-processing (shifted register).
      // ===================================================================
 -    fn t32_ldstm_dp_reg(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldstm_dp_reg(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn t32_ldstm_dp_reg(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          // op1==01 sub-classes (ARM ARM A6.3):
          //   insn[25]==1            -> data-processing (shifted register)
          //   insn[25]==0, bit22==0  -> load/store multiple (LDM/STM, bit22 always 0)
@@ -298,55 +1329,433 @@ index 3f8f4cf..e50c9e8 100644
  
      /// LDM/STM (and PUSH.W/POP.W) — T2 encodings.
 -    fn t32_ldstm(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldstm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn t32_ldstm(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let op = (insn >> 23) & 0b11; // insn[24:23]
          let w = (insn >> 21) & 1 != 0;
          let l = (insn >> 20) & 1 != 0;
-@@ -497,7 +497,7 @@ impl InterpreterCpu {
+@@ -445,45 +445,19 @@ impl InterpreterCpu {
+ 
+         let _ = before;
+         // For IA: addresses go base, base+4, ...; for DB: base-4*n, ..., base-4.
+-        let mut addr = addr_start;
+-        // Writeback BEFORE memory if it's STM with wback (the stored value of rn,
+-        // if in list, is the original). ARM ARM: for STM, if rn is in list and is
+-        // not the lowest-numbered, the stored value is UNKNOWN — we store the
+-        // original base for simplicity (matches common cases). Apply wback after.
+-        for r in 0..16 {
+-            if reglist & (1 << r) == 0 {
+-                continue;
+-            }
+-            if l {
+-                // load
+-                let Some(v) = self.data_r_u32(mem, addr) else {
+-                    self.regs[15] = pc.wrapping_add(4);
+-                    return Some(CpuState::Error(CpuError::MemoryError));
+-                };
+-                if r == 15 {
+-                    // LDM with PC in list: interworking branch.
+-                    if w {
+-                        self.set_reg(rn, new_base);
+-                    }
+-                    self.bx_write_pc(v);
+-                    return Some(CpuState::Normal);
+-                }
+-                self.set_reg(r as usize, v);
+-            } else {
+-                // store
+-                let val = self.get_reg(r as usize);
+-                if !self.data_w_u32(mem, addr, val) {
+-                    self.regs[15] = pc.wrapping_add(4);
+-                    return Some(CpuState::Error(CpuError::MemoryError));
+-                }
+-            }
+-            addr = addr.wrapping_add(4);
+-        }
+-        if w {
+-            self.set_reg(rn, new_base);
+-        }
+-        self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        let result = if l {
++            self.load_registers(mem, addr_start, reglist)
++        } else {
++            self.store_registers(mem, addr_start, reglist).map(|_| None)
++        };
++        let Ok(target) = result else {
++            self.regs[15] = pc.wrapping_add(4);
++            return Some(Step::MemoryError);
++        };
++        if w { self.set_reg(rn, new_base); }
++        if let Some(target) = target { self.bx_write_pc(target); }
++        else { self.regs[15] = pc.wrapping_add(4); }
++        Some(Step::Normal)
+     }
+ 
+     /// Load/store exclusive (LDREX/STREX{,B,H,D}) and table branch (TBB/TBH).
+@@ -497,8 +471,8 @@ impl InterpreterCpu {
          rt2: usize,
          insn: u32,
          pc: u32,
 -        mem: &mut Mem,
+-    ) -> Option<CpuState> {
 +        mem: &mut impl GuestMem,
-     ) -> Option<CpuState> {
++    ) -> Option<Step> {
          let next = pc.wrapping_add(4);
          let base = self.get_reg(rn);
-@@ -615,7 +615,7 @@ impl InterpreterCpu {
+         match op5 {
+@@ -508,7 +482,7 @@ impl InterpreterCpu {
+                 let res = if self.excl_check_clear(addr) {
+                     if !self.data_w_u32(mem, addr, self.get_reg(rt)) {
+                         self.regs[15] = next;
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     }
+                     0
+                 } else {
+@@ -516,19 +490,19 @@ impl InterpreterCpu {
+                 };
+                 self.set_reg(rt2, res);
+                 self.regs[15] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b00101 => {
+                 // LDREX Rt, [Rn, #imm8<<2]
+                 let addr = base.wrapping_add((insn & 0xff) << 2);
+                 let Some(v) = self.data_r_u32(mem, addr) else {
+                     self.regs[15] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
++                    return Some(Step::MemoryError);
+                 };
+                 self.set_reg(rt, v);
+                 self.excl_set(addr);
+                 self.regs[15] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             0b01100 | 0b01101 => {
+                 let load = op5 & 1 != 0;
+@@ -541,18 +515,18 @@ impl InterpreterCpu {
+                     let off = if op3 == 1 {
+                         let Some(h) = self.data_r_u16(mem, tbase.wrapping_add(idx << 1)) else {
+                             self.regs[15] = next;
+-                            return Some(CpuState::Error(CpuError::MemoryError));
++                            return Some(Step::MemoryError);
+                         };
+                         h as u32
+                     } else {
+                         let Some(b) = self.data_r_u8(mem, tbase.wrapping_add(idx)) else {
+                             self.regs[15] = next;
+-                            return Some(CpuState::Error(CpuError::MemoryError));
++                            return Some(Step::MemoryError);
+                         };
+                         b as u32
+                     };
+                     self.bx_write_pc((self.get_reg(15).wrapping_add(off << 1)) | 1);
+-                    return Some(CpuState::Normal);
++                    return Some(Step::Normal);
+                 }
+                 // LDREX{B,H,D} / STREX{B,H,D}: addr = [Rn], no offset.
+                 if load {
+@@ -560,25 +534,25 @@ impl InterpreterCpu {
+                         0b0100 => {
+                             let Some(v) = self.data_r_u8(mem, base) else {
+                                 self.regs[15] = next;
+-                                return Some(CpuState::Error(CpuError::MemoryError));
++                                return Some(Step::MemoryError);
+                             };
+                             self.set_reg(rt, v as u32);
+                         }
+                         0b0101 => {
+                             let Some(v) = self.data_r_u16(mem, base) else {
+                                 self.regs[15] = next;
+-                                return Some(CpuState::Error(CpuError::MemoryError));
++                                return Some(Step::MemoryError);
+                             };
+                             self.set_reg(rt, v as u32);
+                         }
+                         0b0111 => {
+                             let Some(v0) = self.data_r_u32(mem, base) else {
+                                 self.regs[15] = next;
+-                                return Some(CpuState::Error(CpuError::MemoryError));
++                                return Some(Step::MemoryError);
+                             };
+                             let Some(v1) = self.data_r_u32(mem, base.wrapping_add(4)) else {
+                                 self.regs[15] = next;
+-                                return Some(CpuState::Error(CpuError::MemoryError));
++                                return Some(Step::MemoryError);
+                             };
+                             self.set_reg(rt, v0);
+                             self.set_reg(rt2, v1);
+@@ -599,7 +573,7 @@ impl InterpreterCpu {
+                         };
+                         if !ok {
+                             self.regs[15] = next;
+-                            return Some(CpuState::Error(CpuError::MemoryError));
++                            return Some(Step::MemoryError);
+                         }
+                         0
+                     } else {
+@@ -608,14 +582,14 @@ impl InterpreterCpu {
+                     self.set_reg(rd, res);
+                 }
+                 self.regs[15] = next;
+-                Some(CpuState::Normal)
++                Some(Step::Normal)
+             }
+             _ => None,
+         }
      }
  
      /// LDRD/STRD (immediate), T1. Also covers STRD/LDRD literal for LDRD.
 -    fn t32_ldrd_strd(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldrd_strd(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn t32_ldrd_strd(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          // Must be the dual form: insn[24:20] = 1PU1W0(L) with bit20=L, and
          // op1==01, op2 in {01x}. Exclude exclusive/table-branch (op2==00x here
          // is filtered out by caller; we still guard bit 22).
-@@ -828,7 +828,7 @@ impl InterpreterCpu {
+@@ -654,11 +628,11 @@ impl InterpreterCpu {
+             // LDRD
+             let Some(v0) = self.data_r_u32(mem, addr) else {
+                 self.regs[15] = pc.wrapping_add(4);
+-                return Some(CpuState::Error(CpuError::MemoryError));
++                return Some(Step::MemoryError);
+             };
+             let Some(v1) = self.data_r_u32(mem, addr.wrapping_add(4)) else {
+                 self.regs[15] = pc.wrapping_add(4);
+-                return Some(CpuState::Error(CpuError::MemoryError));
++                return Some(Step::MemoryError);
+             };
+             self.set_reg(rt, v0);
+             self.set_reg(rt2, v1);
+@@ -668,25 +642,25 @@ impl InterpreterCpu {
+             let v1 = self.get_reg(rt2);
+             if !self.data_w_u32(mem, addr, v0) {
+                 self.regs[15] = pc.wrapping_add(4);
+-                return Some(CpuState::Error(CpuError::MemoryError));
++                return Some(Step::MemoryError);
+             }
+             if !self.data_w_u32(mem, addr.wrapping_add(4), v1) {
+                 self.regs[15] = pc.wrapping_add(4);
+-                return Some(CpuState::Error(CpuError::MemoryError));
++                return Some(Step::MemoryError);
+             }
+         }
+         if wbit {
+             self.set_reg(rn, offset_addr);
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ===================================================================
+     //  Data-processing (shifted register), op1 == 01, bit25 == 1.
+     //  Also reached for the shifted-reg DP encodings (A6.3.11).
+     // ===================================================================
+-    fn t32_dp_shifted_reg(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn t32_dp_shifted_reg(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let op4 = (insn >> 21) & 0xf;
+         let s = (insn >> 20) & 1 != 0;
+         let rn = ((insn >> 16) & 0xf) as usize;
+@@ -821,14 +795,14 @@ impl InterpreterCpu {
+             _ => return None,
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ===================================================================
      //  op1 == 0b11 : Load/store single, data-processing (register),
      //  multiply, long multiply, misc.
      // ===================================================================
 -    fn t32_ldst_single_dp_mul(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldst_single_dp_mul(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn t32_ldst_single_dp_mul(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          // Coprocessor / Advanced SIMD / VFP space: insn[26]==1.
          if (insn >> 26) & 1 != 0 {
              return self.exec_vfp(insn, pc, mem);
-@@ -872,7 +872,7 @@ impl InterpreterCpu {
+@@ -872,7 +846,7 @@ impl InterpreterCpu {
      ///   insn[23]==1 → imm12 positive-offset form (P=1,U=1,W=0); also literal.
      ///   insn[23]==0 → register-offset form (insn[11:6]==000000) or
      ///                 imm8 index/wback form (insn[11]==1, P/U/W = insn[10:8]).
 -    fn t32_ldst_single(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn t32_ldst_single(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn t32_ldst_single(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let rn = ((insn >> 16) & 0xf) as usize;
          let rt = ((insn >> 12) & 0xf) as usize;
          let l = (insn >> 20) & 1 != 0;
+@@ -950,7 +924,7 @@ impl InterpreterCpu {
+                 1 => {
+                     let Some(b) = self.data_r_u8(mem, addr) else {
+                         self.regs[15] = pc.wrapping_add(4);
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     };
+                     if is_signed {
+                         Self::sign_extend(b as u32, 8)
+@@ -961,7 +935,7 @@ impl InterpreterCpu {
+                 2 => {
+                     let Some(h) = self.data_r_u16(mem, addr) else {
+                         self.regs[15] = pc.wrapping_add(4);
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     };
+                     if is_signed {
+                         Self::sign_extend(h as u32, 16)
+@@ -972,7 +946,7 @@ impl InterpreterCpu {
+                 _ => {
+                     let Some(w) = self.data_r_u32(mem, addr) else {
+                         self.regs[15] = pc.wrapping_add(4);
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     };
+                     w
+                 }
+@@ -982,7 +956,7 @@ impl InterpreterCpu {
+             }
+             if rt == 15 {
+                 self.bx_write_pc(loaded);
+-                return Some(CpuState::Normal);
++                return Some(Step::Normal);
+             }
+             self.set_reg(rt, loaded);
+         } else {
+@@ -995,18 +969,18 @@ impl InterpreterCpu {
+             };
+             if !ok {
+                 self.regs[15] = pc.wrapping_add(4);
+-                return Some(CpuState::Error(CpuError::MemoryError));
++                return Some(Step::MemoryError);
+             }
+             if do_wback {
+                 self.set_reg(rn, wback_addr);
+             }
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     /// Data-processing (register) + misc (CLZ/RBIT/REV/QADD/extends).
+-    fn t32_dp_reg_misc(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn t32_dp_reg_misc(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let op1 = (insn >> 20) & 0xf; // insn[23:20]
+         let op2 = (insn >> 4) & 0xf; // insn[7:4]
+         let rn = ((insn >> 16) & 0xf) as usize;
+@@ -1033,7 +1007,7 @@ impl InterpreterCpu {
+                 self.set_nzcv(res, c, self.flag_v());
+             }
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         if bit23 == 0 && (op2 & 0b1000) != 0 {
+@@ -1111,7 +1085,7 @@ impl InterpreterCpu {
+             };
+             self.set_reg(rd, res);
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // CLZ: insn[23:20]==1011, insn[7:4]==1000. rn==rm (both = Rm).
+@@ -1119,7 +1093,7 @@ impl InterpreterCpu {
+             let res = self.get_reg(rm).leading_zeros();
+             self.set_reg(rd, res);
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         // REV / REV16 / RBIT / REVSH: insn[23:20]==1001, op2 in 1000..1011.
+         if op1 == 0b1001 {
+@@ -1140,13 +1114,13 @@ impl InterpreterCpu {
+             };
+             self.set_reg(rd, res);
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         None
+     }
+ 
+     /// Multiply (MUL/MLA/MLS) and long multiply (SMULL/UMULL/SMLAL/UMLAL).
+-    fn t32_multiply(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn t32_multiply(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let op1 = (insn >> 20) & 0b111; // insn[22:20]
+         let rn = ((insn >> 16) & 0xf) as usize;
+         let ra = ((insn >> 12) & 0xf) as usize; // also RdLo for long
+@@ -1250,7 +1224,7 @@ impl InterpreterCpu {
+             };
+             self.set_reg(rd, res);
+             self.regs[15] = pc.wrapping_add(4);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // Long multiply: insn[22:20] selects.
+@@ -1320,13 +1294,13 @@ impl InterpreterCpu {
+             _ => return None,
+         }
+         self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ===================================================================
+     //  op1 == 0b10, op == 1 : Branches and miscellaneous control.
+     // ===================================================================
+-    fn t32_branches(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn t32_branches(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         // hw1 layout for branches (hw1 = insn[15:0]):
+         //   hw1[15] = 1
+         //   hw1[14] = J1-position bit that, together with hw1[12], selects form:
+@@ -1360,7 +1334,7 @@ impl InterpreterCpu {
+                 self.set_reg(14, pc.wrapping_add(4) | 1);
+             }
+             self.bx_write_pc(target | 1);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // hw1[12] == 0, hw1[14] == 1 : BLX (immediate, T2) — call into ARM state.
+@@ -1376,7 +1350,7 @@ impl InterpreterCpu {
+             let target = (self.get_reg(15) & !3).wrapping_add(offset);
+             self.set_reg(14, pc.wrapping_add(4) | 1); // LR = return | Thumb
+             self.bx_write_pc(target);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // hw1[12] == 0, hw1[14] == 0 : conditional branch (T3) or misc-control / hints.
+@@ -1393,7 +1367,7 @@ impl InterpreterCpu {
+             } else {
+                 self.regs[15] = pc.wrapping_add(4);
+             }
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // cond == 0b111x : misc-control (DMB/DSB/ISB), hints (NOP.W/hint), and
+@@ -1401,7 +1375,7 @@ impl InterpreterCpu {
+         // treat the whole region as no-op and advance. (MSR/MRS/CPS etc. are
+         // unlikely in this app's hot path — leave to another group if needed.)
+         self.regs[15] = pc.wrapping_add(4);
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ }
+ 
 diff --git a/src/interpreter/vfp.rs b/src/interpreter/vfp.rs
-index 6482e6d..be7e897 100644
+index 6482e6d..85700a2 100644
 --- a/src/interpreter/vfp.rs
 +++ b/src/interpreter/vfp.rs
-@@ -21,7 +21,7 @@
+@@ -20,8 +20,8 @@
+ //! VLD1 / VST1. Anything not yet implemented returns None → `[INTERP-UNIMPL]`.
  
  use super::InterpreterCpu;
- use crate::{CpuError, CpuState};
+-use crate::{CpuError, CpuState};
 -use crate::mem::Mem;
++use super::Step;
 +use crate::mem::GuestMem;
  
  /// VFPExpandImm (ARM ARM A7.5.1): expand an 8-bit immediate to f32 / f64 bits.
@@ -356,7 +1765,7 @@ index 6482e6d..be7e897 100644
      /// VFP / Advanced-SIMD instruction space. Decodes bits[27:0]. Returns None
      /// for non-FP coprocessors and sub-encodings not yet implemented.
 -    pub(super) fn exec_vfp(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    pub(super) fn exec_vfp(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    pub(super) fn exec_vfp(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let pfx = insn >> 24; // top byte: ARM cond<<4|… or Thumb 0xE_/0xF_ prefix
  
          // ---- Advanced SIMD (NEON) ----
@@ -365,14 +1774,127 @@ index 6482e6d..be7e897 100644
  
      /// VLDM, VSTM, VLDR, VSTR, VPUSH, VPOP (+ the P=U=W=0 64-bit VMOV transfer).
 -    fn vfp_ext_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn vfp_ext_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn vfp_ext_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let next = pc.wrapping_add(4);
          let p = (insn >> 24) & 1;
          let u = (insn >> 23) & 1;
-@@ -437,6 +437,55 @@ impl InterpreterCpu {
+@@ -124,19 +124,19 @@ impl InterpreterCpu {
+                 if l == 1 {
+                     let Some(v) = self.data_r_u32(mem, addr) else {
+                         self.regs[15] = next;
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     };
+                     self.set_sreg(dreg, v);
+                 } else if !self.data_w_u32(mem, addr, self.get_sreg(dreg)) {
+                     self.regs[15] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
++                    return Some(Step::MemoryError);
+                 }
+             } else if l == 1 {
+                 let (Some(lo), Some(hi)) =
+                     (self.data_r_u32(mem, addr), self.data_r_u32(mem, addr.wrapping_add(4)))
+                 else {
+                     self.regs[15] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
++                    return Some(Step::MemoryError);
+                 };
+                 self.set_dreg(dreg, (lo as u64) | ((hi as u64) << 32));
+             } else {
+@@ -145,11 +145,11 @@ impl InterpreterCpu {
+                     || !self.data_w_u32(mem, addr.wrapping_add(4), (v >> 32) as u32)
+                 {
+                     self.regs[15] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
++                    return Some(Step::MemoryError);
+                 }
+             }
+             self.regs[15] = next;
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+ 
+         // VLDM / VSTM (multiple). imm8 counts words; a double is two words.
+@@ -163,12 +163,12 @@ impl InterpreterCpu {
+                 if l == 1 {
+                     let Some(v) = self.data_r_u32(mem, addr) else {
+                         self.regs[15] = next;
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     };
+                     self.set_sreg(r, v);
+                 } else if !self.data_w_u32(mem, addr, self.get_sreg(r)) {
+                     self.regs[15] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
++                    return Some(Step::MemoryError);
+                 }
+                 addr = addr.wrapping_add(4);
+             } else {
+@@ -177,7 +177,7 @@ impl InterpreterCpu {
+                         (self.data_r_u32(mem, addr), self.data_r_u32(mem, addr.wrapping_add(4)))
+                     else {
+                         self.regs[15] = next;
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     };
+                     self.set_dreg(r, (lo as u64) | ((hi as u64) << 32));
+                 } else {
+@@ -186,7 +186,7 @@ impl InterpreterCpu {
+                         || !self.data_w_u32(mem, addr.wrapping_add(4), (v >> 32) as u32)
+                     {
+                         self.regs[15] = next;
+-                        return Some(CpuState::Error(CpuError::MemoryError));
++                        return Some(Step::MemoryError);
+                     }
+                 }
+                 addr = addr.wrapping_add(8);
+@@ -200,7 +200,7 @@ impl InterpreterCpu {
+             };
+         }
+         self.regs[15] = next;
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ============================ data-processing ============================
+@@ -208,7 +208,7 @@ impl InterpreterCpu {
+     /// VFP data-processing: VADD/VSUB/VMUL/VNMUL/VDIV, VMLA/VMLS/VNMLA/VNMLS,
+     /// VMOV(imm), and the 2-register "other" group (VMOV-reg/VABS/VNEG/VSQRT/
+     /// VCMP(E)/VCVT). bits[27:24]==1110, bit4==0.
+-    fn vfp_data_proc(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn vfp_data_proc(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let next = pc.wrapping_add(4);
+         let dp = (insn >> 8) & 1 == 1; // sz: 0=f32, 1=f64
+         // opc1 = bits[23:20] but bit22 is the Vd-high (D) register bit, NOT part
+@@ -304,12 +304,12 @@ impl InterpreterCpu {
+             _ => return None,
+         }
+         self.regs[15] = next;
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     /// 2-register "other" VFP group (opc1==1011, opc3 odd): VMOV-reg, VABS,
+     /// VNEG, VSQRT, VCMP(E), VCVT (f32↔f64, int↔fp, fp→int).
+-    fn vfp_other(&mut self, insn: u32, pc: u32, dp: bool, rd: usize, rm: usize) -> Option<CpuState> {
++    fn vfp_other(&mut self, insn: u32, pc: u32, dp: bool, rd: usize, rm: usize) -> Option<Step> {
+         let next = pc.wrapping_add(4);
+         let opc2 = (insn >> 16) & 0xf;
+         let opc3 = (insn >> 6) & 0b11; // bit7:bit6
+@@ -429,14 +429,63 @@ impl InterpreterCpu {
+             _ => return None,
+         }
+         self.regs[15] = next;
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ============================ register transfers ============================
+ 
      /// VFP 8/16/32-bit transfer between core and FP registers (bits[27:24]==1110,
      /// bit4==1): VMOV core↔single, VMSR/VMRS (system regs), VMOV.32 core↔scalar.
-     fn vfp_xfer(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
+-    fn vfp_xfer(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn vfp_xfer(&mut self, insn: u32, pc: u32) -> Option<Step> {
 +        // VDUP transfers the low 8, 16, or 32 bits of a core register to
 +        // every lane of a D or Q register.
 +        if insn & 0x0f90_0f5f == 0x0e80_0b10 {
@@ -391,7 +1913,7 @@ index 6482e6d..be7e897 100644
 +                self.set_dreg(rd + 1, repeated);
 +            }
 +            self.regs[15] = pc.wrapping_add(4);
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +        if insn & 0x0f00_0f1f == 0x0e00_0b10 {
 +            // Scalar VMOV between a core register and an indexed D lane.
@@ -419,13 +1941,26 @@ index 6482e6d..be7e897 100644
 +                self.set_dreg(dn, (register & !(mask << shift)) | (value << shift));
 +            }
 +            self.regs[15] = pc.wrapping_add(4);
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +
          let next = pc.wrapping_add(4);
          let l = (insn >> 20) & 1; // 1 = to core (read), 0 = from core (write)
          let rt = ((insn >> 12) & 0xf) as usize;
-@@ -471,7 +520,7 @@ impl InterpreterCpu {
+@@ -460,18 +509,18 @@ impl InterpreterCpu {
+                     self.fpscr = self.get_reg(rt);
+                 }
+                 self.regs[15] = next;
+-                return Some(CpuState::Normal);
++                return Some(Step::Normal);
+             }
+             // FPSID/FPEXC etc.: read returns a benign value, write ignored.
+             if l == 1 && rt != 15 {
+                 self.regs[rt] = 0;
+             }
+             self.regs[15] = next;
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
          }
  
          // VMOV (core ↔ single-precision register): bits[27:21]==1110_000, bit20=op.
@@ -434,8 +1969,12 @@ index 6482e6d..be7e897 100644
              let n = (((insn >> 16) & 0xf) << 1 | ((insn >> 7) & 1)) as usize; // Sn
              if l == 1 {
                  self.regs[rt] = self.get_sreg(n); // VMOV Rt, Sn
-@@ -483,33 +532,6 @@ impl InterpreterCpu {
-             return Some(CpuState::Normal);
+@@ -480,42 +529,15 @@ impl InterpreterCpu {
+                 self.set_sreg(n, v); // VMOV Sn, Rt
+             }
+             self.regs[15] = next;
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
          }
  
 -        // VMOV.32 core ↔ scalar lane: VMOV Dn[x], Rt / VMOV Rt, Dn[x]. The 32-bit
@@ -468,6 +2007,31 @@ index 6482e6d..be7e897 100644
          None
      }
  
+     /// 64-bit transfer: VMOV between two core registers and a doubleword FP
+     /// register (or a pair of singles). bits[27:21]==1100_010.
+-    fn vfp_64_xfer(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn vfp_64_xfer(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let next = pc.wrapping_add(4);
+         let op = (insn >> 20) & 1; // 1 = to core
+         let rt = ((insn >> 12) & 0xf) as usize;
+@@ -548,7 +570,7 @@ impl InterpreterCpu {
+             }
+         }
+         self.regs[15] = next;
+-        Some(CpuState::Normal)
++        Some(Step::Normal)
+     }
+ 
+     // ============================ NEON (the small slice used) ============================
+@@ -557,7 +579,7 @@ impl InterpreterCpu {
+     /// (VADD/VSUB/VMUL/VMAX/VMIN .F32), vector FP convert/abs/neg (VCVT/VABS/
+     /// VNEG), VMOV/VMVN immediate (esp. `VMOV.I32 qN,#0`), and VORR/VAND/VMOV
+     /// register (d/q bitwise). Lanes are 32-bit; Q=0 → 2 lanes (d), Q=1 → 4 (q).
+-    fn neon_data_proc(&mut self, insn: u32, pc: u32) -> Option<CpuState> {
++    fn neon_data_proc(&mut self, insn: u32, pc: u32) -> Option<Step> {
+         let next = pc.wrapping_add(4);
+         // The U bit is at bit24 in ARM (prefix 0xf2/0xf3) but bit28 in Thumb
+         // (0xef/0xff); everything below bit24 is identical in both states.
 @@ -572,12 +594,244 @@ impl InterpreterCpu {
          let rd = (((insn >> 22) & 1) << 4 | (insn >> 12) & 0xf) as usize; // (D:Vd)
          let rn = (((insn >> 7) & 1) << 4 | (insn >> 16) & 0xf) as usize; // (N:Vn)
@@ -486,7 +2050,7 @@ index 6482e6d..be7e897 100644
 +            }
 +            self.set_dreg(rd, result);
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +        if u == 1 && matches!(misc, 0x00b2_0080 | 0x00b2_0100 | 0x00b2_0180) {
 +            let size = (insn >> 18) & 3;
@@ -515,7 +2079,7 @@ index 6482e6d..be7e897 100644
 +                if q == 1 { self.set_dreg(dest + 1, (result >> 64) as u64); }
 +            }
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +        if u == 1 && misc == 0x00b1_0200 {
 +            // VCLT against signed integer zero.
@@ -528,7 +2092,7 @@ index 6482e6d..be7e897 100644
 +                    |a, _| 0u64.wrapping_sub(a >> (bits - 1))));
 +            }
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +        if u == 1 && insn & 0x00b0_0f90 == 0x00b0_0c00 {
 +            // VDUP from an indexed element of a D register.
@@ -543,7 +2107,7 @@ index 6482e6d..be7e897 100644
 +            self.set_dreg(rd, duplicated);
 +            if q == 1 { self.set_dreg(rd + 1, duplicated); }
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +        if u == 0 && insn & 0x0080_0f10 == 0x0080_0510 {
 +            // VSHL by immediate encodes lane width in the highest set bit.
@@ -555,7 +2119,7 @@ index 6482e6d..be7e897 100644
 +                self.set_dreg(rd + k, neon_lanes(a, 0, bits, |a, _| a << (encoded - bits)));
 +            }
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +        if insn & 0x0080_0fd0 == 0x0080_0a10 {
 +            // VSHLL widens a D into a Q, with VMOVL as its zero-shift alias.
@@ -575,7 +2139,7 @@ index 6482e6d..be7e897 100644
 +            self.set_dreg(rd, result as u64);
 +            self.set_dreg(rd + 1, (result >> 64) as u64);
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +        let mul_lanes = |a: u64, b: u64, bits: u32, acc: u64, subtract: bool| {
 +            let mask = (1u64 << bits) - 1;
@@ -607,7 +2171,7 @@ index 6482e6d..be7e897 100644
 +                self.set_dreg(rd + 1, (result >> 64) as u64);
 +            }
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
 +
 +        // VMUL by scalar. Here the Q bit is in the prefix, and M
@@ -629,7 +2193,7 @@ index 6482e6d..be7e897 100644
 +                    self.set_sreg(2 * rd + k, bits);
 +                }
 +                self.regs[15] = next;
-+                return Some(CpuState::Normal);
++                return Some(Step::Normal);
 +            }
 +            let (scalar_reg, lane) = if size == 1 {
 +                (vm & 7, (m << 1) | (vm >> 3) as u32)
@@ -645,7 +2209,7 @@ index 6482e6d..be7e897 100644
 +                self.set_dreg(rd + k, mul_lanes(a, repeated, bits, 0, false));
 +            }
 +            self.regs[15] = next;
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
  
          // ---- 3-register same length, F32 (bit23==0, B=1101/1111) ----
@@ -666,7 +2230,7 @@ index 6482e6d..be7e897 100644
 +                    }));
 +                }
 +                self.regs[15] = next;
-+                return Some(CpuState::Normal);
++                return Some(Step::Normal);
 +            }
 +            if b == 8 && (bit4 == 0 || size != 3) {
 +                if q == 1 && (rd | rn | rm) & 1 != 0 { return None; }
@@ -682,7 +2246,7 @@ index 6482e6d..be7e897 100644
 +                    self.set_dreg(rd + k, neon_lanes(a, b, 8 << size, op));
 +                }
 +                self.regs[15] = next;
-+                return Some(CpuState::Normal);
++                return Some(Step::Normal);
 +            }
 +            // VMUL.I (bit4=1, U=0) and VMLA/VMLS.I (bit4=0, U selects subtract).
 +            if b == 9 && (bit4 == 0 || u == 0) && size < 3 {
@@ -696,7 +2260,7 @@ index 6482e6d..be7e897 100644
 +                    self.set_dreg(rd + k, mul_lanes(a, b, 8 << size, acc, u == 1));
 +                }
 +                self.regs[15] = next;
-+                return Some(CpuState::Normal);
++                return Some(Step::Normal);
 +            }
 +            // VCGE.F32 and VCGT.F32. A comparison produces a full lane mask.
 +            if b == 14 && bit4 == 0 && u == 1 && size & 1 == 0 {
@@ -708,12 +2272,39 @@ index 6482e6d..be7e897 100644
 +                    self.set_sreg(2 * rd + k, if selected { u32::MAX } else { 0 });
 +                }
 +                self.regs[15] = next;
-+                return Some(CpuState::Normal);
++                return Some(Step::Normal);
 +            }
              let fp_op: Option<fn(f32, f32) -> f32> = match (b, bit4, u, bit21) {
                  (0b1101, 0, 0, 0) => Some(|a, b| a + b), // VADD.F32
                  (0b1101, 0, 0, 1) => Some(|a, b| a - b), // VSUB.F32
-@@ -650,60 +904,42 @@ impl InterpreterCpu {
+@@ -593,7 +847,7 @@ impl InterpreterCpu {
+                     self.set_sreg(2 * rd + k, op(a, bb).to_bits());
+                 }
+                 self.regs[15] = next;
+-                return Some(CpuState::Normal);
++                return Some(Step::Normal);
+             }
+         }
+ 
+@@ -611,7 +865,7 @@ impl InterpreterCpu {
+                     self.set_sreg(2 * rd + k, r.to_bits());
+                 }
+                 self.regs[15] = next;
+-                return Some(CpuState::Normal);
++                return Some(Step::Normal);
+             }
+             // VCVT vector (bits[17:16]==11): bits[11:8] 011x, bit8=to-int,
+             // bit7=unsigned. Round toward zero for to-int.
+@@ -635,7 +889,7 @@ impl InterpreterCpu {
+                     self.set_sreg(2 * rd + k, out);
+                 }
+                 self.regs[15] = next;
+-                return Some(CpuState::Normal);
++                return Some(Step::Normal);
+             }
+         }
+ 
+@@ -650,65 +904,47 @@ impl InterpreterCpu {
              && (insn >> 7) & 1 == 0
              && (insn >> 4) & 1 == 1
          {
@@ -756,7 +2347,8 @@ index 6482e6d..be7e897 100644
 +                self.set_dreg(reg, value);
              }
              self.regs[15] = next;
-             return Some(CpuState::Normal);
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
          }
  
 -        // Three-registers-same-length, the bitwise ops VAND/VORR/VEOR (used as
@@ -799,12 +2391,18 @@ index 6482e6d..be7e897 100644
                  };
                  self.set_dreg(rd + k, r);
              }
+             self.regs[15] = next;
+-            return Some(CpuState::Normal);
++            return Some(Step::Normal);
+         }
+         None
+     }
 @@ -717,9 +953,8 @@ impl InterpreterCpu {
      /// (the {dN} / {dN-dM} register-list forms the game uses for f32 vectors).
      /// Encoding (A7.7): 1111 0100 0D L0 Rn Vd type sz align Rm, type∈{0111,1010,
      /// 0110,0010} = 1/2/3/4 registers.
 -    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut Mem) -> Option<CpuState> {
-+    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<CpuState> {
++    fn neon_ldst(&mut self, insn: u32, pc: u32, mem: &mut impl GuestMem) -> Option<Step> {
          let next = pc.wrapping_add(4);
 -        // Only handle "multiple single elements" (bit23==0, the A1 form).
          let l = (insn >> 21) & 1; // 1 = load
@@ -825,18 +2423,18 @@ index 6482e6d..be7e897 100644
 +                let bytes = 1 << size;
 +                let addr = self.get_reg(rn);
 +                self.regs[15] = next;
-+                if aligned && addr % bytes != 0 { return Some(CpuState::Error(CpuError::MemoryError)); }
++                if aligned && addr % bytes != 0 { return Some(Step::MemoryError); }
 +                let value = match size {
 +                    0 => self.data_r_u8(mem, addr).map(u64::from),
 +                    1 => self.data_r_u16(mem, addr).map(u64::from),
 +                    _ => self.data_r_u32(mem, addr).map(u64::from),
 +                };
-+                let Some(value) = value else { return Some(CpuState::Error(CpuError::MemoryError)); };
++                let Some(value) = value else { return Some(Step::MemoryError); };
 +                let mask = (1u64 << (bytes * 8)) - 1;
 +                let replicated = value * (u64::MAX / mask);
 +                self.neon_index(rn, rm, bytes);
 +                for reg in dreg..dreg + regs { self.set_dreg(reg, replicated); }
-+                return Some(CpuState::Normal);
++                return Some(Step::Normal);
 +            }
 +            let size = typ >> 2;
 +            let align = (insn >> 4) & 0xf;
@@ -870,9 +2468,9 @@ index 6482e6d..be7e897 100644
 +                    _ => self.data_w_u32(mem, addr, value as u32),
 +                }
 +            };
-+            if !success { return Some(CpuState::Error(CpuError::MemoryError)); }
++            if !success { return Some(Step::MemoryError); }
 +            self.neon_index(rn, rm, bytes);
-+            return Some(CpuState::Normal);
++            return Some(Step::Normal);
 +        }
  
          // Number of d-registers from `type`.
@@ -885,14 +2483,30 @@ index 6482e6d..be7e897 100644
          let mut addr = self.get_reg(rn);
          for i in 0..regs {
              let r = dreg + i;
-@@ -759,7 +1055,12 @@ impl InterpreterCpu {
+@@ -744,7 +1040,7 @@ impl InterpreterCpu {
+                     (self.data_r_u32(mem, addr), self.data_r_u32(mem, addr.wrapping_add(4)))
+                 else {
+                     self.regs[15] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
++                    return Some(Step::MemoryError);
+                 };
+                 self.set_dreg(r, (lo as u64) | ((hi as u64) << 32));
+             } else {
+@@ -753,13 +1049,18 @@ impl InterpreterCpu {
+                     || !self.data_w_u32(mem, addr.wrapping_add(4), (v >> 32) as u32)
+                 {
+                     self.regs[15] = next;
+-                    return Some(CpuState::Error(CpuError::MemoryError));
++                    return Some(Step::MemoryError);
+                 }
+             }
              addr = addr.wrapping_add(8);
          }
          // Write-back: Rm==15 → no wb; Rm==13 → wb by transfer size; else wb by Rm.
 -        let bytes = (regs as u32) * 8;
 +        self.neon_index(rn, rm, (regs as u32) * 8);
 +        self.regs[15] = next;
-+        Some(CpuState::Normal)
++        Some(Step::Normal)
 +    }
 +
 +    fn neon_index(&mut self, rn: usize, rm: usize, bytes: u32) {
@@ -1007,10 +2621,10 @@ index 14b1690..f70891f 100644
  /// The ARMv7 CPU. Alias for [`InterpreterCpu`] — the name you'll usually use.
  pub type Cpu = InterpreterCpu;
 diff --git a/src/mem.rs b/src/mem.rs
-index 1f380cc..c874dbc 100644
+index 1f380cc..91a865d 100644
 --- a/src/mem.rs
 +++ b/src/mem.rs
-@@ -167,6 +167,11 @@ pub trait GuestMem {
+@@ -167,6 +167,24 @@ pub trait GuestMem {
      /// Read-only view of `count` bytes at `addr`, or [None] if out of bounds or
      /// in the null segment.
      fn get_bytes_fallible(&self, addr: ConstVoidPtr, count: GuestUSize) -> Option<&[u8]>;
@@ -1019,10 +2633,23 @@ index 1f380cc..c874dbc 100644
 +    fn get_code_fallible(&self, addr: ConstVoidPtr, count: GuestUSize) -> Option<&[u8]> {
 +        self.get_bytes_fallible(addr, count)
 +    }
++    /// Fixed-width references let each Wasm load return a single checked pointer.
++    #[inline]
++    fn code_word(&self, addr: VAddr) -> Option<&[u8; 4]> {
++        self.get_code_fallible(Ptr::from_bits(addr), 4)?.try_into().ok()
++    }
++    #[inline]
++    fn data_bytes<const N: usize>(&self, addr: VAddr) -> Option<&[u8; N]> {
++        self.get_bytes_fallible(Ptr::from_bits(addr), N as u32)?.try_into().ok()
++    }
++    #[inline]
++    fn data_bytes_mut<const N: usize>(&mut self, addr: VAddr) -> Option<&mut [u8; N]> {
++        self.get_bytes_fallible_mut(Ptr::from_bits(addr), N as u32)?.try_into().ok()
++    }
      /// Mutable view of `count` bytes at `addr`, or [None] if out of bounds or in
      /// the null segment.
      fn get_bytes_fallible_mut(&mut self, addr: ConstVoidPtr, count: GuestUSize)
-@@ -177,12 +182,14 @@ pub trait GuestMem {
+@@ -177,12 +195,14 @@ pub trait GuestMem {
  }
  
  /// Total size of the guest address space: the full 32-bit range, 4 GiB.
@@ -1037,7 +2664,7 @@ index 1f380cc..c874dbc 100644
  pub struct Mem {
      /// Base of the 4 GiB reservation. Raw because we hand out interior slices and
      /// also expose the base to CPU backends; never let it dangle (see [Drop]).
-@@ -193,14 +200,17 @@ pub struct Mem {
+@@ -193,14 +213,17 @@ pub struct Mem {
  // The interpreter drives one `Mem` from a single thread at a time. The raw `base`
  // makes `Mem` `!Send`/`!Sync` by default; assert single-threaded ownership is the
  // caller's responsibility (same contract as touchHLE).
@@ -1055,7 +2682,7 @@ index 1f380cc..c874dbc 100644
  impl Mem {
      /// iPhone OS main-thread stack size (1 MiB), placed at the very top of the
      /// address space. Provided for convenience when setting up a guest stack.
-@@ -277,6 +287,7 @@ impl Mem {
+@@ -277,6 +300,7 @@ impl Mem {
      }
  }
  
@@ -1063,7 +2690,7 @@ index 1f380cc..c874dbc 100644
  impl GuestMem for Mem {
      fn null_segment_size(&self) -> VAddr {
          self.null_segment_size
-@@ -326,6 +337,7 @@ impl GuestMem for Mem {
+@@ -326,6 +350,7 @@ impl GuestMem for Mem {
      }
  }
  
