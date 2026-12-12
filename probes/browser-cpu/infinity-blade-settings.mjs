@@ -1,6 +1,14 @@
 // UE3 coalesced INIs contain files, sections and key/value pairs encoded as FStrings.
-// Preserve the original device profile, including its 2x scale, shadows and MSAA.
-const frameCap = '30';
+// Fixed medium profile. Keep the original texture filtering and particles.
+// The engine and drawable must agree on the same pixels per UIKit point.
+export const mediumScale = 1.5;
+const medium = new Map([
+  ['MobileContentScaleFactor', String(mediumScale)], ['DetailMode', '1'],
+  ['MobileEnableMSAA', '0'], ['bAllowLightShafts', '0'],
+  ['MobileModShadows', '0'], ['DynamicShadows', '0'],
+]);
+const frameSettings = new Map([['MaxSmoothedFrameRate', '30']]);
+const sectionsToAdjust = new Map([['SystemSettingsIPhone4S', medium], ['Engine.Engine', frameSettings]]);
 const utf16 = new TextDecoder('utf-16le');
 const latin = new TextDecoder('latin1');
 export const MAX_SETTINGS_BYTES = 2 * 1024 * 1024;
@@ -38,13 +46,16 @@ export function mobileGraphicsSettings(bytes) {
       const engine = /(?:^|[\\/])[^\\/]*Engine\.ini$/i.test(string(field()));
       for (let sections = count(); sections > 0; sections--) {
         const name = field();
-        const frameSettings = engine && string(name) === 'Engine.Engine';
+        const options = engine && sectionsToAdjust.get(string(name));
         for (let pairs = count(); pairs > 0; pairs--) {
           const key = field(), value = field();
-          if (!frameSettings || value.length < frameCap.length || value.length > 5 ||
-              string(key) !== 'MaxSmoothedFrameRate') continue;
-          const limit = string(value);
-          if (/^[0-9]+(?:\.[0-9]+)?$/.test(limit) && Number(limit) > Number(frameCap)) edits.push(value);
+          if (!options || value.length > 5) continue;
+          const setting = options.get(string(key));
+          if (setting === undefined || value.length < setting.length) continue;
+          const current = string(value);
+          if (!/^(?:true|false|[0-9]+(?:\.[0-9]+)?)$/i.test(current)) continue;
+          if (options === frameSettings && !(Number(current) > Number(setting))) continue;
+          edits.push([value, setting]);
         }
       }
     }
@@ -54,9 +65,9 @@ export function mobileGraphicsSettings(bytes) {
   }
   if (offset !== bytes.length || !edits.length) return { bytes };
   const result = new Uint8Array(bytes);
-  for (const { start, width, length } of edits) {
+  for (const [{ start, width, length }, setting] of edits) {
     // Zero-padded decimal literals preserve both FString lengths and opaque file offsets.
-    const literal = frameCap.padStart(length, '0');
+    const literal = setting.padStart(length, '0');
     for (let i = 0; i < length; i++) result[start + i * width] = literal.charCodeAt(i);
   }
   return { bytes: result };

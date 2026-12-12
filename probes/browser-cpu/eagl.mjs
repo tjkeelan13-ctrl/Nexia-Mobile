@@ -23,6 +23,44 @@ const vertexComponentBytes = new Map([
 const indexComponentBytes = new Map([[0x1401, 1], [0x1403, 2], [0x1405, 4]]);
 const MAX_CLIENT_BUFFER_BYTES = 48 * 1024 * 1024;
 
+// Some WebKit renderers hold a whole frame of work until the MSAA resolve
+// or final presentation draw. Only batch after repeated stalls. A fast
+// tile-based GPU should normally keep the entire render pass together.
+export function createDrawSubmission(gl) {
+  let slow = 0;
+  let fast = 0;
+  let batching = false;
+  let draws = 0;
+  let submissions = 0;
+  let resolveMs = 0;
+  return {
+    drawn() {
+      draws++;
+      if (batching && draws % 32 === 0 && submissions < 8) {
+        gl.flush();
+        submissions++;
+      }
+    },
+    resolved(ms) { resolveMs += ms; },
+    presented(presentMs = 0) {
+      const sample = { draws, submissions, resolveMs, presentMs };
+      const waitMs = resolveMs + presentMs;
+      if (!batching) {
+        slow = waitMs >= 4 && draws >= 32 ? slow + 1 : 0;
+        if (slow === 3) batching = true;
+      } else {
+        fast = waitMs <= 1 ? fast + 1 : 0;
+        if (fast === 60) {
+          batching = false;
+          slow = fast = 0;
+        }
+      }
+      draws = submissions = resolveMs = 0;
+      return sample;
+    },
+  };
+}
+
 function upgradeGles2Shader(source, fragment) {
   if (/^\s*#\s*version\s+300\s+es\b/.test(source)) return source;
   const replacements = new Map(legacyTextureFunctions);
@@ -77,6 +115,7 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
       { alpha: false, depth: true, stencil: api === 2, antialias: false });
     if (!gl) throw failure('WebGL context for EAGL');
     contexts.set(receiver, { gl, canvas, api, objects: new Map(), bindings: new Map(), next: 1, drawableScale: 1,
+      submission: api === 2 ? createDrawSubmission(gl) : undefined,
       uniforms: new Map(), vertexArray: api === 2 ? gl.createVertexArray() : undefined,
       clientAttributes: new Map(), enabledAttributes: new Set(), clientIndices: null,
       viewport: [0, 0, canvas.width, canvas.height],
@@ -106,11 +145,11 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
     if (!(guestScale >= 1 && guestScale <= 3)) throw failure('EAGL drawable scale');
     const [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     const maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-    const factor = Math.max(1, Math.min(3, Math.floor(scale) || 1,
+    const factor = Math.max(1, Math.min(3, scale || 1,
       Math.floor(Math.min(maxWidth, maxTexture) / width), Math.floor(Math.min(maxHeight, maxTexture) / height),
       Math.floor(Math.sqrt(2048 * 2048 / (width * height)))));
-    const rasterWidth = width * factor;
-    const rasterHeight = height * factor;
+    const rasterWidth = Math.round(width * factor);
+    const rasterHeight = Math.round(height * factor);
     if (canvas.width !== rasterWidth) canvas.width = rasterWidth;
     if (canvas.height !== rasterHeight) canvas.height = rasterHeight;
     const properties = objc.objects.get(layer.drawableProperties)?.values;
@@ -163,10 +202,12 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
       saved.forEach((flag) => gl.disable(flag));
       gl.colorMask(true, true, true, true);
       gl.viewport(0, 0, canvas.width, canvas.height);
+      const start = api === 2 ? performance.now() : 0;
       fixed.present(rendered.texture);
       checkError(gl, 'WebGL presentation');
       frames++;
-      onFrame?.({ width: rendered.pointWidth, height: rendered.pointHeight, scale: rendered.scale });
+      const sample = context.submission?.presented(performance.now() - start);
+      onFrame?.({ width: rendered.pointWidth, height: rendered.pointHeight, scale: rendered.scale }, sample);
       return 1;
     } finally {
       gl.bindFramebuffer(api === 2 ? gl.DRAW_FRAMEBUFFER : gl.FRAMEBUFFER,
@@ -473,6 +514,7 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
       // WebGL 2 already checks errors on resolve and presentation. Avoid a
       // synchronous GPU query for every mesh in the same frame.
       if (api !== 2) checkError(gl, 'WebGL draw elements');
+      context.submission?.drawn();
       drawCalls++;
     },
     _glGenTextures: nameObject('Texture'),
@@ -538,14 +580,16 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
       if (buffer) Object.assign(buffer, { hostWidth: width, hostHeight: height });
     },
     _glResolveMultisampleFramebufferAPPLE() {
-      const { gl, objects, bindings } = getContext();
+      const { gl, objects, bindings, submission } = getContext();
       const read = objects.get(bindings.get(gl.READ_FRAMEBUFFER));
       const draw = objects.get(bindings.get(gl.DRAW_FRAMEBUFFER));
       if (!read?.width || !draw?.width || read.width !== draw.width || read.height !== draw.height) {
         throw failure('WebGL multisample resolve dimensions');
       }
+      const started = performance.now();
       gl.blitFramebuffer(0, 0, read.width, read.height, 0, 0, draw.width, draw.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       checkError(gl, 'WebGL multisample resolve');
+      submission?.resolved(performance.now() - started);
     },
     _glFramebufferTexture2DOES([target, attachment, textureTarget, id], stack) {
       const { gl, objects } = getContext();
@@ -665,7 +709,10 @@ export function bindEagl(guest, objc, { canvas: output, onFrame, scale = 1, mult
         if (api === 2 && name === '_glDrawArrays') {
           if (args[2]) uploadClientAttributes(context, enabledClientAttributes(context), args[1] + args[2] - 1);
           gl.drawArrays(...args.slice(0, 3));
-          if (args[2]) drawCalls++;
+          if (args[2]) {
+            context.submission.drawn();
+            drawCalls++;
+          }
           return;
         }
         if (api === 2 && name === '_glEnable') return gl.enable(args[0]);

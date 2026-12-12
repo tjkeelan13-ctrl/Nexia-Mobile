@@ -37,14 +37,16 @@ const TIMING_METRICS = ['durationMs', 'averageFps', 'medianFrameMs', 'p95FrameMs
 
 export function createFrameTiming() {
   const intervals = new Float64Array(WINDOW_INTERVALS);
+  const graphics = new Array(WINDOW_INTERVALS);
   let previous;
   let index = 0;
   let count = 0;
   let changed = false;
   return {
-    present(now) {
+    present(now, frame) {
       if (previous !== undefined && now >= previous) {
         intervals[index] = now - previous;
+        graphics[index] = frame;
         index = (index + 1) % intervals.length;
         count = Math.min(count + 1, intervals.length);
         changed = true;
@@ -59,8 +61,16 @@ export function createFrameTiming() {
       const duration = sorted.reduce((sum, interval) => sum + interval, 0);
       if (!duration) return;
       const tenths = (n) => Math.round(n * 10) / 10;
-      return { intervals: count, durationMs: tenths(duration), averageFps: tenths(1000 * count / duration),
+      const sample = { intervals: count, durationMs: tenths(duration), averageFps: tenths(1000 * count / duration),
         medianFrameMs: tenths(sorted[Math.ceil(count * 0.5) - 1]), p95FrameMs: tenths(sorted[Math.ceil(count * 0.95) - 1]) };
+      const frames = graphics.slice(0, count);
+      if (frames.every(Boolean)) {
+        sample.averageDrawCalls = tenths(frames.reduce((sum, f) => sum + f.draws, 0) / count);
+        sample.averageResolveMs = tenths(frames.reduce((sum, f) => sum + f.resolveMs, 0) / count);
+        sample.averagePresentMs = tenths(frames.reduce((sum, f) => sum + f.presentMs, 0) / count);
+        sample.batchedFrames = frames.filter((f) => f.submissions > 0).length;
+      }
+      return sample;
     },
   };
 }
@@ -73,6 +83,12 @@ function eventRecord(code, at, input, build) {
     const timing = { game: input.game, intervals: input.intervals };
     if (typeof build === 'string' && /^[a-f0-9]{12}$/.test(build)) timing.build = build;
     for (const key of TIMING_METRICS) timing[key] = input[key];
+    for (const key of ['averageDrawCalls', 'averageResolveMs', 'averagePresentMs']) {
+      if (Number.isFinite(input[key]) && input[key] >= 0 && input[key] <= 1e6) timing[key] = input[key];
+    }
+    if (Number.isInteger(input.batchedFrames) && input.batchedFrames >= 0 && input.batchedFrames <= input.intervals) {
+      timing.batchedFrames = input.batchedFrames;
+    }
     for (const key of ['renderWidth', 'renderHeight']) {
       if (Number.isInteger(input[key]) && input[key] > 0 && input[key] <= 4096) timing[key] = input[key];
     }

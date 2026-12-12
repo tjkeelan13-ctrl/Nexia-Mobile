@@ -23,7 +23,7 @@ const NATIVE_SERVICES = new Map([
   ['_pthread_mutex_lock', 7], ['_pthread_mutex_trylock', 7], ['_pthread_mutex_unlock', 8],
   ['_sinf', 9], ['_cosf', 10], ['_atan2f', 11], ['_roundf', 12], ['_floorf', 13],
   ['_strlen', 14], ['_wcslen', 15], ['_strcasecmp', 16], ['_wcsstr', 17], ['_strcmp', 18], ['_strcpy', 19],
-  ['_ldexp', 20], ['_powf', 21], ['_acosf', 22],
+  ['_ldexp', 20], ['_powf', 21], ['_acosf', 22], ['_strncpy', 23], ['_memcmp', 24],
 ]);
 
 function doubleFromWords(low, high) {

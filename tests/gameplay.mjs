@@ -174,7 +174,7 @@ test('starts the original Infinity Blade I encounter automatically after offline
         document.querySelector('#import-error').textContent, undefined, { timeout: 60000 });
       assert.equal(await page.locator('#import-error').textContent(), '');
       await page.locator('#game[data-native-landscape]').waitFor({ timeout: 420000 });
-      assert.deepEqual(await page.locator('#game').evaluate((node) => [node.width, node.height]), [1024, 576]);
+      assert.deepEqual(await page.locator('#game').evaluate((node) => [node.width, node.height]), [768, 432]);
       const sound = page.getByRole('button', { name: 'Enable sound' });
       if (await sound.isVisible()) await sound.tap();
       // Unreal can prepare its drawable while the original intro is still on screen.

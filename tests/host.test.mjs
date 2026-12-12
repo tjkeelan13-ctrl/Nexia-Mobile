@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { bindUpgradeCheckpoint } from '../probes/browser-cpu/cartoon-wars-save.mjs';
+import { createDrawSubmission } from '../probes/browser-cpu/eagl.mjs';
 import { mobileGraphicsSettings } from '../probes/browser-cpu/infinity-blade-settings.mjs';
 import { decodeWave } from '../probes/browser-cpu/ios-audio.mjs';
 import { decodeCgbi, describePng } from '../probes/browser-cpu/ios-png.mjs';
@@ -16,16 +17,21 @@ import { drawableScale } from '../web/ios-runtime.js';
 import { layoutIosText } from '../probes/browser-cpu/ios-text.mjs';
 import { apkFixture, ipaFixture, linkedIpaFixture, makeZip } from './fixtures.mjs';
 
-test('caps frame smoothing without overriding the original iPhone graphics profile', () => {
+test('sets fixed medium detail on the active iPhone profile and preserves the original file', () => {
   const integer = value => { const word = Buffer.alloc(4); word.writeInt32LE(value); return word; };
   function field(value, wide = true) {
     return Buffer.concat([integer((wide ? -1 : 1) * (value.length + 1)),
       Buffer.from(value + '\0', wide ? 'utf16le' : 'latin1')]);
   }
-  function settings(wide, { shadows = 'True', detail = '2', scale = '2.0', cap = '35' } = {}) {
+  function settings(wide, { shadows = 'True', detail = '2', scale = '2.0', cap = '35', msaa = 'True' } = {}) {
     return Buffer.concat([integer(1), field('Config/TestEngine.ini', wide), integer(3),
-      field('SystemSettingsIPhone4S', wide), integer(4),
+      field('SystemSettingsIPhone4S', wide), integer(9),
       field('DynamicShadows', wide), field(shadows, wide),
+      field('MobileModShadows', wide), field(shadows, wide),
+      field('bAllowLightShafts', wide), field(shadows, wide),
+      field('MobileEnableMSAA', wide), field(msaa, wide),
+      field('ParticleLODBias', wide), field('0', wide),
+      field('MaxAnisotropy', wide), field('2', wide),
       field('DetailMode', wide), field(detail, wide),
       field('MobileContentScaleFactor', wide), field(scale, wide),
       field('GameplayOption', wide), field('True', wide),
@@ -35,9 +41,12 @@ test('caps frame smoothing without overriding the original iPhone graphics profi
   for (const wide of [true, false]) {
     const original = settings(wide);
     const copy = Buffer.from(original);
-    const expected = { cap: '30' };
+    const expected = { cap: '30', detail: '1', scale: '1.5', shadows: '0000', msaa: '0000' };
     const result = mobileGraphicsSettings(original);
     assert.deepEqual(Buffer.from(result.bytes), settings(wide, expected));
+    assert.deepEqual(Buffer.from(mobileGraphicsSettings(result.bytes).bytes), settings(wide, expected));
+    assert.deepEqual(Buffer.from(mobileGraphicsSettings(settings(wide, { msaa: 'auto' })).bytes),
+      settings(wide, { ...expected, msaa: 'auto' }));
     assert.deepEqual(Buffer.from(mobileGraphicsSettings(settings(wide, { cap: '25' })).bytes),
       settings(wide, { ...expected, cap: '25' }));
     assert.deepEqual(original, copy);
@@ -318,6 +327,54 @@ test('lays out text at its original point size with wrapping, clipping, and elli
   assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 3 }).lines, ['…def']);
   assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 4 }).lines, ['abc…']);
   assert.deepEqual(layoutIosText(ctx, face, 'abcdef', { ...options, mode: 5 }).lines, ['ab…f']);
+});
+
+test('only submits extra graphics batches for repeated slow resolves or presents and stops after recovery', () => {
+  let flushes = 0;
+  const scheduler = createDrawSubmission({ flush() { flushes++; } });
+  function frame(draws, wait, presentMs = 0) {
+    const before = flushes;
+    for (let i = 0; i < draws; i++) scheduler.drawn();
+    scheduler.resolved(wait / 2);
+    scheduler.resolved(wait / 2);
+    const sample = scheduler.presented(presentMs);
+    assert.deepEqual(sample, { draws, submissions: flushes - before, resolveMs: wait, presentMs });
+    return sample.submissions;
+  }
+  for (let i = 0; i < 10; i++) assert.equal(frame(190, 0.5), 0);
+  assert.equal(frame(190, 15), 0);
+  assert.equal(frame(190, 0.5), 0);
+  for (let i = 0; i < 3; i++) assert.equal(frame(190, 5), 0);
+  assert.equal(frame(190, 5), 5);
+  assert.equal(frame(1200, 5), 8);
+  assert.equal(frame(31, 5), 0);
+  for (let i = 0; i < 60; i++) assert.equal(frame(64, 0), 2);
+  assert.equal(frame(190, 0), 0);
+  for (let i = 0; i < 3; i++) assert.equal(frame(190, 0, 10), 0);
+  assert.equal(frame(190, 0, 2), 5);
+});
+
+test('keeps resolve and presentation latency and draw counts aligned with active gameplay intervals', () => {
+  const timing = createFrameTiming();
+  for (let i = 0; i <= 310; i++) {
+    timing.present(i * 40, i <= 10 ? { draws: 10000, submissions: 8, resolveMs: 25, presentMs: 25 } :
+      { draws: i % 2 ? 100 : 200, submissions: i % 2, resolveMs: i % 2 ? 2 : 4, presentMs: i % 2 ? 1 : 2 });
+  }
+  const sample = timing.suspend();
+  assert.deepEqual(sample, { intervals: 300, durationMs: 12000, averageFps: 25, medianFrameMs: 40,
+    p95FrameMs: 40, averageDrawCalls: 150, averageResolveMs: 3, averagePresentMs: 1.5, batchedFrames: 150 });
+  timing.present(50000, { draws: 9999, submissions: 8, resolveMs: 9999, presentMs: 9999 });
+  assert.equal(timing.suspend(), undefined);
+  const diagnostics = createDiagnostics();
+  const game = 'infinity-blade-1';
+  diagnostics.add('game-frame-timing', { ...sample, game, privateData: 'PRIVATE' });
+  diagnostics.add('game-frame-timing', { ...sample, game, averageDrawCalls: -1, averageResolveMs: Infinity,
+    averagePresentMs: -1, batchedFrames: 301 });
+  const events = createDiagnostics(diagnostics.export({}).events).export({}).events;
+  assert.deepEqual(events[0].timing, { game, ...sample });
+  for (const key of ['averageDrawCalls', 'averageResolveMs', 'averagePresentMs', 'batchedFrames']) {
+    assert.ok(!(key in events[1].timing));
+  }
 });
 
 test('samples the last 300 intervals between original frames and excludes time spent paused', () => {

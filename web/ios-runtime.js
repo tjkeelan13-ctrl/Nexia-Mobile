@@ -177,9 +177,9 @@ export const iosRuntime = {
           input: () => pending.splice(0, 32),
           graphics: {
             canvas,
-            scale: infinityBlade ? 2 : drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
-            onFrame(size) {
-              if (timing && !introActive && !background && !hostPaused) timing.present(performance.now());
+            scale: drawableScale(canvas.getBoundingClientRect(), window.devicePixelRatio),
+            onFrame(size, graphics) {
+              if (timing && !introActive && !background && !hostPaused) timing.present(performance.now(), graphics);
               logicalSize = size;
               if (ready) return;
               canvas.toggleAttribute('data-native-landscape', size.width > size.height);

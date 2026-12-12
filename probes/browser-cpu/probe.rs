@@ -1,6 +1,8 @@
 use std::{cell::Cell, collections::BTreeMap, ops::Range};
 use touchhle_arm_interpreter::{ConstVoidPtr, Cpu, CpuState, GuestMem, MutPtr};
 
+mod pvrtc;
+
 const CPSR_THUMB: u32 = 1 << 5;
 const CODE: u32 = 0x1000;
 struct ProbeMemory([u8; 32]);
@@ -80,6 +82,8 @@ enum NativeService {
     ScaleDouble,
     PowerFloat,
     AcosFloat,
+    CopyBoundedString,
+    CompareBytes,
 }
 
 struct Region {
@@ -285,6 +289,33 @@ impl GuestProbe {
                 self.copy(a, b, size)?;
                 a
             }
+            NativeService::CopyBoundedString => {
+                if c == 0 { return Some(a); }
+                // Small fixed-width fields occur throughout the package index.
+                // Leave overlap and split mappings to the byte-wise bridge.
+                if c > 65536 || a.abs_diff(b) < c { return None; }
+                let (index, range) = self.data_range(b, 1)?;
+                let source = &self.regions[index].bytes[range.start..];
+                let count = source.iter().take(c as usize).position(|&v| v == 0)
+                    .map_or(c, |n| n as u32);
+                if source.len() < count as usize { return None; }
+                // Validate the entire output before writing even the first byte.
+                let (dest, _) = self.data_range(a, c)?;
+                if !self.regions[dest].writable { return None; }
+                self.copy(a, b, count)?;
+                self.fill(a.wrapping_add(count), 0, c - count)?;
+                a
+            }
+            NativeService::CompareBytes => {
+                if c == 0 { return Some(0); }
+                if c > 65536 { return None; }
+                let left = self.get_bytes_fallible(ConstVoidPtr::from_bits(a), c)?;
+                let right = self.get_bytes_fallible(ConstVoidPtr::from_bits(b), c)?;
+                for (&x, &y) in left.iter().zip(right) {
+                    if x != y { return Some((x as u32).wrapping_sub(y as u32)); }
+                }
+                0
+            }
             NativeService::CompareCaseInsensitive => {
                 let left = self.string_bytes(a, 16384)?;
                 let right = self.string_bytes(b, 16384)?;
@@ -445,13 +476,15 @@ pub extern "C" fn decode_guest_pvrtc(address: u32, length: u32, width: usize, he
             return std::ptr::null();
         };
         let mut pixels = vec![0; padded_width * padded_height];
-        if texture2ddecoder::decode_pvrtc(data, padded_width, padded_height, &mut pixels, two_bpp).is_err() {
-            return std::ptr::null();
+        if two_bpp {
+            pvrtc::decode::<8>(data, padded_width, padded_height, rgb, &mut pixels);
+        } else {
+            pvrtc::decode::<4>(data, padded_width, padded_height, rgb, &mut pixels);
         }
-        for y in 0..height {
-            for x in 0..width {
-                let [b, g, r, a] = pixels[y * padded_width + x].to_le_bytes();
-                pixels[y * width + x] = u32::from_le_bytes([r, g, b, if rgb { 255 } else { a }]);
+        if width != padded_width {
+            for y in 1..height {
+                let offset = y * padded_width;
+                pixels.copy_within(offset..offset + width, y * width);
             }
         }
         guest.texture_pixels = pixels;
@@ -553,6 +586,8 @@ pub extern "C" fn register_native_service(thunk: u32, service: u32) {
         20 => NativeService::ScaleDouble,
         21 => NativeService::PowerFloat,
         22 => NativeService::AcosFloat,
+        23 => NativeService::CopyBoundedString,
+        24 => NativeService::CompareBytes,
         _ => return,
     };
     GUEST.with_borrow_mut(|guest| {

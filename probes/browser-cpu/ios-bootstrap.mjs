@@ -2,6 +2,7 @@ import { runLinkedIos } from './dyld.mjs';
 import { bindUpgradeCheckpoint, matchesUpgradeCheckpoint } from './cartoon-wars-save.mjs';
 import { bindEagl } from './eagl.mjs';
 import { MissingGuestService } from './guest.mjs';
+import { mediumScale } from './infinity-blade-settings.mjs';
 import { bindIosAlerts } from './ios-alerts.mjs';
 import { bindIosAudio } from './ios-audio.mjs';
 import { bindIosBlocks } from './ios-blocks.mjs';
@@ -54,7 +55,8 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
   const runLoop = bindIosRunLoop(guest, objc, { frameClock, concurrent: infinityBlade });
   const foundation = bindIosFoundation(guest, objc, runLoop.current);
   const movies = bindIosMovies(objc, resources, host.graphics?.canvas, foundation.notify, host.onStartup, host.audio);
-  const graphics = bindEagl(guest, objc, host.graphics);
+  const graphics = bindEagl(guest, objc, infinityBlade
+    ? { ...host.graphics, scale: mediumScale, multisampling: false } : host.graphics);
   const audio = bindIosAudio(guest, objc, resources, host.audio);
   const alerts = bindIosAlerts(guest, objc, host.presentAlert);
   const blocks = bindIosBlocks(guest, objc);
@@ -176,7 +178,7 @@ export function bindIosBootstrap(guest, image, startup, resources, host = {}, au
       let phase = 'uikit';
       try {
         ui = createUIKit(guest, objc, startup, host.presentLink, foundation.notify, {
-          // Unreal draws at 2x. Its UIKit input and overlays stay in logical points.
+          // A 2x screen can host a 1.5x drawable. Input stays in logical points.
           modeSize: infinityBlade ? [288, 512] : undefined,
           screenScale: infinityBlade ? 2 : 1,
           orientedScreen: infinityBlade, imageCanvas: infinityBlade ? host.graphics?.canvas : undefined,

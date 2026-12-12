@@ -11,6 +11,7 @@ rustup target add wasm32-unknown-unknown
 git clone https://github.com/moleworld-dev/touchhle-arm-interpreter.git vendor/touchhle-arm-interpreter
 git -C vendor/touchhle-arm-interpreter checkout c3df30cc84f64c618f0fef234b1792c8d2bafa8a
 git -C vendor/touchhle-arm-interpreter apply ../../interpreter.patch
+cargo test --release --locked
 cargo build --release --locked --target wasm32-unknown-unknown
 node verify.mjs
 ```
