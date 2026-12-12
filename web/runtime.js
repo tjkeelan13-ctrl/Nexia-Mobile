@@ -9,6 +9,7 @@ export async function startRuntime(adapter, { canvas, file, game, save, diagnost
   onStartup, onStop, onSaveFailed, gameAudio, signal }) {
   let session;
   let unbind;
+  let lastTiming;
   try {
     session = await adapter.start({
       canvas,
@@ -19,7 +20,10 @@ export async function startRuntime(adapter, { canvas, file, game, save, diagnost
       onStartup,
       onStop,
       onEnd: (engine) => diagnostics.add('engine-session-ended', engine),
-      onFrameTiming: (sample) => diagnostics.add('game-frame-timing', sample),
+      onFrameTiming(sample) {
+        lastTiming = sample;
+        diagnostics.add('game-frame-timing', sample);
+      },
       gameAudio,
       signal,
       audioFailed: () => diagnostics.add('audio-failed'),
@@ -41,6 +45,7 @@ export async function startRuntime(adapter, { canvas, file, game, save, diagnost
     unbind = bindTouches(canvas, (event) => session.touch(event), session.rotation, session.dimensions);
     diagnostics.add('engine-started');
     return {
+      get frameTiming() { return lastTiming; },
       pause: (paused) => session.pause?.(paused),
       flush: () => save.flush(),
       async close() {

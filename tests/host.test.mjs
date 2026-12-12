@@ -238,7 +238,23 @@ test('preserves the SHA-256 package ID using bounded reads', async () => {
       return blob.slice(start, end);
     },
   };
-  assert.equal(await fingerprint(file), createHash('sha256').update(data).digest('hex'));
+  const expected = createHash('sha256').update(data).digest('hex');
+  assert.equal(await fingerprint(file), expected);
+  const chunks = [];
+  let writing = false;
+  const id = await fingerprint(file, {
+    async write(bytes) {
+      assert.equal(writing, false);
+      writing = true;
+      await new Promise((resolve) => setImmediate(resolve));
+      chunks.push(bytes);
+      writing = false;
+    },
+  });
+  assert.equal(id, expected);
+  assert.equal(chunks.length, 3);
+  assert.deepEqual(Buffer.concat(chunks), data);
+  await assert.rejects(fingerprint(file, { write: async () => { throw new Error('Disk full'); } }), /Disk full/);
 });
 
 test('streams an IPA asset and validates its full decompressed length and checksum', async () => {

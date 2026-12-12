@@ -301,13 +301,17 @@ export async function inspectPackage(file) {
   }
 }
 
-export async function fingerprint(file) {
+export async function fingerprint(file, destination) {
   const [{ sha256 }, { bytesToHex }] = await Promise.all([
     import('@noble/hashes/sha2.js'), import('@noble/hashes/utils.js'),
   ]);
   const hash = sha256.create();
   for (let start = 0; start < file.size; start += MIB) {
-    hash.update(new Uint8Array(await file.slice(start, start + MIB).arrayBuffer()));
+    const bytes = new Uint8Array(await file.slice(start, start + MIB).arrayBuffer());
+    // Overlap the write with SHA-256, keeping at most one chunk in flight.
+    const pending = destination?.write(bytes);
+    hash.update(bytes);
+    if (pending) await pending;
   }
   return bytesToHex(hash.digest());
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -154,18 +155,34 @@ test('stores an Infinity Blade IPA above the legacy limit and restores it offlin
   const directory = await mkdtemp(join(tmpdir(), 'nexia-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const ipa = join(directory, 'synthetic.ipa');
-  await writeFile(ipa, linkedIpaFixture({ infinityBlade: true, padding: 64 * 1024 * 1024 }));
+  const bytes = linkedIpaFixture({ infinityBlade: true, padding: 64 * 1024 * 1024 });
+  const expectedId = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(ipa, bytes);
   await withLauncher(t, async ({ context, page }) => {
     await page.locator('#import-file').setInputFiles(ipa);
     await page.getByRole('heading', { name: 'Infinity Blade I' }).waitFor({ timeout: 15000 });
     const status = page.getByText('IPA 1.4.3 · ARM32 · Stored on this device');
     await status.waitFor();
+    const stored = () => page.evaluate(async () => {
+      const { openStorage } = await import('./storage.js');
+      const entry = await (await openStorage()).activePackage();
+      return { id: entry.metadata.id, size: entry.file.size, name: entry.file.name };
+    });
+    const first = await stored();
+    assert.equal(first.id, expectedId);
+    assert.equal(first.size, bytes.length);
+    assert.match(first.name, /^package-.*\.ipa$/);
     assert.equal(await page.locator('#play').isVisible(), false);
     await page.getByText('The Nexia launcher is available offline.').waitFor();
     await context.setOffline(true);
     await page.reload();
     await status.waitFor();
     await page.getByRole('heading', { name: 'Infinity Blade I' }).waitFor();
+    await page.locator('#import-file').setInputFiles(ipa);
+    await status.waitFor();
+    assert.deepEqual(await stored(), first);
+    await page.getByRole('button', { name: 'Manage saves' }).click();
+    assert.equal(await page.locator('#frame-timing').isVisible(), false);
   }, { storageDirectory: join(directory, 'profile') });
 });
 
@@ -234,31 +251,45 @@ test('reads staged Unreal archive fields without reopening an OPFS slice for eve
         });
         const read = files('_read');
         const seek = files('_lseek');
-        const scratch = objc.allocate(32);
+        const scratch = objc.allocate(384 * 1024);
         const slice = File.prototype.slice;
-        let slices = 0;
+        const slices = [];
         try {
           const opened = await guest.callAsync(files('_open'), [objc.cString(bundlePath + '/archive.xxx'), 0]);
           if (opened.stop !== 'return' || opened.value !== 3) throw new Error(JSON.stringify(opened));
-          File.prototype.slice = function (...args) { slices++; return slice.apply(this, args); };
+          File.prototype.slice = function (...args) {
+            const part = slice.apply(this, args);
+            slices.push(part.size);
+            return part;
+          };
           const readAt = async (offset, count) => {
             await guest.callAsync(seek, [opened.value, offset, 0, 0]);
             const result = await guest.callAsync(read, [opened.value, scratch, count]);
-            return Array.from(guest.bytes(scratch, result.value));
+            const bytes = guest.bytes(scratch, result.value);
+            const expected = contents.subarray(offset, offset + count);
+            if (bytes.length !== expected.length || !bytes.every((v, i) => v === expected[i])) {
+              throw new Error('Staged read mismatch at ' + offset);
+            }
           };
-          const ranges = [[0, 5], [14, 8], [4, 5], [65531, 8], [65612, 3], [size - 3, 8], [size, 8]];
-          const actual = [];
-          for (const [at, count] of ranges) actual.push(await readAt(at, count));
+          for (const [at, count] of [[0, 5], [14, 8], [4, 5], [65531, 8], [65612, 3], [size - 3, 8], [size, 8]]) {
+            await readAt(at, count);
+          }
+          const windowSize = 2 * 1024 * 1024;
+          await readAt(0, 131072);
+          await readAt(127494, 350101);
+          await readAt(477595, 350101);
+          await readAt(windowSize - 12, 12);
+          await readAt(windowSize - 10, 131072);
+          await readAt(size - 80000, 131072);
           await guest.callAsync(files('_close'), [opened.value]);
-          return { slices, actual, expected: ranges.map(([at, count]) => Array.from(contents.slice(at, at + count))) };
+          return slices;
         } finally {
           File.prototype.slice = slice;
           await files.close();
           guest.close();
         }
       });
-      assert.deepEqual(result.actual, result.expected);
-      assert.equal(result.slices, 3);
+      assert.deepEqual(result, [65536, 65536, 3, 2097152, 2097152, 80000]);
     }, { storageDirectory: profile });
   });
 

@@ -1,6 +1,6 @@
 import { createDiagnostics } from './diagnostics.js';
 import { readGameIcon } from './game-icon.js';
-import { fingerprint, gameName, inspectPackage } from './package.js';
+import { fingerprint, gameName, inspectPackage, MAX_LEGACY_ARCHIVE } from './package.js';
 import { iosRuntime, isPlayableIpa } from './ios-runtime.js';
 import { runtimeFor, startRuntime } from './runtime.js';
 import { openStorage } from './storage.js';
@@ -185,16 +185,23 @@ picker.addEventListener('change', async () => {
   feedback.textContent = '';
   try {
     const metadata = await inspectPackage(file);
-    metadata.id = await fingerprint(file);
-    if (active?.metadata.id !== metadata.id) {
-      active = await storage.selectPackage(metadata.id) ?? active;
-      if (active?.metadata.id !== metadata.id) {
-        element('package-status').textContent = 'Saving game file on this device…';
-        active = await storage.importPackage(metadata, file) ?? { metadata, file };
-        diagnostics.add('package-imported');
-        if (metadata.encrypted) diagnostics.add('encrypted-ios-executable');
-      }
+    // Only a new large package needs a disk copy without first checking for
+    // duplicates. Let the storage layer hash those bytes as it writes them.
+    const firstLargeImport = file.size > MAX_LEGACY_ARCHIVE &&
+      !(await storage.listPackages(active?.metadata)).some((item) =>
+        item.kind === metadata.kind && item.game === metadata.game);
+    let selected;
+    if (!firstLargeImport) {
+      metadata.id = await fingerprint(file);
+      selected = active?.metadata.id === metadata.id ? active : await storage.selectPackage(metadata.id);
     }
+    if (!selected) {
+      element('package-status').textContent = 'Saving game file on this device…';
+      selected = await storage.importPackage(metadata, file) ?? { metadata, file };
+      diagnostics.add('package-imported');
+      if (metadata.encrypted) diagnostics.add('encrypted-ios-executable');
+    }
+    active = selected;
     await updatePlayable();
     engineCheckStatus = undefined;
     retainInstallation();
@@ -488,6 +495,11 @@ function openDevice() {
   backupStatus.textContent = '';
   element('open-setup').hidden = !session;
   session?.pause(true);
+  const timing = session?.frameTiming;
+  const stats = element('frame-timing');
+  stats.hidden = !timing || timing.durationMs < 1000;
+  stats.textContent = stats.hidden ? '' :
+    `${timing.averageFps.toFixed(1)} FPS over ${(timing.durationMs / 1000).toFixed(1)} s · ${timing.renderWidth} × ${timing.renderHeight}`;
   deviceDialog.showModal();
   void showSaves();
 }

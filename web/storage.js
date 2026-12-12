@@ -1,4 +1,4 @@
-import { MAX_LEGACY_ARCHIVE } from './package.js';
+import { fingerprint, MAX_LEGACY_ARCHIVE } from './package.js';
 
 const DATABASE = 'nexia-mobile';
 const STORES = ['packages', 'saves', 'settings'];
@@ -186,7 +186,18 @@ export async function openStorage() {
         let stored;
         try {
           const handle = await directory.getFileHandle(fileName, { create: true });
-          await file.stream().pipeTo(await handle.createWritable());
+          const output = await handle.createWritable();
+          if (metadata.id) {
+            await file.stream().pipeTo(output);
+          } else {
+            try {
+              metadata = { ...metadata, id: await fingerprint(file, output) };
+              await output.close();
+            } catch (error) {
+              await output.abort().catch(() => {});
+              throw error;
+            }
+          }
           stored = await handle.getFile();
           if (stored.size !== file.size) throw new Error('Incomplete package copy');
           replaced = await putActivePackage({ metadata, fileName });

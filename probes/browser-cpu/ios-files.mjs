@@ -12,6 +12,7 @@ const SUPPORT_PREFIX = LIBRARY_STORAGE_ROOT + '/application-support/';
 const DEFAULTS_FILE = '__nexia_user_defaults.json';
 const INLINE_FILE = 8 * 1024 * 1024;
 const STAGED_READ_WINDOW = 64 * 1024;
+const ARCHIVE_READ_WINDOW = 2 * 1024 * 1024;
 const MAX_STAGED_BYTES = 128 * 1024 * 1024;
 const INFINITY_BLADE_STAGED_BYTES = 640 * 1024 * 1024;
 const OPEN_APPEND = 0x0008;
@@ -66,6 +67,9 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
   const createdDirectories = new Set();
   const directoryBuffers = [];
   const staged = new Map();
+  // Share one large window across descriptors. Keeping one for every open
+  // archive would retain tens of MiB during a level change.
+  let archiveWindow;
   // Unreal can retain readers across a level transition. Stage those package
   // members on disk, with room for the supported game's large archives.
   const stageLimit = resources?.game === 'infinity-blade-1' ? INFINITY_BLADE_STAGED_BYTES : MAX_STAGED_BYTES;
@@ -105,24 +109,31 @@ export function bindIosFiles(guest, objc, resources, setErrno, signal) {
   async function unstage(name) {
     const entry = staged.get(name);
     if (!entry || --entry.uses) return;
+    if (archiveWindow?.name === name) archiveWindow = undefined;
     staged.delete(name);
     stagedBytes -= entry.size;
     try { await (await sessionFiles).cache.removeEntry(entry.key); } catch {}
   }
   function readStaged(entry, destination, start, length) {
     const end = start + length;
-    const cached = entry.readWindow;
-    if (cached && start >= cached.start && end <= cached.start + cached.bytes.length) {
+    const covers = (window) => window && start >= window.start && end <= window.start + window.bytes.length;
+    const cached = covers(entry.readWindow) ? entry.readWindow :
+      archiveWindow?.file === entry.bytes && covers(archiveWindow) ? archiveWindow : undefined;
+    if (cached) {
       const offset = start - cached.start;
       guest.bytes(destination, length).set(cached.bytes.subarray(offset, offset + length));
       return length;
     }
-    const windowEnd = Math.min(entry.bytes.size, start + Math.max(length, STAGED_READ_WINDOW));
+    // Unreal often reads overlapping 128–350 KiB chunks of the same archive.
+    // Read ahead so the next chunk can be copied without another WebKit request.
+    const large = resources.game === 'infinity-blade-1' && length >= STAGED_READ_WINDOW;
+    const capacity = large ? ARCHIVE_READ_WINDOW : STAGED_READ_WINDOW;
+    const windowEnd = Math.min(entry.bytes.size, start + Math.max(length, capacity));
     return entry.bytes.slice(start, windowEnd).arrayBuffer().then((buffer) => {
       const bytes = new Uint8Array(buffer);
       if (bytes.length < length) throw new MissingGuestService('iOS staged file read', { allocationBytes: length });
-      // Unreal reads many small fields from staged archives. Keep one bounded window per open file.
-      if (length < STAGED_READ_WINDOW) entry.readWindow = { start, bytes };
+      if (large && length < capacity) archiveWindow = { file: entry.bytes, name: entry.asset, start, bytes };
+      else if (length < STAGED_READ_WINDOW) entry.readWindow = { start, bytes };
       guest.bytes(destination, length).set(bytes.subarray(0, length));
       return length;
     }, () => { throw new MissingGuestService('iOS staged file read', { allocationBytes: length }); });

@@ -197,6 +197,13 @@ test('starts the original Infinity Blade I encounter automatically after offline
       assert.equal(await page.getByRole('button', { name: 'Play intro video' }).count(), 0);
       assert.equal(await page.locator('#play-screen').isVisible(), true);
       assert.equal(await page.locator('#engine-status').textContent(), 'Original engine running.');
+      // Frame stats are session-local and need at least one second of active play.
+      await page.waitForTimeout(1250);
+      await page.locator('#play-options').tap();
+      await page.locator('#frame-timing').waitFor();
+      assert.match(await page.locator('#frame-timing').innerText(), /^\d+\.\d FPS over \d+\.\d s · 768 × 432$/);
+      await page.locator('#close-device').tap();
+      await page.locator('#device-dialog').waitFor({ state: 'hidden' });
     }, { landscape: true, standalone: true, storageDirectory: profile, observe: observeInfinityBlade });
   });
 
